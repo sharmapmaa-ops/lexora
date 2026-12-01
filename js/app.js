@@ -882,8 +882,11 @@
                 const a = document.createElement('a');
                 a.href = url; a.download = filename;
                 document.body.appendChild(a); a.click(); document.body.removeChild(a);
-                setTimeout(() => URL.revokeObjectURL(url), 4000);
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
             }
+            // Browsers drop or prompt for several automatic downloads fired in the
+            // same instant, so the translation outputs are saved one after another.
+            const _downloadGap = () => new Promise(r => setTimeout(r, 1200));
 
             window.standaloneSmartDownload = async function(serviceId, blob, filename) {
                 const runCtx = await createStandaloneRunCtx(serviceId);
@@ -2859,6 +2862,7 @@
 
                                 _downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf');
                                 addActivity('translation', `${fl}System > Final Output file downloaded`, 'Info');
+                                await _downloadGap();
                                 // Final combined translation JSON (v18's
                                 // translate_response_ALL) downloads WITH the
                                 // Final Output, in place of the old
@@ -2867,6 +2871,7 @@
                                     const jsonName = baseName + ' translate_response_ALL.json';
                                     _downloadBlobImmediately(new Blob([JSON.stringify(pdfjsResult.combinedResponse, null, 2)], { type: 'application/json' }), jsonName);
                                     addActivity('translation', `${fl}System > ${jsonName} downloaded`, 'Info');
+                                    await _downloadGap();
                                 }
                                 // "With Box" PDF: the original PDF with the
                                 // detected region/blue boxes drawn on it.
