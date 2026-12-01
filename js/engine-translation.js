@@ -1,3194 +1,85 @@
-/* js/engine-translation.js - FULLY SEPARATE per-service copy of the shared
- * rendering engine (originally translation-offline.js), split per
- * explicit user direction so every service has its own independent
- * file - deliberate duplication, not a shared import, so a fix or a
- * cache/deploy issue in one service's copy can never be confused
- * with another's. Exports live under window.__translationEngine only
- * (not flat window.* names) to avoid collisions with the other 4
- * copies loaded on the same page. */
-(function () {
-  'use strict';
-  // BUILD VERSION MARKER - purely diagnostic, no functional effect. Set
-  // on window so the admin "Claude" tab can display it directly, giving
-  // an immediate, no-DevTools-needed way to confirm whether the file
-  // actually running in the browser is the latest deployed one (added
-  // after a real reported case where a redeploy + hard-refresh still
-  // showed old behavior - this makes that mismatch visible at a glance
-  // instead of needing to inspect the file manually). Bump the string
-  // whenever a real functional change is made to this file, so the
-  // marker is only useful if kept honest.
+(function(){'use strict';
+  // ======================================================================
+  // Lexora Translation engine (PDF in -> translated PDF out).
+  // Browser side: pdf.js reads, pdf-lib writes. Every call to a model or to
+  // Azure goes through the server (/api/translation/*), so no key is ever in
+  // the browser. Replaces the earlier Word (.docx) engine of this file.
+  // ======================================================================
   const EMU = 12700;
   const MIN_FONT_PT = 6;
   const FONT_FLOOR_RATIO = 0.55;
-  let drawId = 100;
-  let _measureCtx = null;
   let _log = function (m) { try { console.log(m); } catch (e) {} };
   function log(m, level) { _log(m, level || 'info'); }
+  function setLogHandler(fn) { _log = (typeof fn === 'function') ? fn : _log; }
 
-  // Structured events for the Activity Log. The plain `log()` above is
-  // free text meant for humans; app.js needs exact per-page numbers
-  // (API calls made, text blocks found) to build its per-page log rows
-  // and per-page billing, so those are emitted separately as objects.
-  let _event = function () {};
-  function setPipelineEventHandler(fn) { _event = (typeof fn === 'function') ? fn : function () {}; }
-  function emit(ev) { try { _event(ev); } catch (e) {} }
-
-  // API call counters. Incremented inside the single central fetch
-  // wrapper so RETRIES are counted too (a page whose OCR JSON came back
-  // malformed and got retried genuinely cost 2 calls, and the log/billing
-  // should say so rather than assuming 1 per page).
   let _apiCalls = { json: 0, image: 0 };
-  function resetApiCalls() { _apiCalls = { json: 0, image: 0 }; _apiUsage = { cost: 0, costKnown: false, input: 0, output: 0, reasoning: 0 }; }
-  // Totals from OpenRouter's usage object (cost is included in every
-  // non-streaming response by default).
   let _apiUsage = { cost: 0, costKnown: false, input: 0, output: 0, reasoning: 0 };
+  let _apiCallSeq = 0;
+  function resetApiCalls() { _apiCalls = { json: 0, image: 0 }; _apiUsage = { cost: 0, costKnown: false, input: 0, output: 0, reasoning: 0 }; _apiCallSeq = 0; }
   function getApiCalls() {
     return { json: _apiCalls.json, image: _apiCalls.image,
       cost: _apiUsage.costKnown ? _apiUsage.cost : null,
       inputTokens: _apiUsage.input, outputTokens: _apiUsage.output, reasoningTokens: _apiUsage.reasoning };
   }
-  // Running number for the per-call "Sent" / "Received" Activity Log lines.
-  let _apiCallSeq = 0;
-  function snapshotApiCalls() { return { json: _apiCalls.json, image: _apiCalls.image }; }
 
-  // OPTION A: vision calls SERVER PROXY se jaati hain (/api/translation/
-  // vision-proxy). Key browser me nahi aati — server .env se lagti hai.
-  // Auth token app.js set karta hai (setVisionAuthToken).
   let _authToken = '';
-  function setVisionAuthToken(t) { _authToken = t || ''; }
-
-  // STOP support: app.js ek shouldStop() callback deta hai. Stop dabate hi
-  // in-flight fetch abort ho jaati hai (paisa turant rukta hai) aur baaki
-  // pages skip. Jitne pages ho chuke unka partial docx banta hai.
-  let _shouldStop = function () { return false; };
+  function setVisionAuthToken(t) { _authToken = String(t || ''); }
+  // A temporary failure of a translation call (no connection, timeout, rate limit 429, server error 5xx) is retried with a growing
+  // wait; when every try fails and a backup model (another provider) is set, the call is tried with that model.
+  let _backupModel = '';
+  let _retryDelays = [1000, 3000, 8000];
+  function setBackupModel(m) { _backupModel = String(m || '').trim(); }
+  function setRetryDelays(list) { _retryDelays = Array.isArray(list) ? list.slice() : _retryDelays; }
+  const _sleep = function (ms) { return new Promise(function (res) { setTimeout(res, ms); }); };
+  const _isTemporaryStatus = function (st) { return st === 408 || st === 425 || st === 429 || st >= 500; };
   let _abort = null;
-  function setStopCheck(fn) { _shouldStop = (typeof fn === 'function') ? fn : function () { return false; }; }
   function _newAbort() { _abort = (typeof AbortController !== 'undefined') ? new AbortController() : null; return _abort; }
-  function abortVision() { try { if (_abort) _abort.abort(); } catch (e) {} }
+  function abortRun() { try { if (_abort) _abort.abort(); } catch (e) {} }
 
-  // WITH IMAGE (Option B): text-box regions ko page image se cv2 se hata kar
-  // clean background wapas laata hai (server /inpaint-proxy). Fail ho to
-  // original image hi use hoti hai (graceful).
-  async function _inpaintFetch(imageBase64, boxes, texts) {
-    const headers = { 'Content-Type': 'application/json' };
-    if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
-    const init = { method: 'POST', headers: headers,
-      body: JSON.stringify({ imageBase64: imageBase64, boxes: boxes, texts: texts || [] }) };
-    if (_abort) init.signal = _abort.signal;
-    return fetch('/api/translation/inpaint-proxy', init);
-  }
-
+  // Every model call goes to the server (/api/translation/vision-proxy), which holds the OpenRouter key,
+  // the default model (OPENROUTER_MODEL) and the backup model (OPENROUTER_BACKUP_MODEL).
   async function _visionFetch(reqBody) {
-    const headers = { 'Content-Type': 'application/json' };
-    if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
-    const init = { method: 'POST', headers: headers, body: JSON.stringify(reqBody) };
-    if (_abort) init.signal = _abort.signal;
-    return fetch('/api/translation/vision-proxy', init);
+    const payload = Object.assign({}, reqBody);
+    function send(pl) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
+      const init = { method: 'POST', headers: headers, body: JSON.stringify(pl) };
+      if (_abort) init.signal = _abort.signal;
+      return fetch('/api/translation/vision-proxy', init);
+    }
+    // Some models (e.g. anthropic/claude-sonnet-5.5) reject reasoning:{effort:'none'}
+    // ("Reasoning is mandatory for this endpoint and cannot be disabled"). For such a model the call is
+    // repeated once with the lowest allowed effort, and that is remembered for the rest of the run.
+    const modelKey = String(payload.model || '');
+    const isNone = !!(payload.reasoning && payload.reasoning.effort === 'none');
+    if (isNone && _reasoningRequired.has(modelKey)) payload.reasoning = { effort: 'low' };
+    let resp = await send(payload);
+    if (!resp.ok && isNone && !_reasoningRequired.has(modelKey)) {
+      let txt = ''; try { txt = await resp.clone().text(); } catch (e) {}
+      if (/reasoning is mandatory/i.test(txt)) {
+        _reasoningRequired.add(modelKey);
+        log('This model does not allow reasoning "none" - using reasoning effort "low" for it.', 'warn');
+        payload.reasoning = { effort: 'low' };
+        resp = await send(payload);
+      }
+    }
+    return resp;
   }
+  const _reasoningRequired = new Set();
 
+
+  // Shims for names the verbatim code references.
+  const boxModeSelect = { value: 'with' };
+  function addDownloadLink() {}
   function esc(s){
     return String(s)
       .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
       .replace(/"/g,'&quot;').replace(/'/g,'&apos;')
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'');
   }
-
   function hasRTL(s){ return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(s); }
 
-  function toHex(r,g,b){
-    // components 0..1 or 0..255 dono handle
-    if (r <= 1 && g <= 1 && b <= 1){ r*=255; g*=255; b*=255; }
-    return [r,g,b].map(v => Math.max(0,Math.min(255,Math.round(v))).toString(16).padStart(2,'0')).join('').toUpperCase();
-  }
-
-  function measureTextPt(text, sizePt, family, bold, italic){
-    if (!_measureCtx){
-      const c = document.createElement('canvas');
-      c.width = 8; c.height = 8;
-      _measureCtx = c.getContext('2d');
-    }
-    _measureCtx.font = (italic ? 'italic ' : '') + (bold ? 'bold ' : '') +
-      sizePt + 'px ' + (family || 'Arial') + ', Arial, sans-serif';
-    return _measureCtx.measureText(String(text)).width; // 1 canvas px == 1 pt yahan
-  }
-
-  // SIRF overflow-fix: text box-width se bahar ja raha ho to font
-  // proportionally chhota karo (floor 5pt). Position/box size same rehta hai.
-  // FIT-TO-BOX (user idea): box ki height/width almost sahi nikli hui hai.
-  // Minimum font (5pt) se shuru karke font BADHAO jab tak text box ki width
-  // YA height se overflow na ho — box ko maximum bharo. Ye shrinkOverflow se
-  // ulta hai (jo original font se ghatata tha); ye har box ko best-fit deta
-  // hai. Font ka original vision-size upper cap rehta hai (usse bada nahi).
-  function shrinkOverflow(lines){
-    lines.forEach(function(L){
-      if (!L.runs || !L.runs.length) return;
-      var t = L.runs.map(function(r){ return r.text || ''; }).join('');
-      if (!t.trim() || !(L.wPt > 0) || !(L.hPt > 0)) return;
-      var r0 = L.runs[0] || {};
-      var fam = r0.family || 'Arial', bold = !!r0.bold, italic = !!r0.italic;
-      // upper cap = vision-reported font (usse bada text box me nahi ghusana)
-      var cap = Math.max.apply(null, L.runs.map(function(r){ return r.sizePt || 11; }));
-      cap = Math.min(cap, L.hPt * 1.15);          // height se bada font pointless
-      var MIN = 5;
-      // best size dhundo: sabse bada size jispe width AND height fit ho
-      var best = MIN;
-      for (var sz = MIN; sz <= cap; sz += 0.5){
-        var w = measureTextPt(t, sz, fam, bold, italic);
-        var fitsW = w <= L.wPt;
-        var fitsH = sz <= L.hPt * 1.05;           // single line height check
-        if (fitsW && fitsH) best = sz; else break;
-      }
-      // sab runs ko best size par set karo (proportion preserve: agar runs
-      // ke alag sizes the to sabse bade ko best, baaki ko usi ratio me)
-      if (best !== cap){
-        var ratio = best / cap;
-        L.runs.forEach(function(r){
-          r.sizePt = Math.max(MIN, Math.min(cap, (r.sizePt || 11) * ratio));
-        });
-      }
-    });
-  }
-
-  function autofitPage(lines, pageW, pageH, pageNo){
-    let shrunk = 0, wrapped = 0, moved = 0, clamped = 0;
-
-    // ---- 1. per-box overflow fit ----
-    lines.forEach(function(L){
-      const r = L.runs[0];
-      if (!r || !r.text) return;
-      const fs0 = r.sizePt || 11;
-      const floor = Math.max(MIN_FONT_PT, fs0 * FONT_FLOOR_RATIO);
-      const w = measureTextPt(r.text, fs0, r.family, r.bold, r.italic);
-      if (w > L.wPt * 1.02){
-        const fit = fs0 * (L.wPt / w);
-        if (fit >= floor){
-          r.sizePt = Math.max(MIN_FONT_PT, Math.floor(fit * 10) / 10);
-          shrunk++;
-        } else {
-          // itna lamba (translated) text — floor font par wrap + height grow
-          r.sizePt = Math.floor(floor * 10) / 10;
-          const wf = measureTextPt(r.text, r.sizePt, r.family, r.bold, r.italic);
-          const nLines = Math.max(2, Math.ceil(wf / Math.max(1, L.wPt)));
-          L.wrapMulti = true;
-          L.hPt = Math.max(L.hPt, nLines * r.sizePt * 1.22);
-          wrapped++;
-        }
-      }
-      // box height font se chhota ho to text clip hota hai — uthao
-      if (!L.wrapMulti && L.hPt < r.sizePt * 1.05) L.hPt = r.sizePt * 1.15;
-    });
-
-    // ---- 2. page-bounds clamp ----
-    lines.forEach(function(L){
-      const r = L.runs[0];
-      if (L.xPt < 0){ L.xPt = 0; clamped++; }
-      if (L.yPt < 0){ L.yPt = 0; clamped++; }
-      if (L.xPt + L.wPt > pageW){
-        const over = L.xPt + L.wPt - pageW;
-        if (over <= L.wPt * 0.15 && L.xPt - over >= 0){
-          L.xPt -= over;                                  // halka shift kaafi hai
-        } else if (r){
-          const avail = Math.max(8, pageW - L.xPt);
-          const w = measureTextPt(r.text, r.sizePt, r.family, r.bold, r.italic);
-          if (w > avail) r.sizePt = Math.max(MIN_FONT_PT, r.sizePt * avail / w);
-          L.wPt = avail;
-        }
-        clamped++;
-      }
-      if (L.yPt + L.hPt > pageH){ L.yPt = Math.max(0, pageH - L.hPt); clamped++; }
-    });
-
-    // ---- 3. collision resolution (top→bottom cascade, max 3 passes) ----
-    const sorted = lines.slice().sort(function(a, b){ return a.yPt - b.yPt || a.xPt - b.xPt; });
-    for (let pass = 0; pass < 3; pass++){
-      let any = false;
-      for (let i = 0; i < sorted.length; i++){
-        const A = sorted[i];
-        for (let j = i + 1; j < sorted.length; j++){
-          const B = sorted[j];
-          if (B.yPt >= A.yPt + A.hPt) break;              // yPt-sorted → aage sab neeche
-          const hx = Math.min(A.xPt + A.wPt, B.xPt + B.wPt) - Math.max(A.xPt, B.xPt);
-          if (hx <= Math.min(A.wPt, B.wPt) * 0.3) continue; // side-by-side columns — theek
-          const overlap = (A.yPt + A.hPt) - B.yPt;
-          if (overlap <= Math.min(A.hPt, B.hPt) * 0.18) continue; // chhota OCR jitter — visually ok
-          const shift = overlap + 0.5;
-          if (A.wrapMulti || shift <= B.hPt * 0.9){
-            // A wrap se grow hua ho to poora cascade-shift hi sahi hai;
-            // warna chhota shift (<= 0.9x line height) layout ko disturb nahi karta
-            B.yPt += shift; moved++; any = true;
-          } else {
-            // native OCR bbox slop: A ki box B ke shuru tak trim karo agar
-            // A ka font phir bhi fit rehta hai — position bilkul nahi hilti
-            const trimmed = B.yPt - A.yPt - 0.5;
-            if (trimmed >= (A.runs[0] ? A.runs[0].sizePt * 1.05 : 8)){
-              A.hPt = trimmed; shrunk++; any = true;
-            } else if (B.runs[0]){
-              B.runs[0].sizePt = Math.max(MIN_FONT_PT, B.runs[0].sizePt * 0.9);
-              B.hPt = Math.max(B.runs[0].sizePt * 1.15, 6);
-              B.yPt = A.yPt + A.hPt + 0.5;                // resolve guaranteed
-              moved++; any = true;
-            }
-          }
-        }
-      }
-      if (!any) break;
-      sorted.sort(function(a, b){ return a.yPt - b.yPt || a.xPt - b.xPt; });
-    }
-
-    // ---- 4. reading order (anchor emit order = logical flow) ----
-    const rtlPage = lines.filter(function(L){ return L.rtl; }).length > lines.length / 2;
-    lines.sort(function(a, b){
-      const ay = a.yPt + a.hPt / 2, by = b.yPt + b.hPt / 2;
-      if (Math.abs(ay - by) > Math.min(a.hPt, b.hPt) * 0.6) return ay - by;
-      return rtlPage ? (b.xPt - a.xPt) : (a.xPt - b.xPt);
-    });
-
-    if (shrunk || wrapped || moved || clamped){
-      log('P' + pageNo + ' layout-fit: ' + shrunk + ' font-scaled, ' + wrapped + ' wrapped, ' +
-        moved + ' repositioned, ' + clamped + ' page-clamped', 'info');
-    }
-  }
-
-  function textBoxXml(line){
-    drawId++;
-    const x  = Math.max(0, Math.round(line.xPt * EMU));
-    const y  = Math.max(0, Math.round(line.yPt * EMU));
-    const cx = Math.max(1, Math.round(line.wPt * EMU));
-    const cy = Math.max(1, Math.round(line.hPt * EMU));
-    const lineTw = Math.max(20, Math.round(line.hPt * 20)); // exact line height (twips)
-
-    // REAL ROOT CAUSE (confirmed via Microsoft's own OpenXML SDK docs,
-    // not assumed): w:jc="distribute" is literally defined as
-    // "Distribute ALL CHARACTERS Equally" - it is a CJK/Thai-style
-    // character-level justification by design, not a Latin-script
-    // word-level one. This is why the earlier "word count >= 2" fix
-    // (which correctly identified single-word lines but still used
-    // "distribute" for 2+-word lines) did NOT actually fix the real
-    // problem - a real reported screenshot showed a 6-word title STILL
-    // character-spread ("A C C O R D O..."), because "distribute"
-    // spreads every character regardless of word count.
-    //
-    // jc="both" (real Word-standard word-level justify) was ALSO
-    // already tried and confirmed broken for a different reason: Word
-    // exempts a paragraph's only/last line from "both"-style stretching
-    // - and every line here IS its own one-line paragraph.
-    //
-    // Neither built-in jc value can do "stretch space between WORDS
-    // only, even for a single-line paragraph" - so this computes and
-    // injects the needed extra inter-word spacing manually, via
-    // w:spacing (character tracking) applied ONLY to the space
-    // character between words, never within a word. jc is left as
-    // "left" unconditionally; the box's own real width (line.wPt, from
-    // the source PDF's real glyph positions) is compared against the
-    // natural (unstretched) width the same words need - if the box is
-    // genuinely wider than the text needs, that slack is distributed
-    // across the real inter-word gaps; if the box already matches the
-    // natural width (a normal ragged-right line), no extra spacing gets
-    // added at all. This needs no per-line "is this justified" guess -
-    // it falls directly out of comparing real geometry to real text
-    // measurement.
-    const rawText = (line.runs || []).map(function (r) { return r.text || ''; }).join('');
-    const wordList = rawText.trim().split(/\s+/).filter(Boolean);
-    const gapCount = Math.max(0, wordList.length - 1);
-
-    let naturalWidthPt = 0;
-    (line.runs || []).forEach(function (r) {
-      const tokens = (r.text || '').split(/(\s+)/).filter(function (t) { return t.length > 0; });
-      tokens.forEach(function (tok) {
-        naturalWidthPt += measureTextPt(tok, r.sizePt || 11, r.family, r.bold, r.italic);
-      });
-    });
-    const extraSpacePt = gapCount > 0 ? Math.max(0, line.wPt - naturalWidthPt) : 0;
-    const extraPerGapTwips = gapCount > 0 ? Math.round((extraSpacePt / gapCount) * 20) : 0;
-
-    const order = line.rtl ? line.runs.slice().reverse() : line.runs;
-    let gapsSeenSoFar = 0;
-    const runsXml = order.map(function(r){
-      const sz  = Math.max(2, Math.round((r.sizePt || 11) * 2)); // half-points, fractional preserved
-      const col = /^[0-9A-F]{6}$/i.test(r.color || '') ? r.color.toUpperCase() : '000000';
-      const fam = esc(r.family || 'Arial');
-      const baseRPr =
-        '<w:rFonts w:ascii="' + fam + '" w:hAnsi="' + fam + '" w:cs="' + fam + '"/>' +
-        (r.bold ? '<w:b/><w:bCs/>' : '') +
-        (r.italic ? '<w:i/><w:iCs/>' : '') +
-        '<w:color w:val="' + col + '"/>' +
-        '<w:sz w:val="' + sz + '"/><w:szCs w:val="' + sz + '"/>' +
-        (line.rtl ? '<w:rtl/>' : '');
-
-      if (extraPerGapTwips <= 0) {
-        // No real slack to distribute (box already matches natural
-        // width, or a single-word line) - emit the run exactly as
-        // before, unchanged.
-        return '<w:r><w:rPr>' + baseRPr + '</w:rPr><w:t xml:space="preserve">' + esc(r.text) + '</w:t></w:r>';
-      }
-
-      // Split this run into word/space tokens so extra tracking can be
-      // applied to inter-word spaces only, never within a word.
-      const tokens = (r.text || '').split(/(\s+)/).filter(function (t) { return t.length > 0; });
-      return tokens.map(function (tok) {
-        const isSpace = /^\s+$/.test(tok);
-        if (isSpace && gapsSeenSoFar < gapCount) {
-          gapsSeenSoFar++;
-          return '<w:r><w:rPr>' + baseRPr + '<w:spacing w:val="' + extraPerGapTwips + '"/></w:rPr><w:t xml:space="preserve">' + esc(tok) + '</w:t></w:r>';
-        }
-        return '<w:r><w:rPr>' + baseRPr + '</w:rPr><w:t xml:space="preserve">' + esc(tok) + '</w:t></w:r>';
-      }).join('');
-    }).join('');
-
-    const jc = 'left';
-
-    return '<w:r><w:drawing>' +
-      '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="' + drawId +
-      '" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
-      '<wp:simplePos x="0" y="0"/>' +
-      '<wp:positionH relativeFrom="page"><wp:posOffset>' + x + '</wp:posOffset></wp:positionH>' +
-      '<wp:positionV relativeFrom="paragraph"><wp:posOffset>' + y + '</wp:posOffset></wp:positionV>' +
-      '<wp:extent cx="' + cx + '" cy="' + cy + '"/>' +
-      '<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>' +
-      '<wp:docPr id="' + drawId + '" name="L' + drawId + '"/><wp:cNvGraphicFramePr/>' +
-      '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-      '<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">' +
-      '<wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr>' +
-      '<a:xfrm><a:off x="0" y="0"/><a:ext cx="' + cx + '" cy="' + cy + '"/></a:xfrm>' +
-      '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln>' +
-      '</wps:spPr><wps:txbx><w:txbxContent>' +
-      '<w:p><w:pPr>' +
-      '<w:spacing w:before="0" w:after="0" w:line="' + lineTw + '" w:lineRule="exact"/>' +
-      (line.rtl ? '<w:bidi/>' : '') +
-      '<w:jc w:val="' + jc + '"/></w:pPr>' + runsXml + '</w:p>' +
-      '</w:txbxContent></wps:txbx>' +
-      // wrap="none": text apni width se wrap NAHI hoga, box size exact rahega
-      '<wps:bodyPr rot="0" vert="horz" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:noAutofit/></wps:bodyPr>' +
-      '</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>';
-  }
-  // DIAGNOSTIC ONLY, no functional effect - exposes this exact
-  // function's OWN real source code for the admin "Claude" tab to
-  // display directly, added after a real reported case where a
-  // separate top-of-file version marker showed the correct NEW value
-  // while the actual OCR output still showed OLD behavior, from the
-  // SAME script file - a marker string can drift out of sync with the
-  // real function it's meant to represent (e.g. if only PART of a
-  // deploy updates, or some other environment-specific issue this
-  // sandbox can't reproduce or diagnose further). Showing the function's
-  // OWN literal source removes that ambiguity entirely - what's
-  // displayed IS what's executing, not a separate claim about it.
-
-  function floatingImageXml(relId, xPt, yPt, wPt, hPt, name) {
-    // Same positioning convention as textBoxXml above (positionH
-    // relativeFrom="page", positionV relativeFrom="paragraph") - REQUIRED
-    // for correct multi-page placement in buildDocx's architecture (each
-    // page = its own paragraph + page-sized section; page-relative
-    // vertical positioning would place every page's images using the
-    // SAME y-origin, causing them to overlap/shift onto the wrong
-    // physical page - see buildDocx's own "MULTI-PAGE FIX" comment for
-    // the identical issue already solved for text boxes).
-    drawId++;
-    const x = Math.max(0, Math.round(xPt * EMU));
-    const y = Math.max(0, Math.round(yPt * EMU));
-    const cx = Math.max(1, Math.round(wPt * EMU));
-    const cy = Math.max(1, Math.round(hPt * EMU));
-    return '<w:r><w:drawing>' +
-      '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="' + drawId +
-      '" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
-      '<wp:simplePos x="0" y="0"/>' +
-      '<wp:positionH relativeFrom="page"><wp:posOffset>' + x + '</wp:posOffset></wp:positionH>' +
-      '<wp:positionV relativeFrom="paragraph"><wp:posOffset>' + y + '</wp:posOffset></wp:positionV>' +
-      '<wp:extent cx="' + cx + '" cy="' + cy + '"/>' +
-      '<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>' +
-      '<wp:docPr id="' + drawId + '" name="' + esc(name || 'IMG') + drawId + '"/><wp:cNvGraphicFramePr/>' +
-      '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-      '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-      '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-      '<pic:nvPicPr><pic:cNvPr id="' + drawId + '" name="img' + drawId + '.jpg"/><pic:cNvPicPr/></pic:nvPicPr>' +
-      '<pic:blipFill><a:blip r:embed="' + relId + '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>' +
-      '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' + cx + '" cy="' + cy + '"/></a:xfrm>' +
-      '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>' +
-      '</pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>';
-  }
-
-  function paragraphBoxXml(p, containerRightPt) {
-    // Solution 9's SECOND iteration - real root cause found via a
-    // reported case: the original per-LINE, wrap="none", fixed-width
-    // boxes (textBoxXml) had a structural overflow risk - the box width
-    // came from pdf.js's measurement of the SOURCE PDF's own font, but
-    // Word renders with its own font/metrics, which can measure the
-    // SAME text as wider. wrap="none" then means Word does not wrap to
-    // compensate - it just draws past the box's right edge. This
-    // doesn't happen occasionally, it's a structural property of
-    // "fixed width + no wrap": ANY font-metric mismatch shows as
-    // overflow, not just large ones.
-    //
-    // FIX: render per-PARAGRAPH (not per-line) absolute boxes that DO
-    // wrap normally (real Word/LibreOffice line-wrapping handles
-    // whatever width the text actually needs, the same way a normal
-    // Word document never overflows its margins) and auto-grow their
-    // height to fit (a:spAutoFit, native OOXML mechanism - not a
-    // height estimate of our own, learned from earlier estimation
-    // failures this project). Page-boundary fidelity (the original
-    // reason for Solution 9 existing) is preserved because each
-    // paragraph is still absolutely positioned at its own real source
-    // page/coordinates - only the WITHIN-paragraph rendering changed
-    // from "rigid line-by-line" to "positioned column that wraps
-    // normally like text". Justify (jc="both") now works correctly too,
-    // for the same reason it already worked in the OTHER strategies'
-    // flowing-paragraph pipeline: a real multi-line WRAPPED paragraph
-    // does not have the single-line-exemption problem a one-line-per-
-    // box architecture had.
-    drawId++;
-    const x = Math.max(0, Math.round(p.leftPt * EMU));
-    const y = Math.max(0, Math.round(p.topPt * EMU));
-    const rightBoundary = (containerRightPt != null && containerRightPt > p.leftPt) ? containerRightPt : p.rightPt;
-    const cx = Math.max(1, Math.round((rightBoundary - p.leftPt) * EMU));
-    const cy = Math.max(1, Math.round(Math.max(p.bottomPt - p.topPt, (p.lineTwips || 276) / 20) * EMU));
-
-    const jcMap = { left: 'left', center: 'center', right: 'right', justify: 'both' };
-    const jc = jcMap[p.align] || 'left';
-
-    const segs = p.segments || [];
-    const runsXml = segs.map(function (seg, i) {
-      if (!seg.text) return seg.lineBreakBefore ? '<w:r><w:br/></w:r>' : '';
-      let text = seg.text;
-      if (i > 0 && !seg.lineBreakBefore) {
-        const prev = segs[i - 1];
-        if (prev && prev.text) {
-          const prevEndsSpace = /\s$/.test(prev.text);
-          const nextStartsSpace = /^\s/.test(text);
-          const prevOpensNoSpace = /[(\[{'"\u2018\u201c]$/.test(prev.text);
-          const nextClosesNoSpace = /^[)\]},.;:!?'"\u2019\u201d]/.test(text);
-          if (!prevEndsSpace && !nextStartsSpace && !prevOpensNoSpace && !nextClosesNoSpace) text = ' ' + text;
-        }
-      }
-      const sz = Math.max(2, Math.round((seg.sizePt || 11) * 2));
-      const col = /^[0-9A-F]{6}$/i.test(seg.color || '') ? seg.color.toUpperCase() : '000000';
-      const fam = esc(seg.family || 'Arial');
-      const br = seg.lineBreakBefore ? '<w:br/>' : '';
-      return '<w:r><w:rPr>' +
-        '<w:rFonts w:ascii="' + fam + '" w:hAnsi="' + fam + '" w:cs="' + fam + '"/>' +
-        (seg.bold ? '<w:b/><w:bCs/>' : '') +
-        (seg.italic ? '<w:i/><w:iCs/>' : '') +
-        '<w:color w:val="' + col + '"/>' +
-        '<w:sz w:val="' + sz + '"/><w:szCs w:val="' + sz + '"/>' +
-        (p.rtl ? '<w:rtl/>' : '') +
-        '</w:rPr>' + br + '<w:t xml:space="preserve">' + esc(text) + '</w:t></w:r>';
-    }).join('');
-
-    const lineTw = p.lineTwips || 276;
-
-    return '<w:r><w:drawing>' +
-      '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="' + drawId +
-      '" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
-      '<wp:simplePos x="0" y="0"/>' +
-      '<wp:positionH relativeFrom="page"><wp:posOffset>' + x + '</wp:posOffset></wp:positionH>' +
-      '<wp:positionV relativeFrom="paragraph"><wp:posOffset>' + y + '</wp:posOffset></wp:positionV>' +
-      '<wp:extent cx="' + cx + '" cy="' + cy + '"/>' +
-      '<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>' +
-      '<wp:docPr id="' + drawId + '" name="P' + drawId + '"/><wp:cNvGraphicFramePr/>' +
-      '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-      '<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">' +
-      '<wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr>' +
-      '<a:xfrm><a:off x="0" y="0"/><a:ext cx="' + cx + '" cy="' + cy + '"/></a:xfrm>' +
-      '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln>' +
-      '</wps:spPr><wps:txbx><w:txbxContent>' +
-      '<w:p><w:pPr>' +
-      '<w:spacing w:before="0" w:after="0" w:line="' + lineTw + '" w:lineRule="auto"/>' +
-      (p.rtl ? '<w:bidi/>' : '') +
-      '<w:jc w:val="' + jc + '"/></w:pPr>' + runsXml + '</w:p>' +
-      '</w:txbxContent></wps:txbx>' +
-      // wrap="square" (real wrapping, NOT "none") + spAutoFit (native
-      // OOXML auto-grow, not our own height guess) - this pair is what
-      // structurally removes the overflow risk textBoxXml had.
-      '<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:spAutoFit/></wps:bodyPr>' +
-      '</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>';
-  }
-
-  function bgImageXml(relId, wPt, hPt){
-    drawId++;
-    const cx = Math.round(wPt * EMU), cy = Math.round(hPt * EMU);
-    return '<w:r><w:drawing>' +
-      '<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">' +
-      '<wp:simplePos x="0" y="0"/>' +
-      '<wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
-      '<wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>' +
-      '<wp:extent cx="' + cx + '" cy="' + cy + '"/>' +
-      '<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>' +
-      '<wp:docPr id="' + drawId + '" name="BG' + drawId + '"/><wp:cNvGraphicFramePr/>' +
-      '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-      '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-      '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-      '<pic:nvPicPr><pic:cNvPr id="' + drawId + '" name="bg.jpg"/><pic:cNvPicPr/></pic:nvPicPr>' +
-      '<pic:blipFill><a:blip r:embed="' + relId + '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>' +
-      '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' + cx + '" cy="' + cy + '"/></a:xfrm>' +
-      '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>' +
-      '</pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>';
-  }
-
-  // ---- FLOWING PARAGRAPH BUILDER (text-based mode only) ----
-  // Text-based mode has REAL structured text from the PDF's own text
-  // layer (unlike OCR, which only has a vision model's best guess at
-  // positions) - there's no need to pin every line to an exact pixel
-  // position with a floating textbox and a full-page background image.
-  // A normal flowing Word document (real margins, real paragraph
-  // alignment, natural text wrap) reads better and avoids the
-  // "floating textbox" artifacts entirely.
-
-  // Groups a page's lines into paragraphs by vertical gap: lines that
-  // sit close together (within about 0.6x the surrounding line height)
-  // are the same paragraph; a bigger gap signals a paragraph break.
-  // ---- DOMINANT STYLE (weighted, not "just the first run") ----
-  // A paragraph's marker ("4.", "A.") is often bold even when the body
-  // text after it is not - reading style off paraLines[0].runs[0]
-  // picked up the MARKER's style (a couple of bold characters) and
-  // applied it to the entire translated body. Weighting each run's
-  // style by how many characters it covers means a two-character bold
-  // marker can no longer outvote a 400-character regular body run; the
-  // style that actually covers most of the paragraph wins, which is
-  // also what correctly keeps a genuinely-all-bold paragraph (e.g. the
-  // preamble's defined-party block) bold.
-  function v14DominantStyle(paraLines) {
-    const buckets = {}; // key -> { weight, sizePt, bold, italic, color, family }
-    let totalWeight = 0;
-    paraLines.forEach(function (L) {
-      (L.runs || []).forEach(function (r) {
-        const len = (r.text || '').length;
-        if (!len) return;
-        totalWeight += len;
-        const key = (r.sizePt || 11) + '|' + !!r.bold + '|' + !!r.italic + '|' + (r.color || '000000') + '|' + (r.family || 'Arial');
-        if (!buckets[key]) buckets[key] = { weight: 0, sizePt: r.sizePt || 11, bold: !!r.bold, italic: !!r.italic, color: r.color || '000000', family: r.family || 'Arial' };
-        buckets[key].weight += len;
-      });
-    });
-    let best = null;
-    Object.keys(buckets).forEach(function (k) {
-      if (!best || buckets[k].weight > best.weight) best = buckets[k];
-    });
-    if (!best) {
-      const r0 = (paraLines[0] && paraLines[0].runs && paraLines[0].runs[0]) || {};
-      return { sizePt: r0.sizePt || 11, bold: !!r0.bold, italic: !!r0.italic, color: r0.color || '000000', family: r0.family || 'Arial' };
-    }
-    return best;
-  }
-
-  // ---- STYLE SEGMENTS (preserve bold/italic boundaries WITHIN a
-  // paragraph, even through translation) ----
-  // Collapsing a whole paragraph into one styled run is what caused
-  // "the whole paragraph went bold" - a bold company name followed by
-  // a regular address is two different styles inside ONE paragraph.
-  // This walks the paragraph's original runs in reading order and
-  // merges only the CONSECUTIVE runs that share the same style into a
-  // segment, so a style change mid-paragraph (bold name -> regular
-  // text) becomes two segments that survive into the output as two
-  // separate <w:r> elements with their own formatting.
-  // isBlock forces every original LINE to start its own segment
-  // (regardless of style) - used for address/signature-style
-  // paragraphs where the original hard line breaks are the actual
-  // content structure, not just word-wrap, so they must render as real
-  // line breaks instead of being flowed/joined with spaces.
-  function v14BuildSegments(paraLines, isBlock) {
-    const segments = [];
-    paraLines.forEach(function (L) {
-      // L.runs is already in correct logical reading order (fixed at
-      // extraction, in makeLine) - no reversal needed here regardless
-      // of direction.
-      const order = L.runs;
-      order.forEach(function (r, ri) {
-        if (!r.text) return;
-        const sizePt = r.sizePt || 11, bold = !!r.bold, italic = !!r.italic,
-          color = r.color || '000000', family = r.family || 'Arial';
-        const styleKey = Math.round(sizePt) + '|' + bold + '|' + italic + '|' + color + '|' + family;
-        const isLineStart = ri === 0;
-        const last = segments[segments.length - 1];
-        if (last && last.styleKey === styleKey && !(isBlock && isLineStart)) {
-          last.text += ' ' + r.text;
-        } else {
-          segments.push({
-            text: r.text, sizePt: sizePt, bold: bold, italic: italic, color: color, family: family,
-            styleKey: styleKey,
-            lineBreakBefore: !!(isBlock && isLineStart && segments.length > 0)
-          });
-        }
-      });
-    });
-    return segments;
-  }
-
-  // A paragraph whose non-last lines are all noticeably narrower than
-  // the page's real content column is a deliberate short-line block
-  // (an address, a signature block, a "Between" party header) rather
-  // than word-wrapped prose - wrapped prose's lines (other than the
-  // final, naturally-short one) run close to the full column width.
-  function v14IsBlockParagraph(paraLines, columnWidthPt) {
-    if (paraLines.length < 2 || !(columnWidthPt > 0)) return false;
-    const nonLast = paraLines.slice(0, -1);
-    return nonLast.every(function (l) { return l.wPt < columnWidthPt * 0.62; });
-  }
-
-  // ============================================================
-  // TABLE DETECTION (local/free - never calls the vision API)
-  // ============================================================
-  // extractOfflinePage already splits a visual row into SEPARATE line
-  // objects wherever there's a big horizontal gap ("table columns as
-  // separate boxes" - see the row-splitting step there), so a table
-  // row's cells already arrive as distinct `lines` entries sharing
-  // close to the same yPt. What was missing was recognising that
-  // PATTERN - several consecutive rows that each split into 2+ pieces,
-  // whose split points line up into the same handful of x-positions
-  // across those rows - as a table, instead of feeding all those
-  // pieces into the paragraph grouper, which just sorted them by
-  // position and joined them with spaces (scrambling every column of a
-  // payment schedule into one unlabelled run of numbers).
-
-  // Groups lines into visual ROWS by y-range overlap (not the looser
-  // "close enough" paragraph gap test - a row's cells must genuinely
-  // sit side by side, not just be vertically nearby).
-  function v14GroupIntoRows(lines) {
-    const sorted = lines.slice().sort(function (a, b) { return a.yPt - b.yPt || a.xPt - b.xPt; });
-    const rows = [];
-    sorted.forEach(function (L) {
-      const row = rows.find(function (R) {
-        const overlap = Math.min(R.yBottom, L.yPt + L.hPt) - Math.max(R.yTop, L.yPt);
-        return overlap > Math.min(R.yBottom - R.yTop, L.hPt) * 0.5;
-      });
-      if (row) {
-        row.lines.push(L);
-        row.yTop = Math.min(row.yTop, L.yPt);
-        row.yBottom = Math.max(row.yBottom, L.yPt + L.hPt);
-      } else {
-        rows.push({ yTop: L.yPt, yBottom: L.yPt + L.hPt, lines: [L] });
-      }
-    });
-    rows.forEach(function (R) { R.lines.sort(function (a, b) { return a.xPt - b.xPt; }); });
-    rows.sort(function (a, b) { return a.yTop - b.yTop; });
-    return rows;
-  }
-
-  function v14NearestColumn(x, colStarts) {
-    let best = 0, bestDist = Infinity;
-    colStarts.forEach(function (c, idx) {
-      const d = Math.abs(x - c);
-      if (d < bestDist) { bestDist = d; best = idx; }
-    });
-    return best;
-  }
-
-  // Scans a page's rows for a run of 2+ CONSECUTIVE multi-cell rows
-  // whose cells' left edges cluster into the same set of x-positions -
-  // that column alignment repeating row after row is the actual
-  // signature of a table, as opposed to two unrelated short lines that
-  // just happen to sit near the same height once.
-  // A row's line(s) sit close enough to the table's already-detected
-  // column x-positions to plausibly belong to it, even if this
-  // particular row only populated one of those columns (e.g. a field
-  // whose value happened to be blank in the source).
-  function v14RowFitsColumns(R, colStarts, tolerancePt) {
-    return R.lines.every(function (L) {
-      return colStarts.some(function (c) { return Math.abs(L.xPt - c) < tolerancePt; });
-    });
-  }
-
-  // Item - table/structure fidelity improvement. The existing detector
-  // above works PURELY from text-position clustering (do several rows
-  // of text happen to line up into 2+ columns) - it has no idea whether
-  // the source PDF actually DREW a table (ruled borders/gridlines) at
-  // all. Most financial-report and structured-data tables genuinely do
-  // have real drawn borders, and those borders are a far more reliable,
-  // exact signal for where a column boundary actually sits than
-  // averaging where text happened to start - text can be inset from its
-  // cell's true border by an inconsistent amount, especially with mixed
-  // alignment (numbers right-aligned, labels left-aligned) within the
-  // same table. This walks the page's content-stream the same way
-  // extractOfflineImages does (tracking the CTM through save/restore/
-  // transform), collecting axis-aligned rectangles thin enough in one
-  // dimension to be a ruled line (a hairline stroke, or a thin filled
-  // bar - both common ways PDF generators draw table borders) rather
-  // than a real filled shape or a text glyph. Returns two arrays of
-  // page-space coordinates: vertical line X-positions (candidate column
-  // boundaries) and horizontal line Y-positions (candidate row
-  // boundaries) - used below to SNAP an already-detected table's
-  // column positions to the nearest real line when one exists nearby,
-  // rather than trusting the text-position average alone.
-  async function extractOfflineTableLines(page, pageH) {
-    const F = pdfjsLib.OPS;
-    let ops;
-    try { ops = await page.getOperatorList(); } catch (e) { return { vLines: [], hLines: [], fills: [] }; }
-
-    const vLines = [], hLines = [], fills = [];
-    const stack = [];
-    let ctm = [1, 0, 0, 1, 0, 0];
-    let fillStack = [], fillColor = null;
-    function concat(base, add) {
-      return [
-        add[0] * base[0] + add[1] * base[2],
-        add[0] * base[1] + add[1] * base[3],
-        add[2] * base[0] + add[3] * base[2],
-        add[2] * base[1] + add[3] * base[3],
-        add[4] * base[0] + add[5] * base[2] + base[4],
-        add[4] * base[1] + add[5] * base[3] + base[5]
-      ];
-    }
-    // Slim, thin-rectangle-only path reader: pdf.js encodes a
-    // constructPath's args as [opsArray, coordsArray] where opsArray is
-    // a sequence of OPS.moveTo/lineTo/rectangle/closePath codes and
-    // coordsArray is the flat [x0,y0,x1,y1,...] list consumed in that
-    // order - this just tracks the running bounding box of whatever
-    // path was built, which is all a THIN-RECTANGLE classification
-    // needs (an actual curved/complex path would also produce a
-    // bounding box here, but would essentially never end up thin
-    // enough in one dimension to pass the hairline check below, so no
-    // separate curve-detection is needed to avoid false positives).
-    // Entirely wrapped in try/catch: this is a refinement, never a
-    // requirement - if the argsArray shape here ever doesn't match what
-    // this assumes (a pdf.js internal detail that could change across
-    // versions), the whole thing just yields no lines rather than
-    // breaking table detection or the translation itself.
-    try {
-      for (let i = 0; i < ops.fnArray.length; i++) {
-        const fn = ops.fnArray[i], args = ops.argsArray[i] || [];
-        if (fn === F.save) {
-          stack.push(ctm.slice());
-          fillStack.push(fillColor);
-        } else if (fn === F.restore) {
-          ctm = stack.length ? stack.pop() : ctm;
-          fillColor = fillStack.length ? fillStack.pop() : fillColor;
-        } else if (fn === F.transform) {
-          ctm = concat(ctm, args);
-        } else if (fn === F.setFillRGBColor && args && args.length >= 3) {
-          fillColor = [args[0], args[1], args[2]];
-        } else if (fn === F.setFillGray && args && args.length >= 1) {
-          const g = Math.round(args[0] * 255);
-          fillColor = [g, g, g];
-        } else if (fn === F.setFillCMYKColor && args && args.length >= 4) {
-          const c = args[0], m = args[1], y = args[2], k = args[3];
-          fillColor = [
-            Math.round(255 * (1 - c) * (1 - k)),
-            Math.round(255 * (1 - m) * (1 - k)),
-            Math.round(255 * (1 - y) * (1 - k))
-          ];
-        } else if (fn === F.constructPath) {
-          const coords = args[1];
-          const pathOps = args[0];
-          if (!coords || typeof coords.length !== 'number' || !coords.length) continue;
-          let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-          for (let c = 0; c + 1 < coords.length; c += 2) {
-            const cx = coords[c], cy = coords[c + 1];
-            if (typeof cx !== 'number' || typeof cy !== 'number') continue;
-            const px = ctm[0] * cx + ctm[2] * cy + ctm[4];
-            const py = ctm[1] * cx + ctm[3] * cy + ctm[5];
-            if (px < minX) minX = px; if (px > maxX) maxX = px;
-            if (py < minY) minY = py; if (py > maxY) maxY = py;
-          }
-          if (!isFinite(minX) || !isFinite(minY)) continue;
-          const w = maxX - minX, h = maxY - minY;
-          // "Thin enough to be a ruled line, long enough to be a table
-          // border rather than punctuation/a glyph stroke": under 2.5pt
-          // in the thin dimension, over 15pt in the long one.
-          if (h < 2.5 && w > 15) {
-            hLines.push({ yPt: pageH - (minY + maxY) / 2, x0Pt: minX, x1Pt: maxX });
-          } else if (w < 2.5 && h > 15) {
-            vLines.push({ xPt: (minX + maxX) / 2, y0Pt: pageH - maxY, y1Pt: pageH - minY });
-          } else if (w > 15 && h > 4 && fillColor &&
-                     !(fillColor[0] > 248 && fillColor[1] > 248 && fillColor[2] > 248)) {
-            // A wider filled rectangle (not thin - a real shaded region,
-            // not a ruled line) in a non-white color: candidate ROW
-            // shading (a colored header band, alternating-row tint -
-            // both very common in financial-report tables). Not every
-            // fill on the page is table shading (a colored callout box,
-            // a logo backdrop), so this only actually gets USED below
-            // where it overlaps a CONFIRMED table row's Y-range - a
-            // false candidate here that never overlaps a real table row
-            // is simply never applied to anything.
-            fills.push({
-              yTopPt: pageH - maxY, yBottomPt: pageH - minY,
-              color: fillColor.map(function (v) { return Math.max(0, Math.min(255, Math.round(v))); })
-            });
-          }
-        }
-      }
-    } catch (e) { /* refinement only - proceed with whatever lines were found before the failure, or none */ }
-    return { vLines: vLines, hLines: hLines, fills: fills };
-  }
-
-  // Snaps each of a detected table's column start-positions to the
-  // nearest real vertical line within a small tolerance, if one exists -
-  // leaves a column's position exactly as the text-clustering average
-  // computed it if no matching drawn line is nearby (most tables mix
-  // ruled and unruled columns, or have none at all, so this is a
-  // refinement on top of the existing detector, never a requirement).
-  function v14SnapColumnsToLines(colStarts, vLines, tablePt) {
-    if (!vLines || !vLines.length) return colStarts;
-    const tolerance = 10;
-    return colStarts.map(function (x) {
-      let best = null, bestDist = tolerance;
-      vLines.forEach(function (v) {
-        // Only consider a vertical line that actually spans (at least
-        // roughly overlaps) this table's own row range, not some
-        // unrelated ruled line elsewhere on the page that happens to
-        // share a similar X position.
-        if (tablePt && (v.y1Pt < tablePt.topPt - 20 || v.y0Pt > tablePt.bottomPt + 20)) return;
-        const d = Math.abs(v.xPt - x);
-        if (d < bestDist) { bestDist = d; best = v.xPt; }
-      });
-      return best != null ? best : x;
-    });
-  }
-
-  function v14DetectTables(lines, vLines) {
-    const rows = v14GroupIntoRows(lines);
-    const tables = [];
-    const usedLines = new Set();
-    let i = 0;
-    while (i < rows.length) {
-      if (rows[i].lines.length < 2) { i++; continue; }
-      let j = i;
-      while (j < rows.length && rows[j].lines.length >= 2) j++;
-      const block = rows.slice(i, j);
-      if (block.length >= 2) {
-        const xs = [];
-        block.forEach(function (R) { R.lines.forEach(function (L) { xs.push(L.xPt); }); });
-        xs.sort(function (a, b) { return a - b; });
-        const clusters = [];
-        xs.forEach(function (x) {
-          const last = clusters[clusters.length - 1];
-          if (last && x - last.max < 16) { last.max = x; last.sum += x; last.n++; }
-          else clusters.push({ max: x, sum: x, n: 1 });
-        });
-        if (clusters.length >= 2) {
-          const colStarts = clusters.map(function (c) { return c.sum / c.n; });
-          let goodRows = 0;
-          block.forEach(function (R) {
-            const cols = new Set(R.lines.map(function (L) { return v14NearestColumn(L.xPt, colStarts); }));
-            if (cols.size >= 2) goodRows++;
-          });
-          // Require most rows in the block to genuinely populate 2+ of
-          // the detected columns, and at least 3 rows total (2 rows of
-          // aligned text is common coincidence; 3+ repeating almost
-          // never is) - keeps this conservative so ordinary two-line
-          // paragraphs that happen to align once are never misread as
-          // a table and pulled out of normal flowing text.
-          if (block.length >= 3 && goodRows >= Math.ceil(block.length * 0.6)) {
-            // Grow the confirmed block outward to absorb immediately
-            // adjacent rows that only populated ONE of the table's
-            // columns (a blank value cell, a single-line note row,
-            // etc.) - otherwise a single sparse row in the middle of an
-            // obvious table breaks it into separate pieces and that row
-            // leaks out as a stray paragraph floating outside any table
-            // border, misaligned from everything around it.
-            const tolerancePt = 18;
-            let startIdx = i, endIdx = j;
-            while (startIdx > 0 && rows[startIdx - 1].lines.length >= 1 &&
-                   rows[startIdx - 1].lines.every(function (L) { return !usedLines.has(L); }) &&
-                   v14RowFitsColumns(rows[startIdx - 1], colStarts, tolerancePt)) {
-              startIdx--;
-            }
-            while (endIdx < rows.length && rows[endIdx].lines.length >= 1 &&
-                   rows[endIdx].lines.every(function (L) { return !usedLines.has(L); }) &&
-                   v14RowFitsColumns(rows[endIdx], colStarts, tolerancePt)) {
-              endIdx++;
-            }
-            const grownBlock = rows.slice(startIdx, endIdx);
-            // Refine the text-clustering average toward a real drawn
-            // border, when one exists close by - see
-            // v14SnapColumnsToLines/extractOfflineTableLines above for
-            // why this specifically helps mixed-alignment tables
-            // (numbers right-aligned, labels left-aligned) where the
-            // pure text-position average can land noticeably off from
-            // where the column's actual ruled edge is.
-            const snappedColStarts = v14SnapColumnsToLines(colStarts, vLines, {
-              topPt: grownBlock[0].yTop, bottomPt: grownBlock[grownBlock.length - 1].yBottom
-            });
-            tables.push({ rows: grownBlock, colStarts: snappedColStarts });
-            grownBlock.forEach(function (R) { R.lines.forEach(function (L) { usedLines.add(L); }); });
-            i = endIdx;
-            continue;
-          }
-        }
-      }
-      i = j > i ? j : i + 1;
-    }
-    return { tables: tables, usedLines: usedLines };
-  }
-
-  // Converts a detected table's rows/columns into a plain grid of cell
-  // strings (row-major), merging any line whose x falls nearer one
-  // Converts a detected table's rows/columns into a grid of CELL
-  // OBJECTS (row-major) - not just plain strings. Each cell keeps its
-  // own dominant style AND, when a source line's actual width spans
-  // past the next detected column boundary, a colspan count - the
-  // source's own merged/wide cells (a label spanning two columns) are
-  // common in form-style tables and would otherwise just leave the
-  // "extra" columns in that row looking like stray empty cells rather
-  // than one properly merged one.
-  // A "title" row that only has text at the very FIRST and very LAST
-  // column, with everything between empty, is this EJAR-style
-  // document's bilingual section header pattern (e.g. an English label
-  // at one edge and its Arabic/numbered mirror at the other, drawn
-  // over one full-width colored bar in the source) rather than a real
-  // 2-column data row - collapsing it into one full-span cell matches
-  // how it actually reads, instead of a mostly-empty-looking row.
-  function v14CollapseHeaderRow(row, nCols) {
-    if (row.length !== nCols) return row; // only simple, unspanned rows
-    const nonEmptyIdx = [];
-    row.forEach(function (c, i) { if (c.text) nonEmptyIdx.push(i); });
-    if (nonEmptyIdx.length !== 2 || nonEmptyIdx[0] !== 0 || nonEmptyIdx[1] !== nCols - 1) return row;
-    const first = row[0], last = row[nCols - 1];
-    const text = first.text.length >= last.text.length ? first.text : last.text;
-    return [{
-      text: text, bold: first.bold || last.bold, italic: first.italic || last.italic,
-      color: first.color, family: first.family, span: nCols, col: 0
-    }];
-  }
-
-  function v14BuildTableGrid(table) {
-    const nCols = table.colStarts.length;
-    return table.rows.map(function (R) {
-      const bucket = new Array(nCols).fill(null); // bucket[startCol] = { lines, span }
-      R.lines.forEach(function (L) {
-        const startCol = v14NearestColumn(L.xPt, table.colStarts);
-        let endCol = v14NearestColumn(L.xPt + L.wPt, table.colStarts);
-        if (endCol < startCol) endCol = startCol;
-        endCol = Math.min(endCol, nCols - 1);
-        if (!bucket[startCol]) bucket[startCol] = { lines: [L], span: endCol - startCol + 1 };
-        else {
-          bucket[startCol].lines.push(L);
-          bucket[startCol].span = Math.max(bucket[startCol].span, endCol - startCol + 1);
-        }
-      });
-      const rowOut = [];
-      let c = 0;
-      while (c < nCols) {
-        const b = bucket[c];
-        if (!b) { rowOut.push({ text: '', bold: false, italic: false, color: '000000', family: 'Arial', span: 1, col: c }); c += 1; continue; }
-        const text = b.lines.map(function (L) {
-          return L.runs.map(function (r) { return r.text; }).join(' ').trim();
-        }).filter(Boolean).join(' ');
-        const style = v14DominantStyle(b.lines);
-        rowOut.push({ text: text, bold: style.bold, italic: style.italic, color: style.color, family: style.family, span: b.span, col: c });
-        c += b.span;
-      }
-      return v14CollapseHeaderRow(rowOut, nCols);
-    });
-  }
-
-  function v14GroupLinesIntoParagraphs(lines) {
-    if (!lines.length) return [];
-    const sorted = lines.slice().sort((a, b) => a.yPt - b.yPt || a.xPt - b.xPt);
-    const paragraphs = [[sorted[0]]];
-    for (let i = 1; i < sorted.length; i++) {
-      const prev = sorted[i - 1], cur = sorted[i];
-      const prevBottom = prev.yPt + prev.hPt;
-      const gap = cur.yPt - prevBottom;
-      const avgH = (prev.hPt + cur.hPt) / 2;
-      // Item - a line starting its OWN list/sub-clause marker ("a)",
-      // "b)", "2.", a bullet, ...) always starts a NEW paragraph, even
-      // when the vertical gap to the previous line is small enough that
-      // the gap-based check below would otherwise have called it a
-      // continuation. Tightly-spaced sub-items (e.g. "a) ...;" then,
-      // right on the very next line, "b) ...;") are exactly the case
-      // this was merging into one run-on paragraph - "a)" and "b)" both
-      // being real markers of the SAME (list) kind is what makes this
-      // safe to do unconditionally, rather than every line with a small
-      // gap accidentally starting its own paragraph.
-      const curText = (cur.runs || []).map(r => r.text).join('').trim();
-      const curIsListStart = curText && v14DetectListMarker(curText) != null;
-      if (!curIsListStart && gap <= avgH * 0.6) {
-        paragraphs[paragraphs.length - 1].push(cur);
-      } else {
-        paragraphs.push([cur]);
-      }
-    }
-    return paragraphs;
-  }
-
-  // Guesses left/center/right/justify by comparing how consistent each
-  // line's left edge and right edge are with each other across the
-  // paragraph - centered text has neither edge consistent but a
-  // consistent midpoint; justified text has both edges consistent
-  // except the last line; left-aligned has a consistent left edge with
-  // a ragged right edge, and so on.
-  function v14DetectAlignment(paraLines, pageWidth, contentLeftPt, contentRightPt) {
-    const variance = arr => {
-      const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
-      return arr.reduce((a, b) => a + Math.abs(b - mean), 0) / arr.length;
-    };
-    const tolerance = Math.max(4, pageWidth * 0.01);
-    // SINGLE-LINE paragraph: no left/right edge to compare across lines,
-    // but we can still tell left/center/right from where the one line
-    // sits relative to the page's actual content column (contentLeftPt/
-    // contentRightPt - the real margins measured from the whole
-    // document, not the page edges), instead of always defaulting to
-    // 'left'. A line whose midpoint sits near the column's midpoint,
-    // with roughly equal empty space on both sides, is centered; one
-    // that hugs the right edge of the column but not the left is
-    // right-aligned; otherwise left.
-    if (paraLines.length < 2) {
-      const l = paraLines[0];
-      if (!l || !(contentRightPt > contentLeftPt)) return 'left';
-      const colW = contentRightPt - contentLeftPt;
-      const leftGap = l.xPt - contentLeftPt;
-      const rightGap = contentRightPt - (l.xPt + l.wPt);
-      const gapTol = Math.max(6, colW * 0.04);
-      if (Math.abs(leftGap - rightGap) < gapTol && leftGap > colW * 0.08) return 'center';
-      if (rightGap < gapTol && leftGap > colW * 0.15) return 'right';
-      return 'left';
-    }
-    const lefts = paraLines.map(l => l.xPt);
-    const rights = paraLines.map(l => l.xPt + l.wPt);
-    const mids = paraLines.map(l => l.xPt + l.wPt / 2);
-    const leftConsistent = variance(lefts) < tolerance;
-    // Exclude the last line (often shorter) when checking right-edge consistency for justify
-    const rightsExceptLast = rights.slice(0, -1);
-    const rightConsistent = rightsExceptLast.length > 1 ? variance(rightsExceptLast) < tolerance : false;
-    const midConsistent = variance(mids) < tolerance;
-    if (leftConsistent && rightConsistent) return 'justify';
-    if (midConsistent && !leftConsistent) return 'center';
-    if (leftConsistent) return 'left';
-    if (variance(rights) < tolerance) return 'right';
-    return 'left';
-  }
-
-  // ---- LIST MARKER DETECTION (bullets/numbering) ----
-  // Looks at the start of a paragraph's first line for a bullet or
-  // numbering marker (bullet dot, "1.", "a)", "(i)", "A.", etc.). When
-  // found, the marker is stripped from the translatable text and the
-  // paragraph is flagged so buildFlowingDocx can give it REAL Word
-  // numbering (w:numPr) instead of leaving a literal marker character
-  // sitting in the translated text - real numbering survives
-  // translation (only the text after the marker gets translated, the
-  // marker itself is regenerated by Word) and indents correctly.
-  const LIST_BULLET_RE = /^[•▪◦‣∙○●*·-]\s+/;
-  const LIST_DECIMAL_RE = /^(\d{1,3})[.)]\s+/;
-  const LIST_ROMAN_RE = /^\(?([ivxlcdmIVXLCDM]{1,6})[.)]\s+/;
-  const LIST_ALPHA_RE = /^\(?([a-zA-Z])[.)]\s+/;
-  function v14DetectListMarker(text) {
-    const t = String(text || '');
-    if (LIST_BULLET_RE.test(t)) return { type: 'bullet', clean: t.replace(LIST_BULLET_RE, '') };
-    let m = t.match(LIST_DECIMAL_RE);
-    if (m) return { type: 'decimal', clean: t.slice(m[0].length) };
-    // Roman is checked before generic alpha, since a lone "i." or "iv."
-    // would otherwise be caught by the single-letter alpha pattern too.
-    // IMPORTANT: only multi-character sequences ("ii.", "iv.", "xii.")
-    // are treated as roman. A single letter is NEVER classified as
-    // roman even though some single letters (I, V, X, L, C, D, M) are
-    // technically valid roman numerals - a document numbering its
-    // recitals A, B, C would otherwise have "C." misread as roman
-    // numeral 100 the moment the sequence reached the letter C, breaking
-    // the list into a fresh "I." instead of continuing "C.".
-    m = t.match(LIST_ROMAN_RE);
-    if (m && m[1].length >= 2 && /^[ivxlcdmIVXLCDM]+$/.test(m[1])) {
-      return { type: /[IVXLCDM]/.test(m[1]) ? 'upperRoman' : 'lowerRoman', clean: t.slice(m[0].length) };
-    }
-    m = t.match(LIST_ALPHA_RE);
-    if (m) return { type: /[A-Z]/.test(m[1]) ? 'upperLetter' : 'lowerLetter', clean: t.slice(m[0].length) };
-    return null;
-  }
-
-  // ---- CHARACTER SPACING (tracking) DETECTION ----
-  // Compares a line's real measured (natural) text width against its
-  // actual bounding-box width from the PDF's own text layer. If the box
-  // is meaningfully wider than the text naturally renders, the source
-  // used letter-spacing/tracking (common in headers like "A G R E E
-  // M E N T" or spaced-out emphasis) - return the extra width per
-  // character gap, in points, so it can be applied as a real w:spacing
-  // value on the run instead of being silently lost.
-  function v14DetectTracking(line) {
-    if (!line || !line.runs || !line.runs.length) return 0;
-    const text = line.runs.map(r => r.text).join('');
-    const charCount = text.replace(/\s/g, '').length;
-    if (charCount < 2) return 0;
-    const r0 = line.runs[0];
-    const natural = measureTextPt(text, r0.sizePt || 11, r0.family, r0.bold, r0.italic);
-    if (!(natural > 0) || !(line.wPt > natural)) return 0;
-    const extra = (line.wPt - natural) / Math.max(1, charCount - 1);
-    // Cap - beyond ~2pt/char it's almost certainly a measurement glitch
-    // (e.g. a column gap wrongly folded into one line), not real tracking.
-    if (extra < 0.3 || extra > 2) return 0;
-    return extra;
-  }
-
-  // Whether a language LABEL (as typed into the target-language field,
-  // e.g. "Arabic", "English", "Hebrew (Israel)") reads right-to-left.
-  // Direction/alignment in the OUTPUT must follow the language being
-  // translated INTO, not whatever the source document happened to be -
-  // a paragraph translated from Arabic into English is English text
-  // now and belongs left-aligned/LTR, even though every geometric
-  // signal extracted from the source PDF said "this was a right-to-
-  // left line". Carrying the source's direction straight through to a
-  // translated-to-English output is what put paragraphs against the
-  // right margin, in RTL reading order, when they should read left to
-  // right like the rest of the English document.
-  function v14IsRtlLanguage(label) {
-    return /\b(arabic|hebrew|urdu|farsi|persian|dari|pashto|yiddish|sorani|kurdish)\b/i.test(String(label || ''));
-  }
-
-  // MARGIN_TWIPS is only the FALLBACK for a page with no detected
-  // content at all - real pages get their margins measured from where
-  // their own text/images actually sit (see computePageMargins below).
-  const MARGIN_TWIPS = 1440; // 1 inch
-  const MIN_MARGIN_TWIPS = 432;  // 0.3"  floor  - never crush content to the edge
-  const MAX_MARGIN_TWIPS = 2160; // 1.5"  ceiling - never balloon from one outlier
-
-  // Measures the real left/top/right/bottom extent of a page's content
-  // (paragraphs + images) and turns it into section margins, instead of
-  // always forcing the generic 1-inch default regardless of how the
-  // source document was actually laid out.
-  function computePageMargins(pg) {
-    const items = pg.paragraphs.concat(pg.images || []).concat(pg.tables || []);
-    if (!items.length) {
-      return { top: MARGIN_TWIPS, right: MARGIN_TWIPS, bottom: MARGIN_TWIPS, left: MARGIN_TWIPS };
-    }
-    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-    items.forEach(function (it) {
-      const l = it.leftPt != null ? it.leftPt : it.xPt;
-      const r = it.rightPt != null ? it.rightPt : (it.xPt + it.wPt);
-      const t = it.topPt != null ? it.topPt : it.yPt;
-      const b = it.bottomPt != null ? it.bottomPt : (it.yPt + it.hPt);
-      if (l < left) left = l;
-      if (r > right) right = r;
-      if (t < top) top = t;
-      if (b > bottom) bottom = b;
-    });
-    const pad = 4; // small breathing room in points so glyphs don't kiss the margin
-    const clamp = v => Math.max(MIN_MARGIN_TWIPS, Math.min(MAX_MARGIN_TWIPS, Math.round(v * 20)));
-    return {
-      left: clamp(Math.max(0, left - pad)),
-      top: clamp(Math.max(0, top - pad)),
-      right: clamp(Math.max(0, pg.wPt - right - pad)),
-      bottom: clamp(Math.max(0, pg.hPt - bottom - pad))
-    };
-  }
-
-  // ── ClaudeDebug live-switchable strategies (see admin "🤖 Claude" tab) ──
-  // Persisted via localStorage - a selection made once should stay
-  // selected across page reloads / new sessions, not just live in
-  // memory for the current tab.
-  function _ocrPageBreakStrategy() {
-    // FINALIZED per explicit direction: Solution 2 (forced-budget-
-    // aggressive: forced page break per source page + 25% flat spacing
-    // reduction) is now the ONLY, permanent OCR page-break behavior.
-    // The admin "Claude" tab's strategy dropdown (which offered 9
-    // experimental options while this was being decided) has been
-    // removed accordingly, per its own stated philosophy: once a
-    // solution is confirmed correct, it becomes permanent and the
-    // other options are removed rather than left selectable.
-    return 'forced-budget-aggressive';
-  }
-  function _ocrShouldForceBreak() {
-    const s = _ocrPageBreakStrategy();
-    return s !== 'natural' && s !== 'absolute-position';
-  }
-
-  // ── PAGE SPACING COMPACTION (Solution 2, FINALIZED) ─────────────────────
-  // Multiple genuinely different approaches to the "source page N content
-  // lands on output page N+1" problem were built and tested live from the
-  // admin "Claude" tab; Solution 2 (spacing-only, 25% flat reduction) was
-  // confirmed correct and is now the sole, permanent behavior - the other
-  // 8 (Solution 1's milder 0.85 ratio, font-reduce, margin-tighten,
-  // combined-mild, forced-nobudget, natural, absolute-position's separate
-  // box pipeline, and the server feedback-loop) have been removed, per the
-  // admin tab's own stated philosophy: once a solution is confirmed, it
-  // becomes permanent and the alternatives are removed rather than left
-  // selectable. The 0.75 ratio itself follows the same empirical-
-  // calibration approach used for the original 0.85 value (see
-  // py/calibrate_compaction_ratio.py) - actually re-rendering real
-  // documents at candidate ratios rather than guessing.
-  const BUDGET_LINE_FLOOR_TWIPS = 200;       // ~single-spacing floor, never go tighter
-  const BUDGET_SPACE_AFTER_FLOOR_TWIPS = 40; // ~2pt floor between paragraphs
-
-  function applyPageHeightBudget(pg) {
-    // FINALIZED per explicit direction: only Solution 2 (spacing-only,
-    // 25% reduction - same lever as Solution 1, just more aggressive)
-    // just more aggressive) is used now. The other 7 experimental
-    // strategies (font-reduce, margin-tighten, combined-mild,
-    // forced-nobudget, natural, absolute-position's separate pipeline,
-    // feedback-loop) have been removed from this function entirely, per
-    // the admin "Claude" tab's own stated philosophy: once a solution is
-    // confirmed correct, it becomes permanent and the others are
-    // removed rather than left selectable.
-    const SPACING_RATIO = 0.75;
-    (pg.paragraphs || []).forEach(function (p) {
-      p.lineTwips = Math.max(BUDGET_LINE_FLOOR_TWIPS, Math.round((p.lineTwips || 276) * SPACING_RATIO));
-      p.spaceAfterTwips = Math.max(
-        BUDGET_SPACE_AFTER_FLOOR_TWIPS,
-        Math.round((p.spaceAfterTwips != null ? p.spaceAfterTwips : 160) * SPACING_RATIO)
-      );
-    });
-    // HONEST LIMITATION (unchanged from before): this is a flat ratio
-    // calibrated against ONE real document (py/calibrate_compaction_ratio.py).
-    // A page whose content is much denser than that calibration case
-    // could still overflow.
-  }
-
-  // ── Solution 8: REAL server-verified feedback loop ─────────────────────
-  // Genuinely different architecture from 1/2/5/6/7 above: instead of
-  // trusting any fixed ratio (calibrated or reasoned), this generates the
-  // document, asks the SERVER to actually render it with LibreOffice and
-  // report the real page count (py: _handle_ocr_check_page_count), and
-  // increases compaction and regenerates if it's still too many pages -
-  // repeating against real ground truth each time, bounded to a handful
-  // of attempts so it can't loop forever on a pathological document.
-  async function buildWithFeedbackLoop(pages, sourcePageCount, logFn) {
-    const MAX_ATTEMPTS = 6;
-    let ratio = 1.0;
-    let lastBlob = null;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      // Re-apply the CURRENT attempt's ratio fresh each time (paragraphs
-      // were already possibly scaled by a previous attempt - always
-      // scale from the page's original captured values, not
-      // compounding shrinkage attempt over attempt).
-      pages.forEach(function (pg) {
-        (pg.paragraphs || []).forEach(function (p) {
-          if (p._origLineTwips == null) p._origLineTwips = p.lineTwips;
-          if (p._origSpaceAfterTwips == null) p._origSpaceAfterTwips = p.spaceAfterTwips;
-          p.lineTwips = Math.max(BUDGET_LINE_FLOOR_TWIPS, Math.round(p._origLineTwips * ratio));
-          p.spaceAfterTwips = Math.max(BUDGET_SPACE_AFTER_FLOOR_TWIPS, Math.round(p._origSpaceAfterTwips * ratio));
-        });
-      });
-      const blob = await buildFlowingDocx(pages); // applyPageHeightBudget no-ops for 'feedback-loop' strategy - compaction is applied above instead
-      lastBlob = blob;
-
-      let pageCount = null;
-      try {
-        const b64 = await new Promise(function (resolve, reject) {
-          const reader = new FileReader();
-          reader.onload = function () { resolve(String(reader.result).split(',')[1]); };
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
-        const resp = await fetch('/api/ocr/check-page-count', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (window.__lexoraAuthToken || '') },
-          body: JSON.stringify({ docxBase64: b64 })
-        });
-        const data = await resp.json();
-        if (data && data.ok) pageCount = data.pageCount;
-        else if (logFn) logFn('Feedback loop: page-count check failed (' + ((data && data.error) || 'unknown') + ') - using this attempt as-is', 'warn');
-      } catch (e) {
-        if (logFn) logFn('Feedback loop: page-count check request failed - using this attempt as-is', 'warn');
-      }
-
-      if (logFn) logFn('Feedback loop attempt ' + attempt + ': ratio=' + ratio.toFixed(2) + ' -> ' + (pageCount == null ? 'unknown' : pageCount) + ' page(s) (source has ' + sourcePageCount + ')', 'info');
-
-      if (pageCount == null || pageCount <= sourcePageCount) {
-        return blob; // real ground truth confirms this fits (or the check itself failed - don't loop forever on that)
-      }
-      ratio -= 0.05; // real evidence says still too many pages - tighten and try again
-      if (ratio < 0.5) break; // don't compress into illegibility chasing a pathological document
-    }
-    if (logFn) logFn('Feedback loop: reached ' + MAX_ATTEMPTS + ' attempts without matching source page count exactly - using the tightest attempt', 'warn');
-    return lastBlob;
-  }
-
-
-  function buildFlowingDocx(pages) {
-    const zip = new JSZip();
-    const jcMap = { left: 'left', center: 'center', right: 'right', justify: 'both' };
-    const media = []; // { relId, file, base64 }
-    let drawIdCounter = 500;
-    let mediaCounter = 0;
-
-    function sectPrXml(pg) {
-      const w = Math.round(pg.wPt * 20), h = Math.round(pg.hPt * 20);
-      const m = pg.margins || { top: MARGIN_TWIPS, right: MARGIN_TWIPS, bottom: MARGIN_TWIPS, left: MARGIN_TWIPS };
-      return '<w:pgSz w:w="' + w + '" w:h="' + h + '"/>' +
-        '<w:pgMar w:top="' + m.top + '" w:right="' + m.right + '" w:bottom="' + m.bottom +
-        '" w:left="' + m.left + '" w:header="720" w:footer="720" w:gutter="0"/>';
-    }
-
-    // One <w:r> per SEGMENT, not per paragraph - a paragraph with a
-    // bold company name followed by regular body text now keeps both
-    // styles instead of collapsing to a single dominant one. A segment
-    // marked lineBreakBefore (address/signature-style paragraphs) opens
-    // with a real <w:br/> so the original hard line break survives
-    // instead of being flattened into flowing, space-joined text.
-    function segRunXml(seg, trackingPt) {
-      const sz = Math.max(2, Math.round((seg.sizePt || 11) * 2));
-      const col = /^[0-9A-F]{6}$/i.test(seg.color || '') ? seg.color.toUpperCase() : '000000';
-      const fam = esc(seg.family || 'Arial');
-      const spacing = trackingPt ? ' <w:spacing w:val="' + Math.round(trackingPt * 20) + '"/>' : '';
-      const br = seg.lineBreakBefore ? '<w:br/>' : '';
-      return '<w:r><w:rPr>' +
-        '<w:rFonts w:ascii="' + fam + '" w:hAnsi="' + fam + '" w:cs="' + fam + '"/>' +
-        (seg.bold ? '<w:b/><w:bCs/>' : '') +
-        (seg.italic ? '<w:i/><w:iCs/>' : '') +
-        '<w:color w:val="' + col + '"/>' +
-        '<w:sz w:val="' + sz + '"/><w:szCs w:val="' + sz + '"/>' + spacing +
-        '</w:rPr>' + br + '<w:t xml:space="preserve">' + esc(seg.text) + '</w:t></w:r>';
-    }
-    // Item - PDF text extraction sometimes represents the space between
-    // two words purely via horizontal KERNING/positioning rather than an
-    // actual space glyph in the text stream - this seems to specifically
-    // happen right at a style change (e.g. regular text ending, a bold
-    // term beginning), which is exactly where a paragraph gets split into
-    // separate segments/runs here. The result: "hereinafter, AF Logistics"
-    // in the source PDF was losing its space and coming out as
-    // "hereinafter,AF Logistics" in the translated output, only ever at
-    // segment boundaries, never within a single (same-style) run of text.
-    // This adds a space back between two adjacent segments' text UNLESS
-    // one is already there, or the boundary is right after opening
-    // punctuation ("(", "[", "{", a quote) or right before closing
-    // punctuation (")", "]", "}", ",", ".", ";", ":", "!", "?", a quote) -
-    // those genuinely shouldn't get a space, so this only fills in the
-    // gap for actual word-to-word boundaries.
-    function v14NeedsSpaceBetween(prevText, nextText) {
-      if (!prevText || !nextText) return false;
-      if (/\s$/.test(prevText) || /^\s/.test(nextText)) return false;
-      if (/[(\[{'"\u2018\u201c]$/.test(prevText)) return false;
-      if (/^[)\]},.;:!?'"\u2019\u201d]/.test(nextText)) return false;
-      return true;
-    }
-    function paragraphRunsXml(p) {
-      const segs = p.segments || [];
-      return segs.map(function (seg, i) {
-        if (!seg.text) return seg.lineBreakBefore ? '<w:r><w:br/></w:r>' : '';
-        let text = seg.text;
-        if (i > 0 && !seg.lineBreakBefore) {
-          const prev = segs[i - 1];
-          if (prev && prev.text && v14NeedsSpaceBetween(prev.text, text)) {
-            text = ' ' + text;
-          }
-        }
-        return segRunXml(Object.assign({}, seg, { text: text }), p.trackingPt);
-      }).join('');
-    }
-
-    // ---- NUMBERING (bullets/numbered clauses) ----
-    // A fixed abstractNum per marker family (bullet / decimal / letters /
-    // roman), and a fresh concrete <w:num> instance per unbroken run of
-    // same-type list paragraphs so each run's numbering restarts at 1 -
-    // exactly like the source document's own clause numbering did.
-    const ABSTRACT_BY_TYPE = { bullet: 0, decimal: 1, lowerLetter: 2, upperLetter: 3, lowerRoman: 4, upperRoman: 5 };
-    const numInstances = []; // { numId, abstractNumId }
-    let nextNumId = 1;
-    let openRun = null; // { type, numId }
-    function numPrFor(listInfo) {
-      if (!listInfo) { openRun = null; return ''; }
-      if (!openRun || openRun.type !== listInfo.type) {
-        const numId = nextNumId++;
-        numInstances.push({ numId: numId, abstractNumId: ABSTRACT_BY_TYPE[listInfo.type] });
-        openRun = { type: listInfo.type, numId: numId };
-      }
-      const lvl = Math.max(0, Math.min(2, listInfo.level || 0));
-      return '<w:numPr><w:ilvl w:val="' + lvl + '"/><w:numId w:val="' + openRun.numId + '"/></w:numPr>';
-    }
-
-    function abstractNumXml(id, type) {
-      const fmtMap = {
-        bullet: { fmt: 'bullet', text: '•', font: 'Symbol' },
-        decimal: { fmt: 'decimal', text: '%1.', font: null },
-        lowerLetter: { fmt: 'lowerLetter', text: '%1.', font: null },
-        upperLetter: { fmt: 'upperLetter', text: '%1.', font: null },
-        lowerRoman: { fmt: 'lowerRoman', text: '%1.', font: null },
-        upperRoman: { fmt: 'upperRoman', text: '%1.', font: null }
-      };
-      const d = fmtMap[type];
-      const rPr = d.font ? '<w:rPr><w:rFonts w:ascii="' + d.font + '" w:hAnsi="' + d.font + '"/></w:rPr>' : '';
-      let lvls = '';
-      for (let lvl = 0; lvl < 3; lvl++) {
-        const indent = 360 + lvl * 360;
-        // Item - the exact, confirmed root cause of every sub-clause
-        // showing "a." "a." instead of "a." "b.": this used the SAME
-        // lvlText ("%1.") for all three ilvl levels. %N in OOXML
-        // numbering refers to the Nth level's OWN counter (1-indexed by
-        // depth), not "whichever level this <w:lvl> node happens to be" -
-        // ilvl=0 needs %1, ilvl=1 needs %2, ilvl=2 needs %3. With every
-        // level hardcoded to %1, a sub-clause at ilvl=1 was displaying
-        // ilvl=0's counter instead of its own - and since nothing at
-        // ilvl=0 was actually incrementing between two sub-clauses of the
-        // same top-level item, that borrowed counter just stayed on "a"
-        // for both of them.
-        const lvlText = d.text.replace('%1', '%' + (lvl + 1));
-        lvls += '<w:lvl w:ilvl="' + lvl + '"><w:start w:val="1"/>' +
-          '<w:numFmt w:val="' + d.fmt + '"/><w:lvlText w:val="' + esc(lvlText) + '"/>' +
-          '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="' + indent + '" w:hanging="360"/></w:pPr>' + rPr + '</w:lvl>';
-      }
-      return '<w:abstractNum w:abstractNumId="' + id + '">' + lvls + '</w:abstractNum>';
-    }
-
-    // ---- IMAGE placement ----
-    // Each image keeps its original left/top position and size (scaled
-    // to EMU) as a floating picture with square text-wrap, so the
-    // paragraphs before and after it in the flow wrap around the same
-    // reserved space the image occupied in the source, instead of the
-    // image being silently dropped or the text ignoring it entirely.
-    function imageXml(img, pg) {
-      drawIdCounter++;
-      mediaCounter++;
-      const relId = 'rIdPic' + mediaCounter;
-      const file = 'media/pic' + mediaCounter + '.jpg';
-      media.push({ id: relId, file: file, base64: img.base64 });
-      const cx = Math.max(1, Math.round(img.wPt * EMU));
-      const cy = Math.max(1, Math.round(img.hPt * EMU));
-      // Item - both earlier positioning attempts were still coordinate
-      // math against a source PDF whose layout translation had already
-      // changed: page-relative absolute (posOffset from the ORIGINAL
-      // PDF's page coordinates) landed on the wrong page once
-      // translated text reflowed the page breaks; paragraph-relative
-      // fixed that, but a signature's original X (its offset from the
-      // PDF's left margin) doesn't mean anything reliable once it's
-      // sitting next to DIFFERENT text of a different length ("MARR
-      // S.p.A." translated is shorter than the source line it used to
-      // share a page position with) - it ended up landing mid-word,
-      // splitting "MARR" from "S.p.A." right where the pen graphic sat.
-      // An inline image sidesteps coordinate math entirely: it's placed
-      // as its own paragraph, right where the sorted `flow` array
-      // (caller) already puts it among the surrounding paragraphs, and
-      // Word lays it out exactly like it would any other line of
-      // content - no absolute or relative offset to get wrong, and it
-      // can never overlap neighbouring text since it isn't floating.
-      return '<w:p><w:r><w:drawing>' +
-        '<wp:inline distT="0" distB="0" distL="0" distR="0">' +
-        '<wp:extent cx="' + cx + '" cy="' + cy + '"/>' +
-        '<wp:effectExtent l="0" t="0" r="0" b="0"/>' +
-        '<wp:docPr id="' + drawIdCounter + '" name="img' + drawIdCounter + '"/><wp:cNvGraphicFramePr/>' +
-        '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-        '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-        '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-        '<pic:nvPicPr><pic:cNvPr id="' + drawIdCounter + '" name="pic.jpg"/><pic:cNvPicPr/></pic:nvPicPr>' +
-        '<pic:blipFill><a:blip r:embed="' + relId + '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>' +
-        '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' + cx + '" cy="' + cy + '"/></a:xfrm>' +
-        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>' +
-        '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>';
-    }
-
-    // Item - a per-page BACKGROUND image (colored bands, borders, logos,
-    // letterhead graphics - the source PDF page with body text painted
-    // out, see pageBg capture in the extraction loop above), inserted as
-    // its own zero-height paragraph right at the start of that page's
-    // content flow (caller). behindDoc="1" + relativeFrom="page" is the
-    // key combination: Word resolves "page" using whichever OUTPUT page
-    // this specific anchor paragraph actually lands on, not a fixed
-    // page-number - so as long as this paragraph is correctly positioned
-    // FIRST in that page's own flow (which the caller guarantees), the
-    // background stays correctly paired with its own content even after
-    // translation reflow shifts which page number that ends up being.
-    function pageBackgroundXml(dataUrl, wPt, hPt) {
-      drawIdCounter++;
-      mediaCounter++;
-      const relId = 'rIdPic' + mediaCounter;
-      const file = 'media/pic' + mediaCounter + '.jpg';
-      const base64 = String(dataUrl || '').split(',')[1] || '';
-      if (!base64) return '';
-      media.push({ id: relId, file: file, base64: base64 });
-      const cx = Math.max(1, Math.round(wPt * EMU));
-      const cy = Math.max(1, Math.round(hPt * EMU));
-      return '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="1" w:lineRule="exact"/></w:pPr><w:r><w:drawing>' +
-        '<wp:anchor behindDoc="1" distT="0" distB="0" distL="0" distR="0" simplePos="0" locked="0" layoutInCell="1" allowOverlap="1" relativeHeight="' + drawIdCounter + '">' +
-        '<wp:simplePos x="0" y="0"/>' +
-        '<wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
-        '<wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>' +
-        '<wp:extent cx="' + cx + '" cy="' + cy + '"/>' +
-        '<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>' +
-        '<wp:docPr id="' + drawIdCounter + '" name="pagebg' + drawIdCounter + '"/><wp:cNvGraphicFramePr/>' +
-        '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-        '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-        '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-        '<pic:nvPicPr><pic:cNvPr id="' + drawIdCounter + '" name="pagebg.jpg"/><pic:cNvPicPr/></pic:nvPicPr>' +
-        '<pic:blipFill><a:blip r:embed="' + relId + '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>' +
-        '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' + cx + '" cy="' + cy + '"/></a:xfrm>' +
-        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>' +
-        '</pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>';
-    }
-
-    // Longest single WORD's rendered width at a given font size - the
-    // real minimum a column can be without forcing an ugly mid-word
-    // break (Word only wraps at spaces/hyphens; a column narrower than
-    // its longest word has no valid break point at all).
-    function v14LongestWordWidthPt(text, sizePt, family) {
-      const words = String(text || '').split(/\s+/).filter(Boolean);
-      let max = 0;
-      words.forEach(function (w) {
-        const width = measureTextPt(w, sizePt, family, false, false);
-        if (width > max) max = width;
-      });
-      return max;
-    }
-
-    // ---- TABLE rendering ----
-    // A detected table becomes a real <w:tbl> (not flowing paragraphs),
-    // with its own column grid and light borders so rows/columns stay
-    // aligned instead of collapsing into one unlabelled run of text.
-    // Column widths start from the source's detected proportions, but
-    // every column is guaranteed at least as wide as its longest actual
-    // word (post-translation, since translated labels are usually
-    // longer than the source) - if that still doesn't fit the page,
-    // the table's font shrinks first (down to a floor) rather than
-    // words being force-broken mid-word.
-    function tableXml(table, pg) {
-      const nCols = table.colStarts.length;
-      const marginLeftPt = pg.margins.left / 20, marginRightPt = pg.margins.right / 20;
-      // Preserve the table's own original horizontal position relative
-      // to the page margin, instead of always snapping it flush to the
-      // page's overall left margin - the page margin is computed from
-      // the TIGHTEST content on the page (which may be some other
-      // paragraph or image), so a table that originally sat further
-      // right/inset than that would otherwise render further left than
-      // it ever was in the source.
-      const tblIndentPt = Math.max(0, table.leftPt - marginLeftPt);
-      const usableWidthPt = pg.wPt - marginLeftPt - marginRightPt - tblIndentPt;
-      const naturalWidths = table.colStarts.map(function (x, i) {
-        const nextX = i < nCols - 1 ? table.colStarts[i + 1] : table.rightPt;
-        return Math.max(24, nextX - x);
-      });
-      const naturalTotal = naturalWidths.reduce(function (a, b) { return a + b; }, 0);
-
-      const CELL_FONT_PT = 8, FLOOR_FONT_PT = 6, PADDING_PT = 10;
-      // Per-GRID-COLUMN minimum: a spanning cell's word-width demand is
-      // split evenly across the columns it covers, since its final
-      // width will be the SUM of those columns.
-      function minWidthsAt(fontPt) {
-        const m = new Array(nCols).fill(16);
-        table.grid.forEach(function (row) {
-          row.forEach(function (cell) {
-            if (!cell || !cell.text) return;
-            const need = (v14LongestWordWidthPt(cell.text, fontPt, cell.family || 'Arial') + PADDING_PT) / cell.span;
-            for (let k = cell.col; k < cell.col + cell.span && k < nCols; k++) {
-              if (need > m[k]) m[k] = need;
-            }
-          });
-        });
-        return m;
-      }
-
-      // Shrink the font in steps until the SUM of per-word minimums
-      // fits the page, or the floor is reached - a smaller (but still
-      // legible) font is always preferable to a word being force-broken.
-      let fontPt = CELL_FONT_PT;
-      let mins = minWidthsAt(fontPt);
-      let minTotal = mins.reduce(function (a, b) { return a + b; }, 0);
-      while (minTotal > usableWidthPt && fontPt > FLOOR_FONT_PT) {
-        fontPt = Math.max(FLOOR_FONT_PT, fontPt - 0.5);
-        mins = minWidthsAt(fontPt);
-        minTotal = mins.reduce(function (a, b) { return a + b; }, 0);
-      }
-
-      // Every column starts AT its own minimum - that floor is never
-      // reduced again. Any page width left over after that is handed
-      // out proportionally to the source's original column widths. If
-      // the minimums alone already exceed the page (a very dense
-      // table even at floor font), the table is simply allowed to run
-      // wider than the page rather than crushing every column below
-      // its own word-fit floor, which previously broke every column's
-      // words at once instead of just the one genuine outlier.
-      let widths;
-      if (minTotal >= usableWidthPt) {
-        widths = mins;
-      } else {
-        const extra = usableWidthPt - minTotal;
-        widths = mins.map(function (m, i) { return m + extra * (naturalWidths[i] / naturalTotal); });
-      }
-      const total = widths.reduce(function (a, b) { return a + b; }, 0);
-
-      const gridCols = widths.map(function (w) { return '<w:gridCol w:w="' + Math.round(w * 20) + '"/>'; }).join('');
-      // Item - only draw a full grid of borders when the source PDF
-      // actually had ruled lines detected for this table (see
-      // hasRuledLines, set from extractOfflineTableLines above) - a
-      // table found purely by text-alignment, with no real drawn border
-      // in the source at all, gets just a thin header-underline instead
-      // (the common convention for "borderless" financial-report
-      // tables: a rule under the header row, nothing else), rather than
-      // a uniform grid that was never actually in the original.
-      const borderXml = table.hasRuledLines
-        ? '<w:tblBorders>' +
-          ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(function (side) {
-            return '<w:' + side + ' w:val="single" w:sz="4" w:space="0" w:color="999999"/>';
-          }).join('') + '</w:tblBorders>'
-        : '<w:tblBorders>' +
-          ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(function (side) {
-            return '<w:' + side + ' w:val="none" w:sz="0" w:space="0" w:color="auto"/>';
-          }).join('') + '</w:tblBorders>';
-      const sz = Math.max(2, Math.round(fontPt * 2));
-      let rowsXml = '';
-      table.grid.forEach(function (row, rowIdx) {
-        let cellsXml = '';
-        // Item - borderless tables (no ruled lines found in the source,
-        // see hasRuledLines above) still get ONE visual cue: a thin rule
-        // under the header row, matching the common real-world
-        // convention for this table style, instead of either a full
-        // grid that was never there or literally zero visual structure
-        // at all.
-        const headerUnderline = (!table.hasRuledLines && rowIdx === 0)
-          ? '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="666666"/>'
-          : '';
-        const shade = (table.rowShades && table.rowShades[rowIdx])
-          ? '<w:shd w:val="clear" w:color="auto" w:fill="' +
-            table.rowShades[rowIdx].map(function (v) { return v.toString(16).padStart(2, '0'); }).join('').toUpperCase() + '"/>'
-          : '';
-        const tcBorders = headerUnderline ? '<w:tcBorders>' + headerUnderline + '</w:tcBorders>' : '';
-        const rowShadeColor = table.rowShades && table.rowShades[rowIdx];
-        // Luminance check: a genuinely DARK header/row fill (common for
-        // a bold-colored header band) needs white text for readability -
-        // the source's own text color at that spot is often black
-        // simply because the PDF renderer draws glyphs in whatever the
-        // page's default text color is, on TOP of the colored fill
-        // underneath, which still looks fine in the original but would
-        // read as black-on-dark-navy (illegible) once shading is added
-        // here without this check.
-        const shadeIsDark = rowShadeColor && (0.299 * rowShadeColor[0] + 0.587 * rowShadeColor[1] + 0.114 * rowShadeColor[2]) < 128;
-        row.forEach(function (cell) {
-          let w = 0;
-          for (let k = cell.col; k < cell.col + cell.span && k < nCols; k++) w += widths[k] || 40;
-          const bold = cell.bold ? '<w:b/><w:bCs/>' : '';
-          const italic = cell.italic ? '<w:i/><w:iCs/>' : '';
-          let col = /^[0-9A-F]{6}$/i.test(cell.color || '') ? cell.color.toUpperCase() : '000000';
-          if (shadeIsDark && col === '000000') col = 'FFFFFF';
-          const fam = esc(cell.family || 'Arial');
-          const span = cell.span > 1 ? '<w:gridSpan w:val="' + cell.span + '"/>' : '';
-          cellsXml += '<w:tc><w:tcPr><w:tcW w:w="' + Math.round(w * 20) + '" w:type="dxa"/>' + span + tcBorders + shade + '</w:tcPr>' +
-            '<w:p><w:pPr><w:spacing w:before="20" w:after="20"/></w:pPr><w:r><w:rPr>' + bold + italic +
-            '<w:rFonts w:ascii="' + fam + '" w:hAnsi="' + fam + '" w:cs="' + fam + '"/>' +
-            '<w:color w:val="' + col + '"/><w:sz w:val="' + sz + '"/><w:szCs w:val="' + sz + '"/></w:rPr>' +
-            '<w:t xml:space="preserve">' + esc(cell.text) + '</w:t></w:r></w:p></w:tc>';
-        });
-        rowsXml += '<w:tr>' + cellsXml + '</w:tr>';
-      });
-      return '<w:tbl><w:tblPr><w:tblW w:w="' + Math.round(total * 20) + '" w:type="dxa"/>' +
-        '<w:tblInd w:w="' + Math.round(tblIndentPt * 20) + '" w:type="dxa"/>' + borderXml +
-        '<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>' + gridCols + '</w:tblGrid>' + rowsXml + '</w:tbl>';
-    }
-
-  let bodyXml = '';
-  let lastPageSectPrWritten = false;
-  pages.forEach(function (pg, pIdx) {
-    pg.margins = computePageMargins(pg);
-    applyPageHeightBudget(pg);
-    const isLastPage = pIdx === pages.length - 1;
-
-      // Interleave paragraphs, images and tables in original vertical
-      // reading order, so an image or table that sat between two
-      // paragraphs in the source still sits between the SAME two
-      // paragraphs here.
-      const flow = pg.paragraphs.map(function (p) { return { kind: 'para', topPt: p.topPt, data: p }; })
-        .concat((pg.images || []).map(function (im) { return { kind: 'image', topPt: im.yPt, data: im }; }))
-        .concat((pg.tables || []).map(function (t) { return { kind: 'table', topPt: t.topPt, data: t }; }));
-      flow.sort(function (a, b) { return a.topPt - b.topPt; });
-
-      // ROOT CAUSE FOUND (confirmed against a real reported document,
-      // not assumed): the page-break condition below used to ALSO
-      // require pg.pageBg to be truthy. For a document with no
-      // letterhead/colored-band design - i.e. a genuinely plain white
-      // page, which is the OVERWHELMING MAJORITY of real-world text
-      // documents including the one this was debugged against -
-      // pg.pageBg is DELIBERATELY null (see the "skip embedding
-      // entirely if this page's cleaned background is just plain
-      // white" optimization in the extraction loop above). That meant
-      // the page-break condition NEVER fired for any plain document,
-      // for ANY page, ever - the entire multi-page source PDF flowed
-      // as one single unbroken stream, with ZERO enforcement of source
-      // page boundaries. Word/LibreOffice then paginated it however
-      // content happened to fit, completely disconnected from where
-      // the source PDF's own pages actually ended - which is exactly
-      // why page 3's content was landing on an output page 4 with no
-      // relationship to the real page 3 boundary at all.
-      //
-      // FIX: the page break is now driven ONLY by "does this source
-      // page have real content" (flow.length > 0), completely
-      // decoupled from whether there's also a background image worth
-      // preserving. Source-page correspondence is a harder requirement
-      // than "don't waste space for plain documents" - preserving it
-      // for EVERY document (plain or designed) matters more than the
-      // old space-saving optimization, which is now handled instead by
-      // the page-height-budget compaction above (applyPageHeightBudget)
-      // minimizing how much any given page needs to spill over, rather
-      // than skipping the boundary that spillage should have respected
-      // in the first place.
-      if (pIdx > 0 && flow.length > 0 && _ocrShouldForceBreak()) {
-        bodyXml += '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
-      }
-
-      // Background image rendering stays conditional on pg.pageBg -
-      // this part genuinely only applies when there's a real design to
-      // preserve, independent of the page-break decision above.
-      if (pg.pageBg && flow.length > 0) {
-        bodyXml += pageBackgroundXml(pg.pageBg, pg.wPt, pg.hPt);
-      }
-
-      flow.forEach(function (item, idx) {
-        const isLastFlowItem = idx === flow.length - 1;
-        if (item.kind === 'image') {
-          bodyXml += imageXml(item.data, pg);
-          if (isLastPage && isLastFlowItem) {
-            bodyXml += '<w:p><w:pPr><w:sectPr>' + sectPrXml(pg) + '</w:sectPr></w:pPr></w:p>';
-            lastPageSectPrWritten = true;
-          }
-          return;
-        }
-        if (item.kind === 'table') {
-          bodyXml += tableXml(item.data, pg);
-          // OOXML requires a paragraph immediately following a table
-          // (a table can't be the literal last thing before a section
-          // break or the body's end) - this doubles as that spacer and,
-          // when the table is the page's last item, carries the actual
-          // section-break properties.
-          bodyXml += '<w:p>' + (isLastPage && isLastFlowItem ? '<w:pPr><w:sectPr>' + sectPrXml(pg) + '</w:sectPr></w:pPr>' : '') + '</w:p>';
-          if (isLastPage && isLastFlowItem) lastPageSectPrWritten = true;
-          return;
-        }
-        const p = item.data;
-        const runsXml = paragraphRunsXml(p);
-        const isLastParagraph = isLastPage && isLastFlowItem;
-        const pPr = '<w:pPr><w:spacing w:before="0" w:after="' + (p.spaceAfterTwips != null ? p.spaceAfterTwips : 160) +
-          '" w:line="' + (p.lineTwips || 276) + '" w:lineRule="auto"/>' +
-          '<w:jc w:val="' + (jcMap[p.align] || 'left') + '"/>' +
-          numPrFor(p.listInfo) +
-          (p.rtl ? '<w:bidi/>' : '') +
-          (isLastParagraph ? '<w:sectPr>' + sectPrXml(pg) + '</w:sectPr>' : '') +
-          '</w:pPr>';
-        bodyXml += '<w:p>' + pPr + runsXml + '</w:p>';
-        if (isLastParagraph) lastPageSectPrWritten = true;
-      });
-
-      // Item - genuine root cause of a stray, entirely blank trailing
-      // page (3-page source PDF becoming 5 output pages, with the last
-      // one blank): this specifically EXCLUDED the case where the LAST
-      // PDF page's own flow is empty (e.g. that page's real content is
-      // reserved into a background/image with nothing else extractable
-      // as a paragraph, or the page break inserted above for a detected
-      // per-page background pushed onto a fresh page with nothing after
-      // it). When that happens, no closing sectPr paragraph was EVER
-      // written for it - leaving Word to end the document mid-section,
-      // which routinely renders as a dangling extra blank page rather
-      // than cleanly finishing on the previous page's content.
-      if (flow.length === 0 && !isLastPage) {
-        bodyXml += '<w:p><w:pPr><w:sectPr>' + sectPrXml(pg) + '</w:sectPr></w:pPr></w:p>';
-      }
-    });
-
-    // SECOND, independent cause of the SAME "3-page source PDF -> 5
-    // output pages, blank last page" symptom (confirmed via real
-    // OOXML inspection, not assumed): the block above already writes
-    // a closing <w:sectPr> INSIDE the last real paragraph/image/table's
-    // own <w:pPr> for the last page (see lastPageSectPrWritten). The
-    // trailing body-level <w:sectPr> below is REQUIRED when that never
-    // happened (e.g. the very last page's flow was genuinely empty),
-    // but was previously being written UNCONDITIONALLY regardless -
-    // producing a paragraph with its own embedded closing sectPr
-    // immediately followed by a second, completely empty section (a
-    // <w:sectPr> as a bare <w:body> child with no paragraph before the
-    // next one), which Word/LibreOffice render as one extra blank page
-    // to satisfy "every section needs at least an empty page". Only
-    // emit it now if the loop above never already closed the last
-    // section.
-    const trailingSectPr = lastPageSectPrWritten
-      ? ''
-      : '<w:sectPr>' + sectPrXml(pages[pages.length - 1]) + '</w:sectPr>';
-
-    const documentXml =
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
-'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ' +
-'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
-'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ' +
-'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
-'<w:body>' + bodyXml +
-trailingSectPr + '</w:body></w:document>';
-
-    const contentTypes =
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-'<Default Extension="xml" ContentType="application/xml"/>' +
-(media.length ? '<Default Extension="jpg" ContentType="image/jpeg"/>' : '') +
-'<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
-'<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' +
-'<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>' +
-'</Types>';
-
-    zip.file('[Content_Types].xml', contentTypes);
-
-    zip.file('_rels/.rels',
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
-'</Relationships>');
-
-    zip.file('word/styles.xml',
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
-'<w:docDefaults><w:rPrDefault><w:rPr>' +
-'<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/>' +
-'</w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
-
-    // numbering.xml: fixed abstractNums (one per marker family) + one
-    // concrete <w:num> per detected list run (built while walking the
-    // paragraphs above, in numInstances).
-    let numberingXml =
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">';
-    Object.keys(ABSTRACT_BY_TYPE).forEach(function (type) {
-      numberingXml += abstractNumXml(ABSTRACT_BY_TYPE[type], type);
-    });
-    numInstances.forEach(function (n) {
-      numberingXml += '<w:num w:numId="' + n.numId + '"><w:abstractNumId w:val="' + n.abstractNumId + '"/></w:num>';
-    });
-    numberingXml += '</w:numbering>';
-    zip.file('word/numbering.xml', numberingXml);
-
-    zip.file('word/document.xml', documentXml);
-
-    let relsXml =
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-'<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
-'<Relationship Id="rIdNumbering" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>';
-    media.forEach(function (m) {
-      relsXml += '<Relationship Id="' + m.id + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="' + m.file + '"/>';
-    });
-    relsXml += '</Relationships>';
-    zip.file('word/_rels/document.xml.rels', relsXml);
-    media.forEach(function (m) { zip.file('word/' + m.file, m.base64, { base64: true }); });
-
-    return zip.generateAsync({ type: 'blob',
-      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
-  }
-
-  function buildDocx(pages, includeBg, renderPageExtra){
-    const zip = new JSZip();
-    const wPt = pages[0].wPt, hPt = pages[0].hPt;
-    const pgW = Math.round(wPt * 20), pgH = Math.round(hPt * 20);
-
-    let bodyXml = '';
-    const rels = [];
-    // MULTI-PAGE FIX: har page = apna paragraph + apna page-sized section.
-    // positionV paragraph-relative hai, isliye har page ke boxes us page ke
-    // paragraph se position lete hain — warna page 2 ke boxes page 1 par
-    // overlap/shift ho jaate the (page 1 blank dikhta tha).
-    function sectPrXml(pg){
-      const w = Math.round(pg.wPt * 20), h = Math.round(pg.hPt * 20);
-      return '<w:pgSz w:w="' + w + '" w:h="' + h + '"/>' +
-        '<w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/>';
-    }
-    pages.forEach(function(pg, i){
-      let runs = '';
-      if (includeBg && pg.jpegBase64){
-        const relId = 'rIdImg' + (i + 1);
-        rels.push({ id: relId, file: 'media/page' + (i + 1) + '.jpg', data: pg.jpegBase64 });
-        runs += bgImageXml(relId, pg.wPt, pg.hPt);
-      }
-      // renderPageExtra, when given, REPLACES the default per-line
-      // rendering below - used by the paragraph-box mode (real Word
-      // wrapping, no overflow risk - see paragraphBoxXml's own comment)
-      // instead of the original fixed-width non-wrapping per-line boxes.
-      // Kept as an OPTIONAL parameter: existing 2-arg callers (e.g. the
-      // vision-OCR hybrid pipeline) are completely unaffected - this
-      // only changes behavior when a caller explicitly opts in - rather
-      // than duplicating this function's zip/rels/sectPr scaffolding
-      // into a second near-identical function that could silently drift
-      // out of sync with this one over time.
-      if (renderPageExtra) {
-        runs += renderPageExtra(pg, i);
-      } else {
-        pg.lines.forEach(function(L){
-          if (L.runs.some(r => r.text && r.text.trim())) runs += textBoxXml(L);
-        });
-      }
-      // Real embedded pictures/signatures (pg.images, extracted earlier
-      // in buildOfflineDocxBlob - {xPt,yPt,wPt,hPt,base64} JPEGs) -
-      // previously NOT carried into this rendering path at all (a known,
-      // explicitly documented limitation when Solution 9 was first
-      // built). Added now that Solution 9 is the user's preferred
-      // strategy and the missing signature was reported as the one real
-      // gap. Independent of includeBg - a signature is its own picture,
-      // not part of the page background.
-      (pg.images || []).forEach(function (im, imIdx) {
-        if (!im.base64) return;
-        const relId = 'rIdPageImg' + (i + 1) + '_' + (imIdx + 1);
-        rels.push({ id: relId, file: 'media/pageimg' + (i + 1) + '_' + (imIdx + 1) + '.jpg', data: im.base64 });
-        runs += floatingImageXml(relId, im.xPt, im.yPt, im.wPt, im.hPt, 'SIG');
-      });
-      if (i < pages.length - 1){
-        bodyXml += '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="' +
-          Math.round(pg.hPt * 20) + '" w:lineRule="exact"/>' +
-          '<w:sectPr>' + sectPrXml(pg) + '<w:type w:val="nextPage"/></w:sectPr>' +
-          '</w:pPr>' + runs + '</w:p>';
-      } else {
-        bodyXml += '<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>' + runs + '</w:p>';
-      }
-    });
-
-    const documentXml =
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
-'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ' +
-'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
-'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ' +
-'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ' +
-'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" ' +
-'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" ' +
-'xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" ' +
-'mc:Ignorable="w14 wp14">' +
-'<w:body>' + bodyXml +
-'<w:sectPr>' + sectPrXml(pages[pages.length - 1]) + '</w:sectPr></w:body></w:document>';
-
-    let relsXml =
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-'<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>';
-    rels.forEach(function(r){
-      relsXml += '<Relationship Id="' + r.id + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="' + r.file + '"/>';
-    });
-    relsXml += '</Relationships>';
-
-    zip.file('[Content_Types].xml',
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-'<Default Extension="xml" ContentType="application/xml"/>' +
-'<Default Extension="jpg" ContentType="image/jpeg"/>' +
-'<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
-'<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' +
-'</Types>');
-
-    zip.file('_rels/.rels',
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
-'</Relationships>');
-
-    zip.file('word/styles.xml',
-'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-'<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
-'<w:docDefaults><w:rPrDefault><w:rPr>' +
-'<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/>' +
-'</w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
-
-    zip.file('word/document.xml', documentXml);
-    zip.file('word/_rels/document.xml.rels', relsXml);
-    rels.forEach(function(r){ zip.file('word/' + r.file, r.data, { base64: true }); });
-
-    return zip.generateAsync({ type: 'blob',
-      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
-  }
-
-  async function extractColors(page){
-    const F = pdfjsLib.OPS;
-    const ops = await page.getOperatorList();
-    const out = [];
-    let cur = '000000';
-    // Item - root cause of stray/wrong text colors (a gray "666666" or
-    // similar showing up on text that should be plain black): this
-    // never tracked PDF's own save/restore (q/Q) state at all. A fill
-    // color set temporarily for some OTHER graphic element (a table
-    // rule, a decorative shape, a border) inside its own save/restore
-    // block is meant to be forgotten the moment that block's restore
-    // happens - but `cur` here just kept whatever the last color-set op
-    // was, permanently, regardless of save/restore, so ANY such
-    // temporary graphic color happening to appear before real text in
-    // the content stream leaked into that text's color entirely by
-    // accident. Tracking a color stack alongside save/restore (the same
-    // pattern already used for CTM tracking in extractOfflineImages/
-    // extractOfflineTableLines) makes this respect the PDF's own
-    // scoping the way any real renderer would.
-    const colorStack = [];
-    for (let i = 0; i < ops.fnArray.length; i++){
-      const fn = ops.fnArray[i], args = ops.argsArray[i] || [];
-      if (fn === F.save) {
-        colorStack.push(cur);
-      } else if (fn === F.restore) {
-        if (colorStack.length) cur = colorStack.pop();
-      } else if (fn === F.setFillRGBColor && args.length >= 3){
-        cur = toHex(args[0], args[1], args[2]);
-      } else if (fn === F.setFillGray && args.length >= 1){
-        cur = toHex(args[0], args[0], args[0]);
-      } else if (fn === F.setFillCMYKColor && args.length >= 4){
-        const c=args[0],m=args[1],y=args[2],k=args[3];
-        cur = toHex((1-c)*(1-k),(1-m)*(1-k),(1-y)*(1-k));
-      } else if (fn === F.showText || fn === F.showSpacedText ||
-                 fn === F.nextLineShowText || fn === F.nextLineSetSpacingShowText){
-        out.push(cur);
-      }
-    }
-    return out;
-  }
-
-  async function resolveFonts(page, items){
-    const map = {};
-    const names = [...new Set(items.map(i => i.fontName))];
-    for (const n of names){
-      let info = { bold: false, italic: false, family: null };
-      try {
-        const f = await new Promise(function(res){
-          try { page.commonObjs.get(n, res); } catch(e){ res(null); }
-          setTimeout(() => res(null), 300);
-        });
-        if (f && f.name){
-          let ps = f.name.replace(/^[A-Z]{6}\+/, ''); // subset prefix hatao
-          info.bold = /bold|black|heavy/i.test(ps);
-          info.italic = /italic|oblique/i.test(ps);
-          info.family = ps.split(/[-,]/)[0].replace(/(MT|PS|Std|Pro)$/,'').trim();
-        }
-      } catch(e){}
-      map[n] = info;
-    }
-    return map;
-  }
-
-  function genericFamily(cssFamily){
-    if (!cssFamily) return 'Arial';
-    if (/serif/i.test(cssFamily) && !/sans/i.test(cssFamily)) return 'Times New Roman';
-    if (/mono/i.test(cssFamily)) return 'Courier New';
-    return 'Arial';
-  }
-
-  // ---- IMAGE REGION DETECTION (for "space for image" reservation) ----
-  // text-based mode only ever looked at the PDF's TEXT layer - any real
-  // embedded image (logo, stamp, photo, diagram) was invisible to it, so
-  // it was silently dropped from the flowing output entirely. This walks
-  // the raw content-stream operator list, tracking the CTM (current
-  // transformation matrix) through save/restore/transform ops exactly as
-  // a PDF renderer would, and for every paintImageXObject/paintJpegXObject
-  // op computes where the image's unit square lands in page space. That
-  // gives real page-coordinate boxes we can later crop out of the
-  // rendered page canvas and re-insert as their own picture in the
-  // flowing document, with the surrounding paragraphs reading in the
-  // same order as before/after it.
-  async function extractOfflineImages(page, pageH, pageNo) {
-    const F = pdfjsLib.OPS;
-    let ops;
-    try { ops = await page.getOperatorList(); } catch (e) { return []; }
-
-    // Signature/form-field WIDGET annotations (e-signature fields, "sign
-    // here" boxes) sometimes surface their appearance-stream artwork
-    // through the same paint ops as real page content - that copy is
-    // dropped (see overlapsAnnotation below) so it never becomes a
-    // SECOND, duplicate picture. But the annotation itself may be a
-    // real, meaningful signature (someone's actual pen-drawn signature,
-    // captured as vector paths inside a nested Form XObject the way
-    // most e-signature platforms render one - never a paintImageXObject
-    // op this operator-list walk can see at all) - dropping it entirely
-    // was throwing away real signed content, not just placeholder
-    // stamps. Any Widget/Sig annotation that actually HAS visible
-    // appearance content (hasAppearance - an unsigned, still-blank
-    // field has none) is captured as its own image region instead, to
-    // be cropped straight from the rendered page canvas below (the one
-    // place that DOES know how to paint whatever's really inside a
-    // signature field, vector paths included).
-    let annotRects = [];
-    let signatureRects = [];
-    try {
-      const annots = await page.getAnnotations({ intent: 'display' });
-      const widgetAnnots = (annots || []).filter(function (a) { return a.subtype === 'Widget' || a.fieldType === 'Sig'; });
-      annotRects = widgetAnnots.map(function (a) {
-        const r = a.rect; // [x1, y1, x2, y2] in PDF user space (bottom-origin)
-        const x0 = Math.min(r[0], r[2]), x1 = Math.max(r[0], r[2]);
-        const y0 = Math.min(r[1], r[3]), y1 = Math.max(r[1], r[3]);
-        return { xPt: x0, yPt: pageH - y1, wPt: x1 - x0, hPt: y1 - y0 };
-      });
-      signatureRects = widgetAnnots
-        // hasAppearance === false means pdf.js is sure this field is
-        // still blank/unsigned (nothing to crop); treat anything else
-        // (true, or the property missing entirely on an older pdf.js
-        // build) as "assume it might have real content" - the cost of
-        // over-including an actually-blank field is one empty picture
-        // in the output, not silently losing a real signature because
-        // of a property name that turned out not to exist.
-        .filter(function (a) { return a.hasAppearance !== false; })
-        .map(function (a) {
-          const r = a.rect;
-          const x0 = Math.min(r[0], r[2]), x1 = Math.max(r[0], r[2]);
-          const y0 = Math.min(r[1], r[3]), y1 = Math.max(r[1], r[3]);
-          return { xPt: x0, yPt: pageH - y1, wPt: x1 - x0, hPt: y1 - y0 };
-        });
-    } catch (e) { /* annotations optional - proceed without the exclusion/signature lists */ }
-    function overlapsAnnotation(box) {
-      return annotRects.some(function (a) {
-        const ox = Math.min(box.xPt + box.wPt, a.xPt + a.wPt) - Math.max(box.xPt, a.xPt);
-        const oy = Math.min(box.yPt + box.hPt, a.yPt + a.hPt) - Math.max(box.yPt, a.yPt);
-        return ox > 0 && oy > 0;
-      });
-    }
-
-    const images = signatureRects.slice();
-    const stack = [];
-    let ctm = [1, 0, 0, 1, 0, 0];
-    function concat(base, add) {
-      return [
-        add[0] * base[0] + add[1] * base[2],
-        add[0] * base[1] + add[1] * base[3],
-        add[2] * base[0] + add[3] * base[2],
-        add[2] * base[1] + add[3] * base[3],
-        add[4] * base[0] + add[5] * base[2] + base[4],
-        add[4] * base[1] + add[5] * base[3] + base[5]
-      ];
-    }
-    for (let i = 0; i < ops.fnArray.length; i++) {
-      const fn = ops.fnArray[i], args = ops.argsArray[i] || [];
-      if (fn === F.save) {
-        stack.push(ctm.slice());
-      } else if (fn === F.restore) {
-        ctm = stack.length ? stack.pop() : ctm;
-      } else if (fn === F.transform) {
-        ctm = concat(ctm, args);
-      } else if (fn === F.paintFormXObjectBegin) {
-        // Entering a Form XObject (letterheads/logos are often wrapped
-        // in one) applies its own matrix on top of the current CTM,
-        // exactly like an explicit "cm" - without this, any image drawn
-        // inside the form inherits the OUTER transform only and lands
-        // at the wrong page position.
-        stack.push(ctm.slice());
-        if (args && args[0]) ctm = concat(ctm, args[0]);
-      } else if (fn === F.paintFormXObjectEnd) {
-        ctm = stack.length ? stack.pop() : ctm;
-      } else if (fn === F.paintImageXObject || fn === F.paintJpegXObject ||
-                 fn === F.paintImageMaskXObject) {
-        const pts = [[0, 0], [1, 0], [0, 1], [1, 1]].map(function (p) {
-          return [ctm[0] * p[0] + ctm[2] * p[1] + ctm[4], ctm[1] * p[0] + ctm[3] * p[1] + ctm[5]];
-        });
-        const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
-        const minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
-        const minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
-        const wPt = maxX - minX, hPt = maxY - minY;
-        // Skip slivers - hairline rules/underlines are sometimes drawn as
-        // 1px-tall images and shouldn't reserve a picture box.
-        if (wPt < 10 || hPt < 10) continue;
-        const box = { xPt: minX, yPt: pageH - maxY, wPt: wPt, hPt: hPt };
-        if (overlapsAnnotation(box)) continue;
-        images.push(box);
-      }
-    }
-    if (images.length) log('P' + pageNo + ': ' + images.length + ' image region(s) detected', 'info');
-    return images;
-  }
-
-  async function extractOfflinePage(page, vp1, pageNo){
-    const tc = await page.getTextContent();
-    let colors = [];
-    try { colors = await extractColors(page); } catch(e){ log('P' + pageNo + ' color extract fail: ' + e.message, 'warn'); }
-    // Item - colors.length and tc.items.length routinely don't match
-    // exactly (extractColors counts one entry per raw showText-family
-    // OPERATOR call in the content stream, while tc.items is PDF.js's
-    // OWN text-run segmentation, which splits/merges runs differently -
-    // two different units of counting that were never actually
-    // guaranteed to line up 1:1 in the first place). This used to
-    // discard EVERY colour on the page the moment the two totals
-    // disagreed even slightly, falling back to plain black for
-    // literally all text - losing real colour information (e.g. a red
-    // warning clause, a blue hyperlink) on what was probably just a
-    // handful of runs near the mismatch, not the whole page. Using
-    // colors[idx] directly instead: both arrays are still built in the
-    // same stream/reading order, so a positional lookup is a reasonable
-    // best-effort match per item, and simply falls back to black for
-    // any individual item beyond what colour data is available -
-    // instead of an all-or-nothing black wash for the entire page over
-    // what's usually only a small count discrepancy.
-    if (colors.length && colors.length !== tc.items.length) {
-      log('P' + pageNo + ': color count is ' + colors.length + ' vs ' + tc.items.length + ' text item(s) - matching by position, not discarding', 'info');
-    }
-
-    const fontMap = await resolveFonts(page, tc.items);
-    const pageH = vp1.height;
-
-    // Har text item → run with exact metrics
-    const runs = [];
-    tc.items.forEach(function(it, idx){
-      if (!it.str || !it.str.trim()) return;
-      const tr = it.transform;
-      const fontH = Math.hypot(tr[2], tr[3]) || Math.abs(tr[3]) || 10; // exact font size (pt)
-      const st = tc.styles[it.fontName] || {};
-      const fi = fontMap[it.fontName] || {};
-      runs.push({
-        text: it.str,
-        x: tr[4],
-        yBase: tr[5],                                  // baseline (PDF coords, bottom-origin)
-        w: it.width || (it.str.length * fontH * 0.5),
-        sizePt: fontH,
-        ascent: (typeof st.ascent === 'number' && st.ascent > 0) ? st.ascent : 0.85,
-        descent: (typeof st.descent === 'number') ? Math.abs(st.descent) : 0.2,
-        bold: !!fi.bold,
-        italic: !!fi.italic,
-        family: fi.family || genericFamily(st.fontFamily),
-        color: colors[idx] || '000000',
-        srcIdx: idx   // original PDF content-stream order - the actual
-                       // LOGICAL reading order, independent of visual
-                       // x-position. Needed because right-to-left text
-                       // sorted by x ends up in reverse reading order,
-                       // and reversing that array again doesn't
-                       // reliably restore correct order once embedded
-                       // Latin numbers/punctuation (e.g. "(131)",
-                       // "1435/4/3") are mixed into the RTL line -
-                       // proper bidi text needs the ORIGINAL order, not
-                       // a blanket reversal.
-      });
-    });
-
-    // ---- Line grouping: same baseline ke runs ek line ----
-    runs.sort(function(a,b){ return (b.yBase - a.yBase) || (a.x - b.x); });
-    const rows = [];
-    runs.forEach(function(r){
-      const row = rows.find(function(R){ return Math.abs(R.yBase - r.yBase) < Math.max(2, r.sizePt * 0.4); });
-      if (row){ row.items.push(r); row.yBase = (row.yBase + r.yBase) / 2; }
-      else rows.push({ yBase: r.yBase, items: [r] });
-    });
-
-    // ---- Har row ko horizontal gaps par split (table columns alag boxes) ----
-    // CONFIRMED REAL BUG (found via real reported document, a dense
-    // bilingual multi-column government contract form): this row-split
-    // already correctly separates a multi-column row into distinct
-    // line/box segments at the right x-gaps - that part was always
-    // correct. But the resulting segments were always pushed into
-    // `lines` in ascending-x (left-to-right) order, regardless of
-    // whether the ROW's own reading direction is right-to-left. For a
-    // row like [English label (x=66)] [Arabic value (x=294)] [Arabic
-    // label (x=493)] whose TRUE reading order is right-to-left (this
-    // is an RTL-templated form; English labels sit at the LEFT end of
-    // an otherwise-RTL row), left-to-right push order put the segments
-    // in exactly the wrong sequence, which propagated directly into
-    // wrong reading_order for translation - confirmed as the actual
-    // cause of severely scrambled translated output on a real
-    // document. Fix: collect a row's segments first, decide the row's
-    // own direction (RTL if most of its segments are RTL text), and
-    // push them in READING order (reversed, right-to-left, for an
-    // RTL-dominant row) - geometry (xPt/wPt) for each segment is
-    // completely unaffected, only the ORDER they're appended to
-    // `lines` (and therefore reading_order downstream) changes.
-    const lines = [];
-    rows.forEach(function(R){
-      R.items.sort(function(a,b){ return a.x - b.x; });
-      const rowSegments = [];
-      let seg = [R.items[0]];
-      for (let i = 1; i < R.items.length; i++){
-        const prev = seg[seg.length - 1], cur = R.items[i];
-        const gap = cur.x - (prev.x + prev.w);
-        if (gap > Math.max(prev.sizePt, cur.sizePt) * 1.5){
-          rowSegments.push(seg); seg = [cur];
-        } else {
-          // agar visible gap hai par space missing, ek space daal do
-          if (gap > Math.max(prev.sizePt, cur.sizePt) * 0.15 && !/\s$/.test(prev.text) && !/^\s/.test(cur.text)){
-            prev.text += ' ';
-          }
-          seg.push(cur);
-        }
-      }
-      rowSegments.push(seg);
-
-      const rtlSegCount = rowSegments.filter(function (s) { return s.some(function (r) { return hasRTL(r.text); }); }).length;
-      const rowIsRtl = rtlSegCount > rowSegments.length / 2;
-      const orderedSegments = rowIsRtl ? rowSegments.slice().reverse() : rowSegments;
-      orderedSegments.forEach(function (s) { lines.push(makeLine(s, pageH)); });
-    });
-    return lines;
-  }
-
-  function makeLine(seg, pageH){
-    const x0 = Math.min.apply(null, seg.map(r => r.x));
-    const x1 = Math.max.apply(null, seg.map(r => r.x + r.w));
-    const maxAsc  = Math.max.apply(null, seg.map(r => r.ascent  * r.sizePt));
-    const maxDesc = Math.max.apply(null, seg.map(r => r.descent * r.sizePt));
-    const yBase = seg[0].yBase;
-    const rtl = seg.some(r => hasRTL(r.text));
-    // For an RTL line, reading order is NOT "sorted by x" (that's
-    // visual/left-to-right order, which is backwards for Arabic/Hebrew
-    // text) - it's the order the PDF's own content stream drew the
-    // glyphs in, which is the true logical reading order. Geometry
-    // (xPt/wPt/etc, above) stays based on visual position regardless;
-    // only which order the TEXT gets read/joined in changes here.
-    const ordered = rtl ? seg.slice().sort(function (a, b) { return a.srcIdx - b.srcIdx; }) : seg;
-    return {
-      xPt: x0,
-      yPt: pageH - yBase - maxAsc,      // top-left, exact — koi shift nahi
-      wPt: x1 - x0,                      // sirf sentence jitni width
-      hPt: maxAsc + maxDesc,             // sabse bade text ki height
-      rtl: rtl,
-      runs: ordered.map(function(r){
-        return { text: r.text, sizePt: r.sizePt, bold: r.bold, italic: r.italic, color: r.color, family: r.family };
-      })
-    };
-  }
-
-  async function buildBoxBasedTranslatedDocxBlob(file, opts, logFn) {
-    // NEW, per explicit direction: real per-line bounding-box (Solution
-    // 9 style, absolute x/y/w/h) translation pipeline for the "No
-    // Aspose" path - genuinely reuses every existing piece of
-    // infrastructure rather than rebuilding any of it:
-    //   - extractOfflinePage/autofitPage: same real pdf.js line
-    //     extraction this file already uses.
-    //   - v14GroupLinesIntoParagraphs: same paragraph-grouping already
-    //     used for the flowing-paragraph path - here it decides which
-    //     LINES get the same paragraph_id, so a paragraph spanning
-    //     multiple boxes is translated as ONE merged unit, not each box
-    //     in isolation, matching the explicit requirement.
-    //   - v14TranslateAllPages(..., true)/v14ApplyTranslations/
-    //     v14ReflowTextIntoBlocks: the SAME merge-translate-then-
-    //     redistribute-across-original-box-widths mechanism the
-    //     vision-based pipeline already uses (previously opt-in only
-    //     for that caller) - reused here rather than a second
-    //     implementation.
-    //   - v14FindSmartFontSize: the SAME real (Canvas-measured, binary-
-    //     search) font-fit mechanism already built - triggered by a
-    //     character-count comparison (translated vs original length)
-    //     per explicit direction, rather than always re-measuring
-    //     every box regardless of whether translation even made it
-    //     longer.
-    //   - buildDocx/textBoxXml: the SAME Solution 9 renderer, already
-    //     fixed (manual inter-word spacing, no jc="distribute").
-    // Genuinely NEW pieces: the character-count-based sizing GATE, and
-    // RTL/LTR box position-mirroring (a box's own x-coordinate is
-    // mirrored within the page - new_x = pageWidth - old_x - width -
-    // when the target language's direction differs from the line's
-    // original direction; this is a DIFFERENT mechanism from
-    // _fix_paragraph_direction's margin-mirroring on the Aspose side,
-    // since these boxes are absolutely positioned by coordinate, not
-    // paragraph indent).
-    if (typeof logFn === 'function') _log = logFn;
-    opts = opts || {};
-    const model = opts.model || (window.COMPANY_INFO && window.COMPANY_INFO.textExtractionModel) || 'google/gemini-2.5-flash';
-    const targetLang = opts.targetLang || 'original';
-    const keepOriginal = !targetLang || String(targetLang).toLowerCase() === 'original';
-    const wantRtl = !keepOriginal && typeof v14IsRtlLanguage === 'function' && v14IsRtlLanguage(targetLang);
-    if (typeof pdfjsLib === 'undefined') throw new Error('pdf.js failed to load');
-    if (typeof JSZip === 'undefined') throw new Error('JSZip failed to load');
-
-    const buf = await file.arrayBuffer();
-    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-    let sampleItems = 0;
-    for (let sp = 1; sp <= Math.min(2, pdf.numPages); sp++) {
-      const tc0 = await (await pdf.getPage(sp)).getTextContent();
-      sampleItems += tc0.items.filter(function (it) { return it.str && it.str.trim(); }).length;
-    }
-    if (sampleItems < 3) {
-      throw new Error('This PDF looks scanned/image-based — box-based mode only processes text-based PDFs.');
-    }
-
-    const pages = [];
-    const allBlocks = [];       // flat, translation-pipeline-shaped entries, one per line
-    const blockToLine = {};     // block id -> the actual line object (so results can be written straight back)
-    let blockCounter = 0;
-
-    for (let p = 1; p <= pdf.numPages; p++) {
-      const page = await pdf.getPage(p);
-      const vp1 = page.getViewport({ scale: 1 });
-      const lines = await extractOfflinePage(page, vp1, p);
-      if (lines.length) autofitPage(lines, vp1.width, vp1.height, p);
-      const rawImages = await extractOfflineImages(page, vp1.height, p);
-
-      const paragraphs = v14GroupLinesIntoParagraphs(lines);
-      paragraphs.forEach(function (paraLines, paraIdx) {
-        const paragraphId = paraLines.length > 1 ? ('p' + p + '_' + paraIdx) : undefined;
-        paraLines.forEach(function (line) {
-          const text = (line.runs || []).map(function (r) { return r.text || ''; }).join('').trim();
-          if (!text) return;
-          blockCounter++;
-          const id = 'ln' + blockCounter;
-          const firstRun = (line.runs && line.runs[0]) || {};
-          const sizePt = firstRun.sizePt || 11;
-          allBlocks.push({
-            id: id,
-            page: p,
-            paragraph_id: paragraphId,
-            reading_order: blockCounter,
-            text: text,
-            language: 'unknown',
-            direction: line.rtl ? 'rtl' : 'ltr',
-            width: line.wPt * 96 / 72,   // px, to match v14ReflowTextIntoBlocks/v14MeasureTextWidthPx's units
-            font_size_px: sizePt * 96 / 72,
-            style: firstRun.bold ? 'bold' : '',
-          });
-          blockToLine[id] = line;
-        });
-      });
-
-      pages.push({ wPt: vp1.width, hPt: vp1.height, lines: lines, images: rawImages, pageNo: p });
-    }
-
-    if (!keepOriginal && allBlocks.length > 0) {
-      log('Translating extracted text to ' + targetLang + ' (' + allBlocks.length + ' line(s), paragraph-merged where applicable)...');
-      const translationResult = await v14TranslateAllPages(model, allBlocks, targetLang, true);
-      const applied = v14ApplyTranslations(allBlocks, translationResult.translations || []);
-
-      applied.blocks.forEach(function (b) {
-        const line = blockToLine[b.id];
-        if (!line) return;
-        const originalText = (line.runs || []).map(function (r) { return r.text || ''; }).join('').trim();
-        const translatedText = b.text || '';
-        if (!translatedText) return;  // nothing came back for this line - leave it as the original text untouched
-
-        // --- Character-count comparison decides whether size needs to
-        // change at all, per explicit direction - not every box gets
-        // re-measured regardless of whether translation even made it
-        // longer. ---
-        const firstRun = (line.runs && line.runs[0]) || {};
-        const originalSizePt = firstRun.sizePt || 11;
-        let newSizePt = originalSizePt;
-        if (translatedText.length > originalText.length) {
-          const fit = v14FindSmartFontSize(translatedText, line.wPt * 96 / 72, line.hPt * 96 / 72, !!firstRun.bold);
-          newSizePt = Math.min(originalSizePt, fit.fontSize * 72 / 96);
-        }
-
-        // --- RTL/LTR box position-mirroring: only the BOX's own
-        // x-coordinate changes (page-relative mirror); width/height are
-        // untouched, matching "same width, sides swapped" exactly as
-        // for the Aspose-side margin mirror, just expressed as an
-        // absolute coordinate instead of a paragraph indent. ---
-        if (!keepOriginal && wantRtl !== line.rtl) {
-          const pageForThisLine = pages.find(function (pg) { return pg.pageNo === line.pageNo || pg.lines.indexOf(line) !== -1; });
-          const pageWidthPt = pageForThisLine ? pageForThisLine.wPt : line.xPt + line.wPt;
-          line.xPt = Math.max(0, pageWidthPt - line.xPt - line.wPt);
-          line.rtl = wantRtl;
-        }
-
-        line.runs = [{
-          text: translatedText,
-          sizePt: newSizePt,
-          bold: !!firstRun.bold,
-          italic: !!firstRun.italic,
-          color: firstRun.color,
-          family: firstRun.family,
-        }];
-      });
-
-      // --- Untranslated-box retry pass, per explicit direction:
-      // confirmed real bug against a real reported document - roughly
-      // 6% of lines (short, isolated label fragments, e.g. a
-      // colon-terminated Arabic label alone) came back from the main
-      // merged-paragraph translation call still in the source
-      // script, when the target language is NOT RTL-scripted (so any
-      // remaining RTL text is a genuine leftover, not legitimately
-      // untranslated content). Rather than accept this silently, do
-      // ONE individual (non-merged) retry pass over exactly the lines
-      // that are still wrong, giving each one a focused, isolated
-      // translation call - real evidence showed the failures were
-      // sparse and scattered (not systematic to one paragraph group),
-      // so re-asking for just those specific lines, alone, is a
-      // reasonable second chance rather than re-running the entire
-      // document's translation again. ---
-      if (!wantRtl) {
-        const stillUntranslated = allBlocks.filter(function (blk) {
-          const line = blockToLine[blk.id];
-          if (!line || !line.runs || !line.runs[0]) return false;
-          return hasRTL(line.runs[0].text || '');
-        });
-        if (stillUntranslated.length > 0) {
-          log('Retrying ' + stillUntranslated.length + ' line(s) that came back untranslated...', 'warn');
-          const retryBlocks = stillUntranslated.map(function (blk) {
-            const line = blockToLine[blk.id];
-            return { id: blk.id, page: blk.page, paragraph_id: undefined, reading_order: blk.reading_order, text: line.runs[0].text, language: 'unknown', direction: line.rtl ? 'rtl' : 'ltr', width: blk.width, font_size_px: blk.font_size_px, style: blk.style };
-          });
-          try {
-            const retryResult = await v14TranslateAllPages(model, retryBlocks, targetLang, false);
-            const retryApplied = v14ApplyTranslations(retryBlocks, retryResult.translations || []);
-            retryApplied.blocks.forEach(function (b) {
-              const line = blockToLine[b.id];
-              if (!line || !b.text || hasRTL(b.text)) return;  // still failed - leave as-is rather than write a worse/partial result
-              line.runs = [{ text: b.text, sizePt: line.runs[0].sizePt, bold: line.runs[0].bold, italic: line.runs[0].italic, color: line.runs[0].color, family: line.runs[0].family }];
-            });
-          } catch (retryErr) {
-            log('Untranslated-line retry pass failed, leaving those lines as-is: ' + retryErr.message, 'warn');
-          }
-        }
-      }
-    }
-
-    return buildDocx(pages, true);
-  }
-
-  async function buildOfflineDocxBlob(file, opts, logFn) {
-    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-    let sampleItems = 0;
-    for (let sp = 1; sp <= Math.min(2, pdf.numPages); sp++) {
-      const tc0 = await (await pdf.getPage(sp)).getTextContent();
-      sampleItems += tc0.items.filter(function (it) { return it.str && it.str.trim(); }).length;
-    }
-    if (sampleItems < 3)
-      throw new Error('This PDF looks scanned/image-based — text-based mode only processes text-based PDFs. Enable With OCR and retry.');
-    const pages = [];
-    let totalLines = 0;
-    for (let p = 1; p <= pdf.numPages; p++) {
-      const page = await pdf.getPage(p);
-      const vp1 = page.getViewport({ scale: 1 });
-      let lines = await extractOfflinePage(page, vp1, p);
-      if (lines.length) autofitPage(lines, vp1.width, vp1.height, p);
-      totalLines += lines.length;
-      const rawImages = await extractOfflineImages(page, vp1.height, p);
-      const tableLines = await extractOfflineTableLines(page, vp1.height);
-
-      // WITH IMAGE (client-side render): text-layer extraction above used
-      // the raw page at scale 1 (points) for exact coordinate math; this
-      // is a separate, higher-pixel-scale render of the SAME page purely
-      // for a crisp-looking background.
-      //
-      // BUG FIX: this canvas used to ONLY get created `if (withImage)`,
-      // and cropping real embedded images (rawImages, above) out of it
-      // was gated on that SAME canvas existing - so with "With Image"
-      // left off (the default for plain text-based translation), any
-      // real pictures the PDF actually contained were detected but then
-      // silently dropped, every time, regardless of the user's intent
-      // for the background. Preserving a document's actual embedded
-      // pictures and rendering a nice page background are two different
-      // things; a canvas is now built whenever EITHER is needed
-      // (rawImages.length > 0 covers "this page really does have
-      // pictures to keep"), and only used AS the background if withImage
-      // is also on.
-      let bgCanvas = null, bgScale = 1;
-      let images = [];
-      if (withImage || rawImages.length) {
-        bgScale = Math.min(3.0, 2000 / Math.max(vp1.width, vp1.height));
-        const bgVp = page.getViewport({ scale: bgScale });
-        bgCanvas = document.createElement('canvas');
-        bgCanvas.width = Math.round(bgVp.width);
-        bgCanvas.height = Math.round(bgVp.height);
-        // annotationMode renders Widget/signature-field appearances onto
-        // this canvas too (not just the page's own content-stream ops) -
-        // needed so a real pen-drawn signature (which lives entirely in
-        // an annotation's appearance stream, often as vector paths a
-        // simple operator-list walk can't see at all) actually has
-        // pixels here to crop out for signatureRects, above.
-        const annotationMode = (pdfjsLib.AnnotationMode && pdfjsLib.AnnotationMode.ENABLE_FORMS) || 2;
-        await page.render({ canvasContext: bgCanvas.getContext('2d'), viewport: bgVp, annotationMode: annotationMode }).promise;
-
-        // Crop each detected image/signature region out of the canvas
-        // BEFORE any cleaning happens below, into its own small JPEG, so
-        // it can be re-inserted as a real floating picture at its
-        // original spot instead of being lost entirely. This MUST run
-        // before the cleanImage step (not after, as it previously did):
-        // a signature stamp routinely overlaps nearby real text (e.g.
-        // sitting right across a party's printed name/company line just
-        // above the signature block) - cropping after cleanImage would
-        // pick up a chunk of that overlapping text having already been
-        // painted white, i.e. a corner of the signature erased/cut off
-        // before it was ever captured.
-        images = [];
-        if (rawImages.length) {
-          rawImages.forEach(function (im) {
-            const sx = Math.max(0, Math.round(im.xPt * bgScale));
-            const sy = Math.max(0, Math.round(im.yPt * bgScale));
-            const sw = Math.min(bgCanvas.width - sx, Math.round(im.wPt * bgScale));
-            const sh = Math.min(bgCanvas.height - sy, Math.round(im.hPt * bgScale));
-            if (sw < 4 || sh < 4) return;
-            const crop = document.createElement('canvas');
-            crop.width = sw; crop.height = sh;
-            crop.getContext('2d').drawImage(bgCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
-            images.push({
-              xPt: im.xPt, yPt: im.yPt, wPt: im.wPt, hPt: im.hPt,
-              base64: crop.toDataURL('image/jpeg', 0.92).split(',')[1]
-            });
-          });
-        }
-
-        // CLEAN IMAGE (text-based mode): DETERMINISTIC, not AI-based.
-        // Text-based mode already knows the EXACT position of every line
-        // of text - straight from the real PDF text layer, that's what
-        // `lines` already is - so instead of asking an image model to
-        // visually guess where the text is and remove it, we just paint
-        // over each known line's exact box with white directly. This is
-        // 100% reliable, instant, and free. (An AI-based clean-image call
-        // was tried here first, but on dense legal-text pages - which is
-        // the overwhelming majority of what text-based mode processes -
-        // it failed in testing: sometimes it returned the image completely
-        // unchanged, and sometimes it regenerated a different-looking
-        // image that still had every word of the original text intact.
-        // A page that's almost entirely body text has no real
-        // "background" for an image model to fall back to, but we don't
-        // need to guess at all since we already have the ground truth.)
-        // Only relevant when withImage is actually being used AS the
-        // background - skip it when this canvas exists purely to crop
-        // real pictures out of, since there's no background being kept.
-        if (cleanImage && withImage) {
-          const cctx = bgCanvas.getContext('2d');
-          cctx.fillStyle = '#ffffff';
-          const pad = 1;   // small padding so anti-aliased glyph edges don't peek out
-          lines.forEach(function (L) {
-            cctx.fillRect(L.xPt * bgScale - pad, L.yPt * bgScale - pad,
-              L.wPt * bgScale + pad * 2, L.hPt * bgScale + pad * 2);
-          });
-          // Item - was only painting over TEXT regions, never the
-          // page's own real images (rawImages, cropped separately just
-          // above into `images`) - meaning a page's background snapshot
-          // still had a full copy of, say, a chart or logo baked
-          // straight into the background JPEG's pixels, UNEDITABLE and
-          // impossible to exclude, WHILE that exact same picture also
-          // got extracted and re-inserted as its own separate floating
-          // image - the result was the same picture visibly appearing
-          // TWICE in the output (once "trapped" in the background,
-          // once as its own real picture). Painting over image regions
-          // here too keeps the background genuinely limited to design
-          // elements (colors, borders, letterhead) that aren't already
-          // being carried through some other way.
-          rawImages.forEach(function (im) {
-            cctx.fillRect(im.xPt * bgScale - pad, im.yPt * bgScale - pad,
-              im.wPt * bgScale + pad * 2, im.hPt * bgScale + pad * 2);
-          });
-          log('P' + p + ': background image cleaned (' + lines.length + ' text region(s), ' + rawImages.length + ' image region(s) painted over)');
-        }
-      }
-
-      // Item - "does the source PDF have a per-page background (colored
-      // bands, borders, logos, letterhead graphics - anything that
-      // ISN'T the body text) that should carry through into the
-      // translated Word doc?" The cleaned bgCanvas above (text regions
-      // painted white, everything else untouched) is already exactly
-      // the right image for that - genuinely NEW page content doesn't
-      // need generating, just capturing before it goes out of scope.
-      // Downscaled and JPEG-compressed here (not the full bgScale
-      // canvas) since this is a big full-page image inserted once per
-      // page - keeping every page's background at full 2000px-wide
-      // resolution would make the output .docx enormous for no visible
-      // benefit once it's sized down to a page in Word anyway.
-      let pageBgDataUrl = null;
-      if (bgCanvas) {
-        // Item - skip embedding entirely if this page's cleaned
-        // background is just plain white (the overwhelmingly common
-        // case for ordinary text documents that have no real letterhead/
-        // border/colored-band design) - a blank white full-page JPEG
-        // adds real file size and Word-render cost for zero visible
-        // difference from not having a background image at all. Sampled,
-        // not every pixel - a 40x40 grid is more than enough to catch
-        // any real design element while staying fast.
-        const sctx = bgCanvas.getContext('2d');
-        let hasVisibleContent = false;
-        const full = sctx.getImageData(0, 0, bgCanvas.width, bgCanvas.height).data;
-        const stepX = Math.max(1, Math.floor(bgCanvas.width / 40));
-        const stepY = Math.max(1, Math.floor(bgCanvas.height / 40));
-        outer:
-        for (let y = 0; y < bgCanvas.height; y += stepY) {
-          for (let x = 0; x < bgCanvas.width; x += stepX) {
-            const idx = (y * bgCanvas.width + x) * 4;
-            if (full[idx] < 250 || full[idx + 1] < 250 || full[idx + 2] < 250) { hasVisibleContent = true; break outer; }
-          }
-        }
-        if (hasVisibleContent) {
-          const maxBgPx = 1000;
-          const bgDownscale = Math.min(1, maxBgPx / Math.max(bgCanvas.width, bgCanvas.height));
-          if (bgDownscale < 1) {
-            const small = document.createElement('canvas');
-            small.width = Math.round(bgCanvas.width * bgDownscale);
-            small.height = Math.round(bgCanvas.height * bgDownscale);
-            small.getContext('2d').drawImage(bgCanvas, 0, 0, small.width, small.height);
-            pageBgDataUrl = small.toDataURL('image/jpeg', 0.75);
-          } else {
-            pageBgDataUrl = bgCanvas.toDataURL('image/jpeg', 0.75);
-          }
-        }
-      }
-
-      pages.push({ lines: lines, images: images, wPt: vp1.width, hPt: vp1.height, pageBg: pageBgDataUrl, tableLines: tableLines });
-      log('P' + p + ': ' + lines.length + ' text line(s) + ' + images.length + ' image(s) extracted (no API)');
-      // Text-based extraction is fully local, so this page cost 0 API
-      // calls - but it still reports its text count and still gets its
-      // own Activity Log rows and per-page charge.
-      emit({
-        type: 'page',
-        page: p,
-        totalPages: pdf.numPages,
-        jsonCalls: 0,
-        imageCalls: 0,
-        textData: lines.length,
-        ok: true
-      });
-    }
-    if (totalLines === 0)
-      throw new Error('No selectable text found in this PDF — offline mode only processes text-based PDFs');
-
-    // ---- PARAGRAPH BUILDING (before translation) ----
-    // Lines are grouped into paragraphs HERE, once, up front - not
-    // re-derived later from gaps between whatever lines happen to
-    // survive translation. That grouping drives everything: alignment,
-    // list/numbering detection, line-spacing, paragraph-to-paragraph
-    // spacing, and - critically for translation quality/reliability -
-    // the unit that gets sent to the translation model. Translating one
-    // combined string per PARAGRAPH instead of one call per raw PDF
-    // LINE cuts the item count for a dense contract from hundreds down
-    // to the real paragraph count, which both avoids response
-    // truncation on long documents and stops the failure mode where
-    // some lines silently keep their original-language text (because
-    // their line ID didn't come back from a truncated response) while
-    // neighbouring lines in the same visual paragraph got translated -
-    // the exact "half English / half Italian in one paragraph" bug.
-    pages.forEach(function (pg) {
-      const allUsableLines = pg.lines.filter(function (L) { return L.runs.some(r => r.text && r.text.trim()); });
-
-      // TABLE DETECTION runs first, on the FULL set of lines, so that
-      // rows recognised as a table are pulled out of the pool BEFORE
-      // paragraph grouping ever sees them - otherwise the paragraph
-      // grouper (which only understands "close together = same
-      // paragraph") would flatten a payment schedule's rows into
-      // unlabelled runs of numbers, exactly as seen before this existed.
-      const tableResult = v14DetectTables(allUsableLines, pg.tableLines && pg.tableLines.vLines);
-      const usableLines = allUsableLines.filter(function (L) { return !tableResult.usedLines.has(L); });
-      pg.tables = tableResult.tables.map(function (t) {
-        const allX = t.rows.reduce(function (acc, R) { return acc.concat(R.lines.map(l => l.xPt)); }, []);
-        const allX2 = t.rows.reduce(function (acc, R) { return acc.concat(R.lines.map(l => l.xPt + l.wPt)); }, []);
-        const topPt = Math.min.apply(null, t.rows.map(R => R.yTop));
-        const bottomPt = Math.max.apply(null, t.rows.map(R => R.yBottom));
-        // Item - "does this table actually have drawn borders in the
-        // source at all?" A genuinely ruled table (any real gridline
-        // found overlapping its row range) keeps the existing uniform
-        // grid rendering; a table detected PURELY from text-position
-        // alignment (very common for financial tables that rely only on
-        // whitespace, no visible ruling at all) renders with none -
-        // matching the source's own borderless look instead of adding
-        // visual structure that was never actually there.
-        const hasRuledLines = !!(pg.tableLines && (
-          (pg.tableLines.vLines || []).some(function (v) { return v.y1Pt >= topPt - 5 && v.y0Pt <= bottomPt + 5; }) ||
-          (pg.tableLines.hLines || []).some(function (h) { return h.yPt >= topPt - 5 && h.yPt <= bottomPt + 5; })
-        ));
-        // Item - per-row shading: for each of this table's ROWS, is
-        // there a detected fill (extractOfflineTableLines, above) whose
-        // Y-range substantially covers this specific row? Matched by
-        // ROW (not per-cell) since a shaded band almost always covers
-        // an entire row's height in real documents (a colored header
-        // bar, an alternating-row tint) - per-cell precision would add
-        // real complexity for a case that essentially never occurs.
-        const rowShades = t.rows.map(function (R) {
-          const fills = (pg.tableLines && pg.tableLines.fills) || [];
-          const match = fills.find(function (f) {
-            const overlap = Math.min(f.yBottomPt, R.yBottom) - Math.max(f.yTopPt, R.yTop);
-            return overlap > (R.yBottom - R.yTop) * 0.6;
-          });
-          return match ? match.color : null;
-        });
-        return {
-          grid: v14BuildTableGrid(t),
-          colStarts: t.colStarts,
-          topPt: topPt,
-          bottomPt: bottomPt,
-          rowShades: rowShades,
-          leftPt: Math.min.apply(null, allX),
-          rightPt: Math.max.apply(null, allX2),
-          rtl: t.rows.some(function (R) { return R.lines.some(function (L) { return L.rtl; }); }),
-          hasRuledLines: hasRuledLines
-        };
-      });
-      if (pg.tables.length) log(pg.tables.length + ' table(s) detected (' + tableResult.usedLines.size + ' line(s) reserved for table cells)', 'info');
-
-      const contentLeftPt = usableLines.length ? Math.min.apply(null, usableLines.map(l => l.xPt)) : 0;
-      const contentRightPt = usableLines.length ? Math.max.apply(null, usableLines.map(l => l.xPt + l.wPt)) : pg.wPt;
-      // Persisted onto pg (not just this loop-scoped const) so Solution
-      // 9's paragraph-box mode can use the SAME real content-column
-      // boundary already computed here for alignment detection, instead
-      // of recomputing a second, potentially-inconsistent estimate.
-      pg.contentLeftPt = contentLeftPt;
-      pg.contentRightPt = contentRightPt;
-      const groups = v14GroupLinesIntoParagraphs(usableLines);
-
-      const paragraphs = groups.map(function (paraLines) {
-        const align = v14DetectAlignment(paraLines, pg.wPt, contentLeftPt, contentRightPt);
-        const rtl = paraLines.some(l => l.rtl);
-        const originalText = paraLines.map(function (L) {
-          // L.runs is already in correct logical reading order (fixed
-          // at extraction) - no reversal needed here either.
-          return L.runs.map(r => r.text).join(' ');
-        }).join(' ').replace(/\s+/g, ' ').trim();
-        const listInfo = v14DetectListMarker(originalText);
-
-        const isBlock = v14IsBlockParagraph(paraLines, contentRightPt - contentLeftPt);
-        const segments = v14BuildSegments(paraLines, isBlock);
-        // Strip the detected list marker out of the segments that
-        // actually hold it - NOT always just "re-match the marker regex
-        // against segments[0].text", because that regex requires
-        // trailing whitespace+more-text to confirm a bare number is
-        // really a marker (not just a naked "4)" that means something
-        // else) - and a numbered clause's "4." is very often its OWN
-        // separate BOLD run in the source PDF (clause labels are
-        // frequently bold, the body text after them isn't), landing as
-        // its own first segment with nothing but "4." in it. That
-        // segment alone never matches the regex (no trailing text to
-        // see), so it was never getting stripped - staying in as its
-        // own literal bold "4." text run, sent to translation and
-        // re-inserted, DUPLICATING the real Word auto-number this exact
-        // marker was already correctly feeding into numPr below.
-        if (listInfo && segments.length) {
-          const markerMatch = originalText.match(/^([•▪◦‣∙○●*·-]|\(?[a-zA-Z0-9ivxlcdmIVXLCDM]{1,6}[.)])\s+/);
-          const markerText = markerMatch ? markerMatch[1].trim() : null;
-          if (markerText && segments[0].text.trim() === markerText) {
-            // The marker was its OWN whole segment (e.g. a bold "4." with
-            // nothing else in that run) - drop it entirely instead of
-            // trying to strip text out of it.
-            segments.shift();
-            // Whatever's now first was originally the SECOND segment -
-            // if it had lineBreakBefore set (only possible for a block
-            // paragraph whose marker sat on its own physical line), that
-            // would insert a stray blank line at the very start of the
-            // paragraph now that it's actually the first thing in it.
-            if (segments[0]) segments[0].lineBreakBefore = false;
-          } else {
-            const stripped = v14DetectListMarker(segments[0].text);
-            if (stripped) segments[0].text = stripped.clean.trim();
-          }
-        }
-
-        const r0 = (paraLines[0].runs && paraLines[0].runs[0]) || {};
-        const style = v14DominantStyle(paraLines);
-        // Average line-to-line gap within the paragraph, relative to
-        // font size, becomes the real w:line spacing value instead of
-        // one fixed constant for every paragraph in the document.
-        let lineTwips = 276;
-        if (paraLines.length > 1) {
-          let gapSum = 0, gapCount = 0;
-          for (let i = 1; i < paraLines.length; i++) {
-            gapSum += (paraLines[i].yPt - paraLines[i - 1].yPt);
-            gapCount++;
-          }
-          const avgGapPt = gapSum / Math.max(1, gapCount);
-          const fontPt = r0.sizePt || 11;
-          if (fontPt > 0 && avgGapPt > 0) {
-            lineTwips = Math.max(240, Math.min(480, Math.round((avgGapPt / fontPt) * 240)));
-          }
-        }
-        const leftPt = Math.min.apply(null, paraLines.map(l => l.xPt));
-        const rightPt = Math.max.apply(null, paraLines.map(l => l.xPt + l.wPt));
-        const topPt = Math.min.apply(null, paraLines.map(l => l.yPt));
-        const bottomPt = Math.max.apply(null, paraLines.map(l => l.yPt + l.hPt));
-        // Indentation level for nested list markers (a), i), etc. under
-        // a numbered clause): how many "steps" this paragraph's left
-        // edge sits to the right of the page's own content-left edge.
-        // Indent level uses a generous threshold before promoting a
-        // paragraph off level 0: a few points of natural jitter (font
-        // metrics, kerning) between "genuinely top-level" markers must
-        // never round up to level 1 - Word/LibreOffice numbering only
-        // increments cleanly when consecutive same-type items share
-        // level 0, and level 1 was seen to render every item as the
-        // first symbol ("A." repeating) when the parent level (0) had
-        // never actually been used. Floor (not round) + a real minimum
-        // offset means only clearly-indented sub-items go to level 1+.
-        const indentUnitPt = Math.max(14, (r0.sizePt || 11) * 2.2);
-        const indentOffset = leftPt - contentLeftPt;
-        const level = listInfo && indentOffset >= indentUnitPt * 0.9
-          ? Math.max(0, Math.floor(indentOffset / indentUnitPt))
-          : 0;
-
-        return {
-          segments: segments,       // each segment's .text may be replaced with translated text below
-          originalText: originalText,
-          isBlock: isBlock,
-          rtl: rtl,
-          align: align,
-          listInfo: listInfo ? { type: listInfo.type, level: level } : null,
-          trackingPt: v14DetectTracking(paraLines[0]),
-          lineTwips: lineTwips,
-          spaceAfterTwips: 160, // refined below once all paragraphs on the page are known
-          topPt: topPt, bottomPt: bottomPt, leftPt: leftPt, rightPt: rightPt
-        };
-      })
-      // Drop page-number / running-header artifacts: a "paragraph" that
-      // is nothing but a bare number (no marker punctuation, no other
-      // text - a real numbered clause always has content after the
-      // marker) is almost certainly a footer/header page number that
-      // the text layer happened to pick up as its own line. Keeping it
-      // both cluttered the output with a floating stray digit AND (worse)
-      // broke list numbering by looking like "not a list item", forcing
-      // the next real item to start a fresh numId instead of continuing
-      // the sequence.
-      .filter(function (para) { return !/^\d{1,4}$/.test(para.originalText); });
-
-      // Paragraph-to-paragraph vertical rhythm: the gap actually
-      // measured between consecutive paragraphs in the source, not one
-      // fixed "after" value for every paragraph regardless of how close
-      // or far apart they really were.
-      for (let i = 0; i < paragraphs.length; i++) {
-        if (i === paragraphs.length - 1) { paragraphs[i].spaceAfterTwips = 160; continue; }
-        const gapPt = paragraphs[i + 1].topPt - paragraphs[i].bottomPt;
-        paragraphs[i].spaceAfterTwips = Math.max(80, Math.min(480, Math.round(gapPt * 20)));
-      }
-
-      pg.paragraphs = paragraphs;
-    });
-
-    // Solution 9: absolute-positioned, per-LINE boxes (textBoxXml +
-    // floatingImageXml, via buildDocx's DEFAULT rendering when no
-    // renderPageExtra is given). This is the EXACT checkpoint state
-    // Solution 9 (absolute-positioned per-line boxes) and Solution 8
-    // (server feedback-loop) were both real, working alternative
-    // architectures for the "source page N content lands on output
-    // page N+1" problem, explored and tested via the admin "Claude"
-    // tab. Solution 2 (forced page break + 25% spacing reduction) has
-    // now been FINALIZED as the sole, permanent behavior per explicit
-    // direction, so the dispatch to Solutions 8/9 has been removed
-    // here (their implementations - buildDocx, textBoxXml,
-    // buildWithFeedbackLoop, etc. - are kept, unused, as available
-    // tested infrastructure in case that architecture is wanted again
-    // later, consistent with how paragraphBoxXml was already kept
-    // after an earlier finalize/revert).
-
-    // TRANSLATION: the other exception to "no API call" in text-based
-    // mode. Each PARAGRAPH (not each raw line) is translated as one
-    // unit - see the paragraph-building comment above for why. A
-    // paragraph that carries more than one STYLE SEGMENT (e.g. a bold
-    // company name followed by a regular address, or a signature block
-    // whose lines must stay separate) sends each segment as its own
-    // translation item instead of collapsing them into one string, so
-    // the bold/line-break boundary survives translation instead of
-    // disappearing into a single uniformly-styled block of text.
-    if (!keepOriginal) {
-      let counter = 0;
-      const flatParas = [];
-      const paraRefs = []; // parallel array: {pg, idx, segIdx, id} for each flatParas entry
-      const tableRefs = []; // parallel array: {table, row, col, id} for table-cell entries
-      pages.forEach(function (pg, pIdx) {
-        pg.paragraphs.forEach(function (para, paIdx) {
-          para.segments.forEach(function (seg, segIdx) {
-            if (!seg.text) return;
-            counter++;
-            const id = 'off_p' + (pIdx + 1) + '_para' + paIdx + (para.segments.length > 1 ? '_s' + segIdx : '');
-            flatParas.push({
-              id: id,
-              page: pIdx + 1,
-              // Segments of the SAME paragraph share a paragraph_id so
-              // the translation model can use each other for context
-              // even though each is translated back into its own slot.
-              paragraph_id: para.segments.length > 1 ? ('p' + (pIdx + 1) + '_' + paIdx) : undefined,
-              reading_order: counter,
-              text: seg.text,
-              language: 'unknown',
-              direction: para.rtl ? 'rtl' : 'ltr'
-            });
-            paraRefs.push({ pg: pg, paIdx: paIdx, segIdx: segIdx, id: id });
-          });
-        });
-        // Table cells translate individually too, but every cell in the
-        // SAME table shares one paragraph_id so the model can see the
-        // whole table (headers, neighbouring cells) for context - e.g.
-        // knowing a column is "VAT" helps it translate that column's
-        // numeric-looking cells correctly rather than guessing blind.
-        (pg.tables || []).forEach(function (table, tblIdx) {
-          const tableId = 'p' + (pIdx + 1) + '_tbl' + tblIdx;
-          table.grid.forEach(function (row, rowIdx) {
-            row.forEach(function (cell, colIdx) {
-              if (!cell.text) return;
-              counter++;
-              const id = 'off_' + tableId + '_r' + rowIdx + '_c' + colIdx;
-              flatParas.push({
-                id: id,
-                page: pIdx + 1,
-                paragraph_id: tableId,
-                reading_order: counter,
-                text: cell.text,
-                language: 'unknown',
-                direction: table.rtl ? 'rtl' : 'ltr'
-              });
-              tableRefs.push({ table: table, rowIdx: rowIdx, colIdx: colIdx, id: id });
-            });
-          });
-        });
-      });
-
-      if (flatParas.length > 0) {
-        const updBefore = snapshotApiCalls();
-        try {
-          log('Translating extracted text to ' + targetLang + ' (' + flatParas.length + ' segment(s))...');
-          const translationResult = await v14TranslateAllPages(model, flatParas, targetLang);
-          const map = {};
-          (translationResult.translations || []).forEach(function (t) {
-            if (t && t.id && typeof t.translated_text === 'string' && t.translated_text.trim()) {
-              map[t.id] = t.translated_text.trim();
-            }
-          });
-          let replaced = 0, missing = 0;
-          paraRefs.forEach(function (ref) {
-            const seg = ref.pg.paragraphs[ref.paIdx].segments[ref.segIdx];
-            if (map[ref.id] !== undefined) {
-              seg.text = map[ref.id];
-              replaced++;
-            } else {
-              // No entry came back for this segment (e.g. it fell
-              // outside a still-truncated response) - say so explicitly
-              // instead of silently leaving it in the source language,
-              // so a mixed-language document is visible in the log
-              // rather than only discoverable by reading every page.
-              missing++;
-            }
-          });
-          tableRefs.forEach(function (ref) {
-            if (map[ref.id] !== undefined) {
-              ref.table.grid[ref.rowIdx][ref.colIdx].text = map[ref.id];
-              replaced++;
-            } else {
-              missing++;
-            }
-          });
-          log('Translation: ' + replaced + ' segment(s) translated' +
-            (missing ? ', ' + missing + ' segment(s) came back untranslated (kept in source language)' : ''),
-            missing ? 'warn' : 'info');
-        } catch (translateErr) {
-          log('TRANSLATION DID NOT HAPPEN (' + translateErr.message + ') — the output has the ORIGINAL untranslated text', 'error');
-        }
-        const updAfter = snapshotApiCalls();
-        emit({
-          type: 'update',
-          jsonCalls: updAfter.json - updBefore.json,
-          imageCalls: updAfter.image - updBefore.image,
-          textData: flatParas.length
-        });
-      }
-    }
-
-    // Direction/alignment reflects the OUTPUT language, not the
-    // source (see v14IsRtlLanguage) - only relevant when translation
-    // actually ran; keepOriginal output stays in the source script and
-    // should keep reading exactly as extracted. A paragraph that was
-    // right-aligned because right-aligned is RTL's natural "start"
-    // becomes left-aligned once it's English's natural "start";
-    // center/justify are unaffected by which direction is which.
-    if (!keepOriginal) {
-      const outputRtl = v14IsRtlLanguage(targetLang);
-      const mirrorAlign = { left: 'right', right: 'left', center: 'center', justify: 'justify' };
-      pages.forEach(function (pg) {
-        (pg.paragraphs || []).forEach(function (p) {
-          if (p.rtl !== outputRtl) {
-            p.align = mirrorAlign[p.align] || p.align;
-            p.rtl = outputRtl;
-          }
-        });
-        (pg.tables || []).forEach(function (t) { t.rtl = outputRtl; });
-      });
-    }
-
-    return buildFlowingDocx(pages);
-  }
-
-
-  // ===================================================================
-  //  HYBRID (with API) — VISION OCR path, Test.html se verbatim.
-  //  Line-level blocks (Box-tool jaisa), single vision call = fast.
-  //  Ensemble/High-Accuracy jaan-boojh kar NAHI (wo slow karte hain).
-  // ===================================================================
-
-  async function mapWithConcurrency(items, limit, worker, onProgress){
-    const results = new Array(items.length);
-    let next = 0, done = 0;
-    async function run(){
-      while (next < items.length){
-        const i = next++;
-        results[i] = await worker(items[i], i);
-        done++;
-        if (onProgress) onProgress(done, items.length);
-      }
-    }
-    const pool = [];
-    for (let w = 0; w < Math.min(limit, items.length); w++) pool.push(run());
-    await Promise.all(pool);
-    return results;
-  }
-
-  async function extractApiPage(apiKey, model, dataUrl, wPt, hPt, pageNo){
-    const prompt =
-`You are a precise OCR and layout extraction engine. Analyze this document page image (page size: ${Math.round(wPt)} x ${Math.round(hPt)} points).
-
-Return ONLY valid JSON, no markdown fences, no explanation:
-{"page_type":"...","lines":[{"text":"...","x":0,"y":0,"w":0,"h":0,"font_size_pt":11,"bold":false,"italic":false,"color":"000000"}]}
-
-STRICT RULES:
-- Each VISUAL LINE of text = one separate entry. NEVER merge multiple lines into one entry. NEVER use \\n inside text.
-- If one visual row contains separate columns/cells with a big horizontal gap, output each column segment as its own entry.
-- x, y = top-left corner of THAT LINE's text, normalized 0-1000 relative to page width/height.
-- w = tight width of exactly that line's text, nothing more. h = height of the tallest character in that line (cap height to descender), nothing more. NO padding.
-- font_size_pt = real font size estimate in points (page is ${Math.round(hPt)} pt tall). Keep it consistent for identically-sized text.
-- OCR text EXACTLY in original language and script. Do NOT translate. Do NOT normalize.
-- color = 6-digit hex of the text color, no #.
-- Include ALL text: headers, footers, stamps, table cells, page numbers.
-- page_type = ONE short free-text sentence describing THIS page from its visible content: what kind of document page it is, its subject domain, language(s)/script, and register/formality. Do not pick from a fixed list — describe what you actually see. (This only guides translation tone; it does not change the OCR.)`;
-
-    const body = {
-      model: model, temperature: 0, max_tokens: 16000,
-      messages: [{ role: 'user', content: [
-        { type: 'text', text: prompt },
-        { type: 'image_url', image_url: { url: dataUrl } }
-      ]}]
-    };
-
-    for (let attempt = 1; attempt <= 2; attempt++){
-      let resp;
-      try { resp = await _visionFetch(body); }
-      catch (netErr) { if (_shouldStop()) throw new Error('stopped'); throw netErr; }
-      if (!resp.ok){
-        const t = await resp.text();
-        throw new Error('OpenRouter HTTP ' + resp.status + ': ' + t.slice(0, 300));
-      }
-      const data = await resp.json();
-      let raw = (data.choices && data.choices[0] && data.choices[0].message.content) || '';
-      raw = raw.replace(/```json/gi, '').replace(/```/g, '').trim();
-      const a = raw.indexOf('{'), b = raw.lastIndexOf('}');
-      if (a !== -1 && b > a) raw = raw.slice(a, b + 1);
-      let parsed = null;
-      try {
-        parsed = JSON.parse(raw);
-      } catch (pe) {
-        // SALVAGE: poora JSON toota (truncated/malformed) — individual line
-        // objects regex se nikaal lo, taaki ek galat line se poori page na
-        // jaye. Ye tumhare "JSON error -> sentence hat jaata -> page missing"
-        // issue ka fix hai.
-        const objs = raw.match(/\{[^{}]*"text"[^{}]*\}/g);
-        if (objs && objs.length){
-          const salvaged = [];
-          objs.forEach(function(o){
-            try { salvaged.push(JSON.parse(o)); } catch (e2) {}
-          });
-          if (salvaged.length){
-            parsed = { lines: salvaged };
-            log('P' + pageNo + ': JSON partial tha — ' + salvaged.length + ' line(s) salvage ki (page nahi giri)', 'warn');
-          }
-        }
-        if (!parsed) throw pe;
-      }
-      try {
-        const arr = parsed.lines || parsed.blocks;
-        if (!Array.isArray(arr)) throw new Error('no lines array');
-        // normalized 0-1000 → absolute points, same line struct
-        const out = arr.filter(L => L && L.text && String(L.text).trim()).map(function(L){
-          const fs = Math.max(4, Math.min(96, Number(L.font_size_pt) || 11));
-          return {
-            xPt: (L.x / 1000) * wPt,
-            yPt: (L.y / 1000) * hPt,
-            wPt: Math.max(fs * 0.5, (L.w / 1000) * wPt),
-            hPt: Math.max(fs, (L.h / 1000) * hPt),
-            rtl: hasRTL(L.text),
-            runs: [{
-              text: String(L.text).replace(/\n/g, ' '),
-              sizePt: fs,
-              bold: !!L.bold, italic: !!L.italic,
-              color: /^[0-9a-fA-F]{6}$/.test(L.color || '') ? L.color : '000000',
-              family: 'Arial'
-            }]
-          };
-        });
-        // page_type sirf translation tone ke liye — box rendering untouched
-        out.pageType = (typeof parsed.page_type === 'string') ? parsed.page_type.slice(0, 160) : '';
-        if (out.pageType) log('P' + pageNo + ' type: ' + out.pageType);
-        return out;
-      } catch (e){
-        if (_shouldStop()) throw new Error('stopped');
-        log('Page ' + pageNo + ' parse fail (attempt ' + attempt + '): ' + e.message, 'warn');
-        if (attempt === 2) throw new Error('Page ' + pageNo + ': malformed JSON twice');
-      }
-    }
-  }
-
-  // Hybrid deliverable: har page ka image vision model ko bhejo, line-level
-  // blocks lo, wahi makeLine-style boxes + optional background image se docx.
-  // keepOriginal=true => sirf OCR (koi translation); warna translate bhi.
-  // ====================================================================
-  // HYBRID v14 — pdf_to_word_v14_translation.html ka EXACT pipeline.
-  // (Without-Hybrid / buildOfflineDocxBlob bilkul untouched hai.)
-  // Flow (HTML tool jaisa hi):
-  //   1) pdf.js render (scale 2.0, PNG)
-  //   2) [optional, Clean Image checked] image-output model se background
-  //      ka saara text remove (CLEAN_IMAGE_PROMPT) — OCR HAMESHA original
-  //      image par hota hai, cleaned sirf background ke liye
-  //   3) per-page OCR: box_2d [ymin,xmin,ymax,xmax] normalized 0-1000
-  //      -> px, repairBlocks -> resolveOverlaps
-  //   4) translation (agar language chuni ho): POORE document ki EK final
-  //      call — document_type + era_tone detect, paragraph-wise context,
-  //      width-aware split-back (kabhi per-page nahi)
-  //   5) VML textboxes (findSmartFontSize binary-search) + MHT container
-  //      (Word data-URL images nahi padhta, isliye images alag MIME parts)
-  //      -> .doc blob (application/msword)
-  // Farq sirf itna: OpenRouter direct nahi — server /vision-proxy ke
-  // through (key .env me, browser me kabhi nahi). Isi wajah se HTML ka
-  // validateApiKey step yahan nahi hai (key server ki zimmedari hai;
-  // galat key hogi to proxy ka error waise hi surface hota hai).
-  // ====================================================================
-
-  function v14BuildExtractionPrompt() {
-    const prompt = window.getAiPrompt ? window.getAiPrompt('OCR', 1) : null;
-    if (!prompt) throw new Error('AI Prompt for OCR (prompt #1, text extraction) is not configured - add it in Admin > AI Prompts, or run migration first.');
-    return prompt;
-  }
-
-  // A quote character INSIDE a translated string value that the model
-  // forgot to escape (e.g. translating a quoted term like "CAMELOT")
-  // breaks JSON.parse at that exact spot, even though the rest of the
-  // response is perfectly well-formed. Walk the text tracking whether
-  // we're inside a string; when a quote appears mid-string but the next
-  // meaningful character isn't a valid JSON continuation (, } ] :), it's
-  // almost certainly an unescaped internal quote, not a real string
-  // boundary - escape it instead of letting it terminate the string.
+  // ===== VERBATIM FROM PROJECT js/engine-translation.js lines 3192-3302 (JSON repair + OpenRouter call wrapper) =====
   function v14RepairUnescapedQuotes(text) {
     let result = '';
     let inString = false;
@@ -3254,6 +145,38 @@ STRICT RULES:
     return cleaned.trim();
   }
 
+  async function _fetchWithRetry(reqBody, seq, what) {
+    const aborted = function () { return !!(_abort && _abort.signal && _abort.signal.aborted); };
+    async function tries(body) {
+      let lastResp = null, lastErr = null;
+      for (let i = 0; i <= _retryDelays.length; i++) {
+        try {
+          const r = await _visionFetch(body);
+          if (r.ok || !_isTemporaryStatus(r.status)) return r;
+          lastResp = r; lastErr = null;
+          log('API Call #' + seq + ' > ' + what + ': HTTP ' + r.status + (i < _retryDelays.length ? ' - trying again in ' + (_retryDelays[i] / 1000) + ' s (' + (i + 1) + '/' + _retryDelays.length + ')' : ' - no tries left for model ' + body.model), 'warn');
+        } catch (e) {
+          if (aborted() || /API key is empty/i.test(e.message)) throw e;
+          lastErr = e; lastResp = null;
+          log('API Call #' + seq + ' > ' + what + ': ' + e.message + (i < _retryDelays.length ? ' - trying again in ' + (_retryDelays[i] / 1000) + ' s (' + (i + 1) + '/' + _retryDelays.length + ')' : ' - no tries left for model ' + body.model), 'warn');
+        }
+        if (i < _retryDelays.length) await _sleep(_retryDelays[i]);
+        if (aborted()) throw new Error('Stopped.');
+      }
+      if (lastErr) throw lastErr;
+      return lastResp;
+    }
+    let resp = null, failure = null;
+    try { resp = await tries(reqBody); } catch (e) { failure = e; }
+    const failed = failure || (resp && !resp.ok && _isTemporaryStatus(resp.status));
+    if (failed && _backupModel && _backupModel !== reqBody.model && !aborted()) {
+      log('API Call #' + seq + ' > ' + what + ': model ' + reqBody.model + ' did not answer - using the backup model ' + _backupModel + '.', 'warn');
+      try { return await tries(Object.assign({}, reqBody, { model: _backupModel })); } catch (e2) { if (!failure) failure = e2; else failure = e2; }
+    }
+    if (failure) throw failure;
+    return resp;
+  }
+
   // ---- proxy calls (OpenRouter direct nahi — server key lagata hai) ----
   // label (optional): what this call is for, shown in the per-call
   // "API Call #N > Sent / Received" Activity Log lines.
@@ -3269,7 +192,7 @@ STRICT RULES:
     log('API Call #' + seq + ' > Sent > ' + what + ' (model ' + (reqBody && reqBody.model || '-') + ', max_tokens ' + (reqBody && reqBody.max_tokens != null ? reqBody.max_tokens : '-') + ')');
     let resp;
     try {
-      resp = await _visionFetch(reqBody);
+      resp = await _fetchWithRetry(reqBody, seq, what);
     } catch (fetchErr) {
       log('API Call #' + seq + ' > Failed > ' + what + ': ' + fetchErr.message, 'warn');
       throw fetchErr;
@@ -3300,443 +223,8 @@ STRICT RULES:
     return data;
   }
 
-  async function v14VisionOnce(model, dataUrl, prompt, maxTokens, temperature) {
-    const data = await v14ProxyJson({
-      model: model,
-      temperature: temperature != null ? temperature : 0,
-      max_tokens: maxTokens,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: dataUrl } }
-          ]
-        }
-      ]
-    });
-    if (!data.choices || !data.choices[0] || !data.choices[0].message) {
-      throw new Error('Unexpected API response format from OpenRouter.');
-    }
-    return { content: data.choices[0].message.content, finishReason: data.choices[0].finish_reason };
-  }
 
-  // max_tokens explicit — finish_reason="length" (token-limit truncation)
-  // par EK retry badi limit ke saath. Ye "dobara guess" retry NAHI hai —
-  // sirf already-decided JSON poori likhne ki jagah dena hai. (v13/v14 fix)
-  //
-  // NOTE: ek speculative extra retry ("finish_reason !== 'stop' to retry
-  // karo") pehle yahan tha, lekin providers finish_reason ko alag-alag
-  // spelling/case me bhejte hain (e.g. "STOP" vs "stop", ya bilkul field
-  // hi missing) — us guess ki wajah se HAR page do baar call ho raha tha
-  // (speed aadhi ho gayi thi, aur "HTML me 1 call, Lexora me multiple
-  // calls" wala mismatch yahi tha). Hata diya — asli truncation/garbage
-  // output ko JSON.parse hi reliably pakadta hai (v14ProcessSingleImage
-  // ka apna retry-on-parse-failure), isliye normal path par hamesha
-  // sirf EK hi call lagti hai, jaisa HTML tool me hota hai.
-  async function v14VisionCall(model, dataUrl, prompt, startTokens, temperature) {
-    let result = await v14VisionOnce(model, dataUrl, prompt, startTokens || 16000, temperature);
-    if (result.finishReason === 'length') {
-      log('OCR response was truncated by the token limit — retrying with 32000 tokens...', 'warn');
-      result = await v14VisionOnce(model, dataUrl, prompt, 32000, temperature);
-    }
-    return { content: result.content, finishReason: result.finishReason, hitTokenLimit: result.finishReason === 'length' };
-  }
-
-  // ---- CLEAN IMAGE (image-output model, HTML tool ka EXACT prompt) ----
-  // AI-based clean, used ONLY for pages the OCR flags as having a real
-  // visual background (logo/seal/photo/texture) worth preserving. An
-  // image-output model removes the text while keeping the graphics.
-  function v14GetCleanImagePrompt() {
-    const prompt = window.getAiPrompt ? window.getAiPrompt('OCR', 2) : null;
-    if (!prompt) throw new Error('AI Prompt for OCR (prompt #2, image cleaning) is not configured - add it in Admin > AI Prompts, or run migration first.');
-    return prompt;
-  }
-
-  // A model can silently return an unchanged image on hard pages. Cheap
-  // downsampled diff so the caller can treat that as failure and fall
-  // back to deterministic local paint.
-  function v14ImagesLookNearlyIdentical(dataUrlA, dataUrlB) {
-    return new Promise(function (resolve) {
-      const SIZE = 32;
-      function toSamples(dataUrl) {
-        return new Promise(function (res, rej) {
-          const im = new Image();
-          im.onload = function () {
-            try {
-              const c = document.createElement('canvas');
-              c.width = SIZE; c.height = SIZE;
-              const ctx = c.getContext('2d');
-              ctx.drawImage(im, 0, 0, SIZE, SIZE);
-              res(ctx.getImageData(0, 0, SIZE, SIZE).data);
-            } catch (e) { rej(e); }
-          };
-          im.onerror = function () { rej(new Error('image load failed')); };
-          im.src = dataUrl;
-        });
-      }
-      Promise.all([toSamples(dataUrlA), toSamples(dataUrlB)])
-        .then(function (pair) {
-          const a = pair[0], b = pair[1];
-          let totalDiff = 0;
-          for (let i = 0; i < a.length; i += 4) {
-            totalDiff += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
-          }
-          const maxDiff = (a.length / 4) * 3 * 255;
-          resolve((totalDiff / maxDiff) < 0.02);
-        })
-        .catch(function () { resolve(false); });
-    });
-  }
-
-  async function v14CleanImageAI(cleanModel, dataUrl) {
-    const data = await v14ProxyJson({
-      model: cleanModel,
-      modalities: ['image', 'text'],
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: v14GetCleanImagePrompt() },
-          { type: 'image_url', image_url: { url: dataUrl } }
-        ]
-      }]
-    });
-    const msg = data.choices && data.choices[0] && data.choices[0].message;
-    const images = msg && msg.images;
-    if (!images || !images.length) {
-      throw new Error('the model did not return an image (does this model support image output?)');
-    }
-    const url = images[0].image_url && images[0].image_url.url;
-    if (!url || !/^data:image\//i.test(url)) {
-      throw new Error('clean-image response did not contain a valid image data URL');
-    }
-    const nearlyIdentical = await v14ImagesLookNearlyIdentical(dataUrl, url);
-    if (nearlyIdentical) {
-      throw new Error('model returned a near-identical image (could not remove the text)');
-    }
-    return url;
-  }
-
-  // Deterministic Clean Image for the With-OCR (vision) pipeline: load
-  // the page image into a canvas and paint white over every OCR text
-  // block's exact box. v14ProcessSingleImage already converted each
-  // block's box_2d (normalized 0-1000) into pixel x/y/width/height, so
-  // we just paint those. No AI call, 100% reliable.
-  function v14PaintOverTextBoxes(dataUrl, blocks) {
-    return new Promise(function (resolve, reject) {
-      const img = new Image();
-      img.onload = function () {
-        try {
-          const c = document.createElement('canvas');
-          c.width = img.naturalWidth || img.width;
-          c.height = img.naturalHeight || img.height;
-          const ctx = c.getContext('2d');
-          ctx.drawImage(img, 0, 0);
-          ctx.fillStyle = '#ffffff';
-          const pad = 1;   // cover anti-aliased glyph edges
-          blocks.forEach(function (b) {
-            const x = Number(b.x) || 0, y = Number(b.y) || 0;
-            const w = Number(b.width) || 0, h = Number(b.height) || 0;
-            if (w > 0 && h > 0) ctx.fillRect(x - pad, y - pad, w + pad * 2, h + pad * 2);
-          });
-          resolve(c.toDataURL('image/png'));
-        } catch (e) { reject(e); }
-      };
-      img.onerror = function () { reject(new Error('failed to load page image for cleaning')); };
-      img.src = dataUrl;
-    });
-  }
-
-  // ---- PDF -> IMAGES (v14: scale 2.0, PNG) ----
-  async function v14PdfToImages(pdf) {
-    const numPages = pdf.numPages;
-    const images = [];
-    for (let pageNum = 1; pageNum <= numPages; pageNum++) {
-      const page = await pdf.getPage(pageNum);
-      const viewport = page.getViewport({ scale: 2.0 });
-      const canvas = document.createElement('canvas');
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      const context = canvas.getContext('2d');
-      await page.render({ canvasContext: context, viewport: viewport }).promise;
-      images.push({
-        dataUrl: canvas.toDataURL('image/png'),
-        width: viewport.width,
-        height: viewport.height,
-        pageNum: pageNum
-      });
-      emit({ type: 'scan', page: pageNum, totalPages: numPages });
-    }
-    return images;
-  }
-
-  // ---- REPAIR (v14 exact) ----
-  // ---- Pixel-level box refinement (ink detection) ----
-  // Vision-LLM bounding boxes are a well-known weak point: the model is
-  // good at READING text but not at precisely LOCALIZING it pixel-by-
-  // pixel, especially in a dense table with many small adjacent cells.
-  // This scans the actual rendered page image for real dark/ink pixels
-  // within and slightly around the model's rough box, and tightens the
-  // box to the true ink boundary - the same principle used successfully
-  // in this project's earlier PDF-to-Word tool ("geometry must come from
-  // pixel measurement, not the model's guess").
-  function v14GetImageDataFromDataUrl(dataUrl) {
-    return new Promise(function (resolve, reject) {
-      const img = new Image();
-      img.onload = function () {
-        try {
-          const c = document.createElement('canvas');
-          c.width = img.naturalWidth;
-          c.height = img.naturalHeight;
-          const ctx = c.getContext('2d');
-          ctx.drawImage(img, 0, 0);
-          resolve({ imageData: ctx.getImageData(0, 0, c.width, c.height), width: c.width, height: c.height });
-        } catch (e) { reject(e); }
-      };
-      img.onerror = function () { reject(new Error('Could not load page image for box refinement.')); };
-      img.src = dataUrl;
-    });
-  }
-
-  function v14RefineBoxesWithInk(pixelInfo, blocks) {
-    const { imageData, width: imgW, height: imgH } = pixelInfo;
-    const data = imageData.data;
-    const DARK_THRESHOLD = 150; // luminance below this counts as "ink"
-    const MARGIN = 6; // px of search room around the model's rough box
-    const WIDE_MARGIN = 22; // fallback search room before concluding "no real ink here at all"
-
-    function isInk(px, py) {
-      if (px < 0 || py < 0 || px >= imgW || py >= imgH) return false;
-      const idx = (py * imgW + px) * 4;
-      const lum = data[idx] * 0.299 + data[idx + 1] * 0.587 + data[idx + 2] * 0.114;
-      return lum < DARK_THRESHOLD;
-    }
-
-    function findInkBounds(b, margin) {
-      const searchX0 = Math.max(0, Math.round(b.x - margin));
-      const searchY0 = Math.max(0, Math.round(b.y - margin));
-      const searchX1 = Math.min(imgW - 1, Math.round(b.x + b.width + margin));
-      const searchY1 = Math.min(imgH - 1, Math.round(b.y + b.height + margin));
-      if (searchX1 <= searchX0 || searchY1 <= searchY0) return null;
-
-      let minX = null, minY = null, maxX = null, maxY = null;
-      for (let py = searchY0; py <= searchY1; py++) {
-        for (let px = searchX0; px <= searchX1; px++) {
-          if (isInk(px, py)) {
-            if (minX === null || px < minX) minX = px;
-            if (minY === null || py < minY) minY = py;
-            if (maxX === null || px > maxX) maxX = px;
-            if (maxY === null || py > maxY) maxY = py;
-          }
-        }
-      }
-      return minX === null ? null : { minX, minY, maxX, maxY };
-    }
-
-    return blocks.map(function (b) {
-      let bounds = findInkBounds(b, MARGIN);
-      if (!bounds) {
-        // Nothing in the normal search window - before concluding this
-        // block is a hallucination, give it one more chance with a much
-        // wider margin (the model's box could just be quite far off,
-        // not necessarily fabricated).
-        bounds = findInkBounds(b, WIDE_MARGIN);
-      }
-      if (!bounds) {
-        // No ink anywhere near this block even with a generous margin -
-        // this is almost certainly a false detection (text the model
-        // "saw" that doesn't actually exist on the page), which is what
-        // produced the empty ghost boxes visible in blank areas like the
-        // header margin. Drop it rather than keep it at a wrong position.
-        return null;
-      }
-
-      const { minX, minY, maxX, maxY } = bounds;
-      const refinedW = Math.max(1, maxX - minX + 1);
-      const refinedH = Math.max(1, maxY - minY + 1);
-      // Sanity check: if the refined box is wildly smaller than the
-      // model's own box (e.g. only caught one stray dark pixel), the
-      // model's box is probably more trustworthy for this one - only
-      // apply the refinement when it's a plausible tightening, not a
-      // collapse.
-      if (refinedW < b.width * 0.3 || refinedH < b.height * 0.3) return b;
-
-      return Object.assign({}, b, { x: minX, y: minY, width: refinedW, height: refinedH });
-    }).filter(Boolean);
-  }
-
-  function v14RepairBlocks(blocks, imgW, imgH) {
-    const notes = [];
-    const repaired = blocks.map((b, i) => {
-      const item = Object.assign({}, b);
-      const tag = `[#${i + 1} "${String(item.text).substring(0, 20)}"]`;
-
-      let x = Math.round(Number(item.x)) || 0;
-      let y = Math.round(Number(item.y)) || 0;
-      let w = Math.round(Number(item.width)) || 0;
-      let h = Math.round(Number(item.height)) || 0;
-      let fs = Number(item.font_size_px);
-      let baseline = Number(item.baseline_y);
-
-      if (!Number.isFinite(fs) || fs <= 0) {
-        fs = (h > 2) ? Math.round(h * 0.8) : 14;
-        notes.push(`${tag} font_size_px missing → estimated ${fs}`);
-      }
-
-      if (h < fs * 0.8 || h < 2) {
-        const newH = Math.max(2, Math.round(fs * 1.3));
-        if (Number.isFinite(baseline) && baseline > y + h && baseline <= imgH) {
-          const newY = Math.max(0, Math.round(baseline - fs * 1.05));
-          notes.push(`${tag} y ${y}→${newY} (repositioned from baseline_y=${baseline})`);
-          y = newY;
-        }
-        notes.push(`${tag} height ${h}→${newH} (font_size_px=${fs}, height was impossible)`);
-        h = newH;
-      }
-
-      if (w < 2) {
-        const estW = Math.max(10, Math.round(String(item.text).length * fs * 0.6));
-        notes.push(`${tag} width ${w}→${estW} (estimated from text length)`);
-        w = estW;
-      }
-
-      x = Math.min(Math.max(0, x), Math.max(0, imgW - 1));
-      y = Math.min(Math.max(0, y), Math.max(0, imgH - 1));
-      if (x + w > imgW) { w = Math.max(1, imgW - x); }
-      if (y + h > imgH) {
-        const shiftedY = imgH - h;
-        if (shiftedY >= 0) {
-          notes.push(`${tag} y ${y}→${shiftedY} (box was overflowing bottom edge)`);
-          y = shiftedY;
-        } else {
-          h = Math.max(1, imgH - y);
-          notes.push(`${tag} height clamped to ${h} (image edge)`);
-        }
-      }
-
-      if (!Number.isFinite(baseline) || baseline < y || baseline > y + h) {
-        const newBaseline = Math.round(y + h * 0.8);
-        if (Number.isFinite(baseline)) {
-          notes.push(`${tag} baseline_y ${baseline}→${newBaseline} (was outside box)`);
-        }
-        baseline = newBaseline;
-      }
-
-      if (fs > h) {
-        notes.push(`${tag} font_size_px ${fs}→${h} (cannot exceed box height)`);
-        fs = h;
-      }
-
-      item.x = x;
-      item.y = y;
-      item.width = w;
-      item.height = h;
-      item.right = x + w;
-      item.bottom = y + h;
-      item.baseline_y = baseline;
-      item.font_size_px = fs;
-      return item;
-    });
-
-    return { blocks: repaired, notes: notes };
-  }
-
-  function v14ResolveOverlaps(blocks, imgW, imgH) {
-    const notes = [];
-    const MIN_GAP = 1;
-    const n = blocks.length;
-    const result = blocks.map(b => Object.assign({}, b));
-
-    const geo = result.map(b => ({
-      x: Number(b.x) || 0,
-      y: Number(b.y) || 0,
-      w: Number(b.width) || 0,
-      h: Number(b.height) || 0
-    }));
-
-    function significantOverlap(a, b) {
-      const xOverlap = a.x < b.x + b.w && a.x + a.w > b.x;
-      if (!xOverlap) return false;
-      const yOverlap = a.y < b.y + b.h && a.y + a.h > b.y;
-      if (!yOverlap) return false;
-      const overlapPx = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
-      const smallerH = Math.min(a.h, b.h);
-      return overlapPx > 2 && overlapPx >= smallerH * 0.15;
-    }
-
-    const parent = Array.from({ length: n }, (_, i) => i);
-    function find(i) { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; }
-    function union(i, j) { const ri = find(i), rj = find(j); if (ri !== rj) parent[ri] = rj; }
-
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 1; j < n; j++) {
-        if (significantOverlap(geo[i], geo[j])) union(i, j);
-      }
-    }
-
-    const clusters = {};
-    for (let i = 0; i < n; i++) {
-      const r = find(i);
-      (clusters[r] = clusters[r] || []).push(i);
-    }
-
-    for (const key in clusters) {
-      const idxs = clusters[key];
-      if (idxs.length < 2) continue;
-
-      idxs.sort((a, b) => {
-        if (geo[a].y !== geo[b].y) return geo[a].y - geo[b].y;
-        const ra = Number(result[a].reading_order) || 0;
-        const rb = Number(result[b].reading_order) || 0;
-        return ra - rb;
-      });
-
-      const envMinY = Math.min(...idxs.map(i => geo[i].y));
-      const envMaxBottom = Math.max(...idxs.map(i => geo[i].y + geo[i].h));
-      const envelope = Math.max(2, envMaxBottom - envMinY);
-
-      const totalGap = (idxs.length - 1) * MIN_GAP;
-      const sumH = idxs.reduce((s, i) => s + geo[i].h, 0);
-
-      let scale = 1;
-      if (sumH + totalGap > envelope) {
-        scale = Math.max(0.35, (envelope - totalGap) / sumH);
-      }
-
-      let cursorY = envMinY;
-      for (const i of idxs) {
-        const item = result[i];
-        const origY = geo[i].y, origH = geo[i].h;
-        const newH = Math.max(4, Math.round(origH * scale));
-        const newY = Math.round(cursorY);
-
-        if (newY !== origY || newH !== origH) {
-          notes.push(`[overlap-fix "${String(item.text).substring(0, 20)}"] y ${origY}→${newY}, height ${origH}→${newH}`);
-        }
-
-        item.y = newY;
-        item.height = newH;
-        item.bottom = newY + newH;
-        item.right = item.x + item.width;
-        item.baseline_y = newY + Math.round(newH * 0.8);
-        if (Number.isFinite(item.font_size_px) && item.font_size_px > newH) {
-          item.font_size_px = newH;
-        }
-
-        cursorY = newY + newH + MIN_GAP;
-      }
-
-      const lastIdx = idxs[idxs.length - 1];
-      if (result[lastIdx].bottom > imgH) {
-        const overflow = result[lastIdx].bottom - imgH;
-        result[lastIdx].height = Math.max(4, result[lastIdx].height - overflow);
-        result[lastIdx].bottom = result[lastIdx].y + result[lastIdx].height;
-      }
-    }
-
-    return { blocks: result, notes };
-  }
-
+  // ===== VERBATIM FROM PROJECT js/engine-translation.js lines 3740-3748 (canvas text measurement) =====
   // ---- CANVAS MEASUREMENT + SMART FONT SIZE (v14 exact) ----
   const v14MeasureCanvas = document.createElement('canvas');
   const v14MeasureCtx = v14MeasureCanvas.getContext('2d');
@@ -3747,280 +235,7 @@ STRICT RULES:
     return v14MeasureCtx.measureText(text).width;
   }
 
-  function v14FindSmartFontSize(text, boxWidth, boxHeight, bold) {
-    if (!text || text.length === 0) {
-      return { fontSize: 1, log: [], overflowed: false };
-    }
-
-    const padding = 2;
-    const effectiveWidth = Math.max(4, boxWidth - padding * 2);
-    const effectiveHeight = Math.max(4, boxHeight - padding * 2);
-
-    const maxByHeightPt = effectiveHeight * 0.75;
-    // Don't shrink past a readable floor. Translated text is very often
-    // longer than the original line (English vs Arabic word counts
-    // differ a lot in both directions) - without a floor, the old binary
-    // search would keep shrinking toward ~1pt trying to make it "fit",
-    // producing invisible text. Below MIN_FONT_PT we stop shrinking and
-    // instead let the render step show the overflow rather than clip it.
-    const MIN_FONT_PT = 6;
-    const lowestUsable = Math.min(MIN_FONT_PT, Math.max(1, maxByHeightPt));
-
-    let lo = 1;
-    let hi = Math.max(1, maxByHeightPt);
-    const logArr = [];
-
-    for (let iter = 0; iter < 24; iter++) {
-      const mid = (lo + hi) / 2;
-      const textWidth = v14MeasureTextWidthPx(text, mid, bold);
-      const fits = textWidth <= effectiveWidth;
-      logArr.push({ fontSize: Math.round(mid * 10) / 10, textWidth: textWidth, fontHeight: Math.round(mid * 96 / 72), fits: fits });
-      if (fits) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
-      if (hi - lo < 0.05) break;
-    }
-
-    let finalSize = Math.floor(lo * 10) / 10;
-    if (finalSize < 1) finalSize = 1;
-
-    // If shrinking to fit would require going below the readable floor,
-    // use the floor instead and flag it as overflowing - the renderer
-    // then lets the (small amount of) extra text spill past the box
-    // edge instead of invisibly clipping it. A slightly-overflowing but
-    // COMPLETE line (including its trailing comma/period) beats a
-    // perfectly-boxed line that's missing its last character.
-    let overflowed = false;
-    if (finalSize < lowestUsable) {
-      finalSize = lowestUsable;
-      overflowed = true;
-    }
-
-    return { fontSize: finalSize, log: logArr, overflowed: overflowed };
-  }
-
-  function v14EscapeHtml(s) {
-    return String(s)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
-  function v14IsValidHexColor(c) {
-    return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
-  }
-
-  // ---- Salvage partial text_blocks when the overall JSON is malformed ----
-  // A single bad escape/quote anywhere in a dense bilingual page can break
-  // JSON.parse for the WHOLE response even though most individual block
-  // objects are perfectly well-formed. Rather than losing the entire page,
-  // scan for the text_blocks array and pull out every {...} object that
-  // parses cleanly on its own, skipping only the one(s) that don't.
-  function v14SalvagePartialTextBlocks(raw) {
-    const arrayStart = raw.indexOf('"text_blocks"');
-    if (arrayStart === -1) return [];
-    const bracketStart = raw.indexOf('[', arrayStart);
-    if (bracketStart === -1) return [];
-
-    const blocks = [];
-    let i = bracketStart + 1;
-    while (i < raw.length) {
-      while (i < raw.length && /[\s,]/.test(raw[i])) i++;
-      if (raw[i] === ']' || i >= raw.length) break;
-      if (raw[i] !== '{') { i++; continue; }
-
-      // Balanced-brace scan for one object, respecting quoted strings so a
-      // '{' or '}' inside a text value doesn't throw the count off.
-      let depth = 0, inString = false, escaped = false, objStart = i, objEnd = -1;
-      for (let j = i; j < raw.length; j++) {
-        const ch = raw[j];
-        if (inString) {
-          if (escaped) escaped = false;
-          else if (ch === '\\') escaped = true;
-          else if (ch === '"') inString = false;
-          continue;
-        }
-        if (ch === '"') { inString = true; continue; }
-        if (ch === '{') depth++;
-        else if (ch === '}') { depth--; if (depth === 0) { objEnd = j; break; } }
-      }
-      if (objEnd === -1) break; // unterminated - rest of the response is unusable
-      const candidate = raw.slice(objStart, objEnd + 1);
-      try {
-        const obj = JSON.parse(candidate);
-        if (obj && typeof obj === 'object' && typeof obj.text === 'string') blocks.push(obj);
-      } catch (e) { /* this one block was the malformed one - skip it, keep going */ }
-      i = objEnd + 1;
-    }
-    return blocks;
-  }
-
-  // Same idea as v14SalvagePartialTextBlocks, but for the top-level
-  // has_visual_background flag - a simple regex match works fine here
-  // since it's a plain boolean field, not nested structure. Losing this
-  // flag on a malformed response silently skipped image-cleaning on
-  // pages that clearly had a background worth preserving (logos, seals,
-  // colored headers) - that was a real bug, not intentional behavior.
-  function v14SalvageHasVisualBackground(raw) {
-    const m = raw.match(/"has_visual_background"\s*:\s*(true|false)/i);
-    return m ? m[1].toLowerCase() === 'true' : null;
-  }
-
-  // ---- OCR one page: box_2d 0-1000 -> px, filter, repair, de-overlap ----
-  // ROOT CAUSE FIX: agar pehli call ka JSON malformed/incomplete nikle
-  // (flaky vision-model output — v14VisionCall ke reason dekho), to
-  // seedha page skip karne ki jagah EK poora fresh OCR attempt aur
-  // karte hain — dusra attempt zyada baar sahi JSON deta hai. Sirf
-  // dusri baar bhi fail ho to page fail hota hai (jaisa pehle tha),
-  // par ab asli finish_reason bhi error message me dikhta hai.
-  async function v14ProcessSingleImage(model, dataUrl, width, height, pageNum, startTokens) {
-    const prompt = v14BuildExtractionPrompt();
-
-    let parsed, rawContent, finishReason, lastErr;
-    const MAX_ATTEMPTS = 2;
-    let nextStartTokens = startTokens || 16000; // once an attempt needs 32000, skip the wasted 16000 call on the next one
-    let bestSalvage = { blocks: [], hasVisualBackground: null };
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      // temperature=0 is deterministic - if attempt 1 fails, retrying at
-      // temperature=0 again just reproduces the IDENTICAL broken output
-      // (verified: same char count, same finish_reason, every time on a
-      // page that fails this way). A real second chance needs a
-      // genuinely different sample, so attempt 2 uses a small non-zero
-      // temperature instead of repeating the same request pointlessly.
-      const temperature = attempt === 1 ? 0 : 0.3;
-      const callResult = await v14VisionCall(model, dataUrl, prompt, nextStartTokens, temperature);
-      rawContent = callResult.content;
-      finishReason = callResult.finishReason;
-      if (callResult.hitTokenLimit) nextStartTokens = 32000;
-      const cleaned = v14CleanJsonResponse(rawContent);
-
-      try {
-        let p;
-        try {
-          p = JSON.parse(cleaned);
-        } catch (parseErr0) {
-          p = JSON.parse(v14RepairUnescapedQuotes(cleaned));
-        }
-        if (!p || typeof p !== 'object' || !Array.isArray(p.text_blocks)) {
-          throw new Error('Model did not return the expected {"text_blocks":[...]} format.');
-        }
-        parsed = p;
-        lastErr = null;
-        break;
-      } catch (parseErr) {
-        try { console.error('Raw model response (attempt ' + attempt + ', finish_reason=' + finishReason + '):', rawContent); } catch (e) {}
-        const looksTruncated = !cleaned.trim().endsWith('}');
-        const tail = cleaned.slice(-80);
-        const detail = (parseErr.message === 'Model did not return the expected {"text_blocks":[...]} format.')
-          ? parseErr.message
-          : `JSON parse failed (${cleaned.length} chars, finish_reason="${finishReason}", ${looksTruncated ? 'response looks truncated — end: "...' + tail + '"' : 'JSON is malformed'})`;
-        lastErr = new Error(detail);
-
-        // Keep this attempt's salvage only if it beats what we already
-        // have - don't settle for a smaller partial recovery from a
-        // later attempt when an earlier one actually did better.
-        const salvaged = v14SalvagePartialTextBlocks(cleaned);
-        const salvagedBg = v14SalvageHasVisualBackground(cleaned);
-        if (salvaged.length > bestSalvage.blocks.length) {
-          bestSalvage = { blocks: salvaged, hasVisualBackground: salvagedBg };
-        }
-
-        if (attempt < MAX_ATTEMPTS) {
-          log('P' + pageNum + ': OCR JSON invalid (' + detail + ') — retrying with a fresh attempt (' + (attempt + 1) + '/' + MAX_ATTEMPTS + ')...', 'warn');
-        } else if (bestSalvage.blocks.length) {
-          // Both attempts failed to parse cleanly - use whichever
-          // attempt recovered the most blocks rather than losing the
-          // page entirely.
-          log('P' + pageNum + ': full JSON still malformed after ' + MAX_ATTEMPTS + ' attempts, but recovered ' + bestSalvage.blocks.length + ' text block(s) from the best partial response.', 'warn');
-          parsed = { text_blocks: bestSalvage.blocks, has_visual_background: bestSalvage.hasVisualBackground };
-          lastErr = null;
-        }
-      }
-    }
-    if (lastErr) throw lastErr;
-
-    const filtered = parsed.text_blocks
-      .filter(item => item && typeof item === 'object' && typeof item.text === 'string' && item.text.trim().length > 0)
-      .map((item, i) => {
-        let x = 0, y = 0, w = 10, h = 10;
-        const box = item.box_2d;
-        if (Array.isArray(box) && box.length === 4 && box.every(n => Number.isFinite(Number(n)))) {
-          const ymin = Math.min(Number(box[0]), Number(box[2]));
-          const xmin = Math.min(Number(box[1]), Number(box[3]));
-          const ymax = Math.max(Number(box[0]), Number(box[2]));
-          const xmax = Math.max(Number(box[1]), Number(box[3]));
-
-          const pxXmin = Math.round((xmin / 1000) * width);
-          const pxYmin = Math.round((ymin / 1000) * height);
-          const pxXmax = Math.round((xmax / 1000) * width);
-          const pxYmax = Math.round((ymax / 1000) * height);
-
-          x = pxXmin;
-          y = pxYmin;
-          w = Math.max(1, pxXmax - pxXmin);
-          h = Math.max(1, pxYmax - pxYmin);
-        } else if (Number.isFinite(Number(item.x)) && Number.isFinite(Number(item.width))) {
-          x = Math.round(Number(item.x)) || 0;
-          y = Math.round(Number(item.y)) || 0;
-          w = Math.max(1, Math.round(Number(item.width)) || 10);
-          h = Math.max(1, Math.round(Number(item.height)) || 10);
-        }
-
-        const fontSizePx = Math.max(2, Math.round(h * 0.8));
-        const baselineY = y + fontSizePx;
-
-        return {
-          id: `pg${pageNum}_b${i}`,
-          page: pageNum,
-          paragraph_id: item.paragraph_id || '',
-          reading_order: Number.isFinite(Number(item.reading_order)) ? Number(item.reading_order) : 0,
-          line_index: Number.isFinite(Number(item.line_index)) ? Number(item.line_index) : 0,
-          text: item.text.trim(),
-          language: item.language || 'unknown',
-          direction: item.direction || 'ltr',
-          x: x,
-          y: y,
-          width: w,
-          height: h,
-          right: x + w,
-          bottom: y + h,
-          baseline_y: baselineY,
-          font_size_px: fontSizePx,
-          text_height_px: fontSizePx,
-          bbox_height_px: h,
-          font_family: item.font_family || 'unknown',
-          style: item.style || 'normal',
-          color: item.color || '#000000',
-          align: item.align || 'left',
-          is_handwritten: typeof item.is_handwritten === 'boolean' ? item.is_handwritten : null,
-          rotation: Number(item.rotation) || 0,
-          confidence: Number.isFinite(Number(item.confidence)) ? Number(item.confidence) : null
-        };
-      });
-
-    if (filtered.length === 0) {
-      throw new Error('No readable text was detected in the image.');
-    }
-
-    let refined = filtered;
-    try {
-      const pixelInfo = await v14GetImageDataFromDataUrl(dataUrl);
-      refined = v14RefineBoxesWithInk(pixelInfo, filtered);
-    } catch (e) {
-      // If pixel refinement fails for any reason (canvas/image error),
-      // fall back to the model's own coordinates rather than losing the
-      // page - refinement is a quality improvement, not a hard dependency.
-    }
-
-    const rep = v14RepairBlocks(refined, width, height);
-    const deo = v14ResolveOverlaps(rep.blocks, width, height);
-    const hasVisualBackground = (parsed.has_visual_background === true);
-    return { blocks: deo.blocks, notes: rep.notes.concat(deo.notes), width: width, height: height, hasVisualBackground: hasVisualBackground, startTokensNeeded: nextStartTokens };
-  }
-
+  // ===== VERBATIM FROM PROJECT js/engine-translation.js lines 4024-4974 (domain experts, classifier, translation prompt, reviewer) =====
   // ---- DOMAIN EXPERT PERSONAS (17 domains) ----
   // Each persona = an expert role framing + a hard-locked terminology
   // glossary (source term -> exact target-language equivalents). Giving
@@ -4972,656 +1187,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
     return { blocks: result, replacedCount: replacedCount };
   }
 
-  // ---- MHT (MIME-HTML) BUILDER (v14 exact) ----
-  // Word "Single File Web Page" isi format me save karta hai:
-  //   multipart/related ├─ HTML (base64 utf-8) ├─ har page image apne
-  //   Content-Location ke saath. <v:imagedata src> ka URL part ke
-  //   Content-Location se EXACT match hona zaroori hai.
-  function v14Wrap76(b64) {
-    return b64.replace(/(.{76})/g, '$1\r\n');
-  }
 
-  function v14BuildMhtDocument(html, images) {
-    const boundary = '----=_NextPart_LEXORA_001';
-    // UTF-8 safe base64 (Arabic/Unicode text ke liye zaroori)
-    const htmlB64 = btoa(unescape(encodeURIComponent(html)));
-
-    let mht =
-      'MIME-Version: 1.0\r\n' +
-      'Content-Type: multipart/related; type="text/html"; boundary="' + boundary + '"\r\n' +
-      '\r\n' +
-      '--' + boundary + '\r\n' +
-      'Content-Type: text/html; charset="utf-8"\r\n' +
-      'Content-Transfer-Encoding: base64\r\n' +
-      'Content-Location: file:///C:/fake/document.html\r\n' +
-      '\r\n' +
-      v14Wrap76(htmlB64) + '\r\n' +
-      '\r\n';
-
-    for (const img of images) {
-      mht +=
-        '--' + boundary + '\r\n' +
-        'Content-Type: ' + img.mime + '\r\n' +
-        'Content-Transfer-Encoding: base64\r\n' +
-        'Content-Location: ' + img.location + '\r\n' +
-        '\r\n' +
-        v14Wrap76(img.base64) + '\r\n' +
-        '\r\n';
-    }
-    mht += '--' + boundary + '--';
-    return mht;
-  }
-
-  // data:image/png;base64,XXXX → {mime, base64} (MHT part ke liye)
-  function v14ParseDataUrl(dataUrl) {
-    const m = /^data:(image\/[a-z0-9+.-]+);base64,([\s\S]*)$/i.exec(dataUrl);
-    if (!m) return null;
-    return { mime: m[1], base64: m[2] };
-  }
-
-  // ---- SINGLE PAGE -> VML/HTML (v14 exact) ----
-  function v14GenerateSinglePageWord(pageJson, imgDims, pageNum, hasBgImage) {
-    if (!Array.isArray(pageJson) || pageJson.length === 0) {
-      throw new Error('Page JSON must be a non-empty array.');
-    }
-
-    const imgW = (imgDims && imgDims.width) || 816;
-    const imgH = (imgDims && imgDims.height) || 1056;
-    const MAX_PAGE_PX = 22 * 96;
-    const scale = Math.min(1, MAX_PAGE_PX / imgW, MAX_PAGE_PX / imgH);
-    const pageWpx = Math.round(imgW * scale);
-    const pageHpx = Math.round(imgH * scale);
-
-    let textboxesHtml = '';
-
-    // Pre-pass: compute each line's own best-fit font size first (same
-    // calculation as before), then unify every line that shares a
-    // paragraph_id to ONE common size - the smallest individually-needed
-    // size in that paragraph, so every line still fits, but the whole
-    // paragraph renders with a single consistent font size instead of
-    // visibly jumping between sizes from one line to the next.
-    const perItemFit = pageJson.map(function (item) {
-      const text = String(item.text || '').trim();
-      const boxWidth = (parseFloat(item.width) || 50) * scale;
-      const boxHeight = (parseFloat(item.height) || 20) * scale;
-      const styleStr = String(item.style || 'normal').toLowerCase();
-      const isBold = styleStr.indexOf('bold') !== -1;
-      return v14FindSmartFontSize(text, boxWidth, boxHeight, isBold);
-    });
-    const paragraphMinSize = {};
-    pageJson.forEach(function (item, idx) {
-      const pid = item.paragraph_id;
-      if (!pid) return;
-      const size = perItemFit[idx].fontSize;
-      if (paragraphMinSize[pid] === undefined || size < paragraphMinSize[pid]) {
-        paragraphMinSize[pid] = size;
-      }
-    });
-
-    for (let i = 0; i < pageJson.length; i++) {
-      const item = pageJson[i];
-
-      const text = String(item.text || '').trim();
-      const x = (parseFloat(item.x) || 0) * scale;
-      const y = (parseFloat(item.y) || 0) * scale;
-      const boxWidth = (parseFloat(item.width) || 50) * scale;
-      const boxHeight = (parseFloat(item.height) || 20) * scale;
-
-      const isArabic = /[\u0600-\u06FF]/.test(text);
-      const styleStr = String(item.style || 'normal').toLowerCase();
-      const isBold = styleStr.indexOf('bold') !== -1;
-      const isItalic = styleStr.indexOf('italic') !== -1;
-
-      const result = perItemFit[i];
-      const unifiedSize = item.paragraph_id && paragraphMinSize[item.paragraph_id] !== undefined
-        ? paragraphMinSize[item.paragraph_id]
-        : result.fontSize;
-      const optimalFontSize = unifiedSize;
-      // Clipping fix: if even the readable-floor font size doesn't fit
-      // the box, let the (small) excess spill past the box edge instead
-      // of clipping it - a slightly-overflowing complete line beats a
-      // perfectly-boxed one that's silently missing its last character
-      // (this is what showed up as "comma/full-stop galat aa raha he").
-      const overflowCss = result.overflowed ? 'overflow:visible;' : 'overflow:hidden;text-overflow:clip;';
-
-      const padding = 2;
-
-      const dir = (item.direction === 'rtl' || item.direction === 'ltr') ? item.direction : (isArabic ? 'rtl' : 'ltr');
-      const color = v14IsValidHexColor(item.color) ? item.color : '#000000';
-      const align = String(item.align || '').toLowerCase();
-      let tdAlign, justifyCss;
-      if (align === 'center') {
-        tdAlign = 'center';
-        justifyCss = 'text-align:center;';
-      } else if (align === 'left') {
-        tdAlign = 'left';
-        justifyCss = 'text-align:left;';
-      } else if (align === 'right') {
-        tdAlign = 'right';
-        justifyCss = 'text-align:right;';
-      } else {
-        tdAlign = 'distribute';
-        justifyCss = 'text-align:distribute;text-justify:distribute-all-lines;mso-text-justify:distribute-all-lines;';
-      }
-
-      const fontWeightCss = isBold ? 'font-weight:bold;' : '';
-      const fontStyleCss = isItalic ? 'font-style:italic;' : '';
-
-      const shapeId = `Textbox_p${pageNum}_${i}`;
-
-      textboxesHtml += `
-          <v:shape id="${shapeId}" 
-              type="#_x0000_t202" 
-              style="position:absolute;left:${x.toFixed(1)}px;top:${y.toFixed(1)}px;width:${boxWidth.toFixed(1)}px;height:${boxHeight.toFixed(1)}px;mso-position-horizontal:absolute;mso-position-vertical:absolute;z-index:1;"
-              fillcolor="white" 
-              stroked="f"
-              o:allowincell="f">
-              <v:fill opacity="0"/>
-              <v:textbox style="mso-fit-shape-to-text:f;mso-next-textbox:auto;mso-textbox-vertical-align:middle;" inset="0,0,0,0">
-                  <table width="100%" height="100%" cellpadding="0" cellspacing="0" border="0" style="border:none;border-collapse:collapse;table-layout:fixed;">
-                      <tr>
-                          <td align="${tdAlign}" valign="middle" 
-                              style="font-family:Arial;font-size:${optimalFontSize}pt;color:${color};${fontWeightCss}${fontStyleCss}padding:${padding}px;border:none;
-                                     white-space:nowrap;word-wrap:normal;${overflowCss}
-                                     direction:${dir};unicode-bidi:embed;
-                                     ${justifyCss}">
-                              <p style="margin:0;padding:0;line-height:normal;${justifyCss}">${v14EscapeHtml(text)}</p>
-                          </td>
-                      </tr>
-                  </table>
-              </v:textbox>
-          </v:shape>
-      `;
-    }
-
-    // --- IMAGE (MHT-compatible) ---
-    // Word HTML .doc me data:image base64 URI KAAM NAHI KARTA — src me
-    // sirf REFERENCE (file:///C:/fake/imageN.png); asli base64 MHT ke
-    // alag MIME part me jata hai jiska Content-Location isse match karta hai.
-    let imageHtml = '';
-    if (hasBgImage) {
-      imageHtml = `
-          <v:shape id="PageImage_${pageNum}" 
-              type="#_x0000_t75" 
-              style="position:absolute;left:0;top:0;width:${pageWpx}px;height:${pageHpx}px;z-index:0;mso-position-horizontal:absolute;mso-position-vertical:absolute;"
-              fillcolor="white" 
-              stroked="f">
-              <v:imagedata src="file:///C:/fake/image${pageNum}.png" />
-          </v:shape>
-      `;
-    }
-
-    const pageBreakStyle = (pageNum > 1) ? 'page-break-before:always;mso-page-break-before:always;' : '';
-
-    return `
-        <div class="Section${pageNum}" style="position:relative;width:${pageWpx}px;height:${pageHpx}px;margin:0;padding:0;background:white;${pageBreakStyle}">
-            ${imageHtml}
-            ${textboxesHtml}
-        </div>
-    `;
-  }
-
-  // ---- FINAL WORD DOCUMENT (v14 exact) ----
-  function v14BuildFinalWordDocument(pageHtmls, imgDims, totalPages) {
-    const imgW = (imgDims && imgDims.width) || 816;
-    const imgH = (imgDims && imgDims.height) || 1056;
-    const MAX_PAGE_PX = 22 * 96;
-    const scale = Math.min(1, MAX_PAGE_PX / imgW, MAX_PAGE_PX / imgH);
-    const pageWpx = Math.round(imgW * scale);
-    const pageHpx = Math.round(imgH * scale);
-    const pageWin = (pageWpx / 96).toFixed(3);
-    const pageHin = (pageHpx / 96).toFixed(3);
-
-    let pageRules = '';
-    for (let i = 1; i <= totalPages; i++) {
-      pageRules += `
-          @page Section${i} {
-              size: ${pageWin}in ${pageHin}in;
-              margin: 0in 0in 0in 0in;
-              mso-header-margin: 0in;
-              mso-footer-margin: 0in;
-              mso-title-page: no;
-              mso-header: none;
-              mso-footer: none;
-              mso-paper-source: 0;
-          }
-          div.Section${i} { page: Section${i}; }
-      `;
-    }
-
-    return `<!DOCTYPE html>
-    <html xmlns:v="urn:schemas-microsoft-com:vml" 
-          xmlns:o="urn:schemas-microsoft-com:office:office" 
-          xmlns:w="urn:schemas-microsoft-com:office:word" 
-          xmlns="http://www.w3.org/TR/REC-html40">
-    <head>
-        <meta charset="UTF-8">
-        <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-        
-        <!--[if gte mso 9]>
-        <xml>
-            <w:WordDocument>
-                <w:View>Print</w:View>
-                <w:Zoom>100</w:Zoom>
-                <w:DoNotOptimizeForBrowser/>
-                <w:DoNotShadeFormData/>
-                <w:DisplayHorizontalDrawingGridEvery>0</w:DisplayHorizontalDrawingGridEvery>
-                <w:DisplayVerticalDrawingGridEvery>0</w:DisplayVerticalDrawingGridEvery>
-            </w:WordDocument>
-        </xml>
-        <![endif]-->
-
-        <style>
-            ${pageRules}
-
-            @page {
-                margin: 0cm 0cm 0cm 0cm;
-                mso-page-orientation: portrait;
-            }
-
-            html, body {
-                margin: 0cm !important;
-                padding: 0cm !important;
-                background: white;
-                background-image: none !important;
-            }
-
-            v\\:shape {
-                behavior: url(#default#VML);
-                display: inline-block;
-            }
-            v\\:textbox {
-                behavior: url(#default#VML);
-            }
-
-            v\\:shape, v\\:textbox, table, td {
-                border: none !important;
-            }
-
-            table {
-                border-collapse: collapse;
-            }
-            td {
-                white-space: nowrap !important;
-                word-wrap: normal !important;
-                overflow: hidden;
-                text-overflow: clip;
-            }
-            td p {
-                margin: 0;
-                padding: 0;
-                line-height: normal;
-            }
-
-            div, p, span, br {
-                margin: 0;
-                padding: 0;
-                line-height: 1;
-            }
-        </style>
-    </head>
-    <body style="margin:0cm;padding:0cm;background:white;">
-        ${pageHtmls.join('\n')}
-    </body>
-    </html>`;
-  }
-
-  // ---- HYBRID ENTRY (public API same: (file, opts, logFn) -> Blob) ----
-  // opts: { withImage, cleanImage, targetLang, model? }
-  // Output ab MHT-format Word document hai — .doc extension (docx zip nahi).
-  function _assembleHybridDocumentBlob(allPagesJson, pageDims, totalPages, pageBackgrounds, withImage) {
-    // Factored out of buildHybridDocxBlob, per explicit direction: this
-    // exact assembly step (allPagesJson -> per-page HTML -> final Word
-    // document, MHT-packed if there are images) now needs to run TWICE
-    // - once right after OCR/extraction (before translation, for the
-    // "OCR" checkpoint download) and once again after translation (for
-    // the "Translation" checkpoint download) - rather than only once at
-    // the very end. Pulling it into its own function means both calls
-    // use the exact same real assembly logic, not two copies of it.
-    const allPageHtmls = [];
-    const mhtImages = [];
-    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-      const pageBlocks = allPagesJson.filter(function (b) { return (Number(b.page) || 1) === pageNum; });
-      if (pageBlocks.length === 0) continue;
-      const bg = pageBackgrounds[pageNum] || {};
-      const pageHtml = v14GenerateSinglePageWord(pageBlocks, pageDims, pageNum, !!(withImage && bg.bgDataUrl));
-      allPageHtmls.push(pageHtml);
-      if (withImage && bg.bgDataUrl) {
-        const parsedImg = v14ParseDataUrl(bg.bgDataUrl);
-        if (parsedImg) {
-          mhtImages.push({ location: 'file:///C:/fake/image' + pageNum + '.png', mime: parsedImg.mime, base64: parsedImg.base64 });
-        }
-      }
-    }
-    const finalDoc = v14BuildFinalWordDocument(allPageHtmls, pageDims, totalPages);
-    const finalOut = mhtImages.length > 0 ? v14BuildMhtDocument(finalDoc, mhtImages) : finalDoc;
-    return new Blob([finalOut], { type: 'application/msword' });
-  }
-
-  async function buildHybridDocxBlob(file, opts, logFn) {
-    if (typeof logFn === 'function') _log = logFn;
-    opts = opts || {};
-    // NEW, per explicit direction: an optional checkpoint callback,
-    // called with ('ocr', blob) right after OCR/extraction completes
-    // (BEFORE translation - the un-translated, structurally-extracted
-    // document) and again with ('translation', blob) right after
-    // translation completes - so the caller can trigger an immediate
-    // download at each real stage as it finishes, not just once at the
-    // very end. Optional: if not provided, behaves exactly as before.
-    const onCheckpoint = typeof opts.onCheckpoint === 'function' ? opts.onCheckpoint : null;
-    const model = opts.model || (window.COMPANY_INFO && window.COMPANY_INFO.textExtractionModel) || 'google/gemini-2.5-flash';
-    const cleanModel = opts.cleanModel || (window.COMPANY_INFO && window.COMPANY_INFO.imageCleaningModel) || 'google/gemini-3.1-flash-image';
-    const withImage = true;   // image is always kept behind the text now
-    const targetLang = opts.targetLang || 'original';
-    const keepOriginal = !targetLang || String(targetLang).toLowerCase() === 'original';
-    if (typeof pdfjsLib === 'undefined') throw new Error('pdf.js failed to load');
-
-    const buf = await file.arrayBuffer();
-    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-    _newAbort();   // fresh AbortController is run ke liye
-
-    // 1) PDF -> images (v14: scale 2.0, PNG)
-    const images = await v14PdfToImages(pdf);
-    const totalPages = images.length;
-    if (totalPages === 0) throw new Error('This PDF has no pages.');
-
-    let allPagesJson = [];
-    let pageDims = null;
-    const pageBackgrounds = {};   // pageNum -> {bgDataUrl, bgIsCleaned}
-    const pageErrors = [];
-    let stoppedEarly = false;
-    // Once any page in this document needs the 32000-token retry, start
-    // every later page there directly too - pages from the same document
-    // tend to share similar structural density (same table layout,
-    // same bilingual content), so the 16000-token attempt is very likely
-    // wasted on them as well.
-    let sharedStartTokens = 16000;
-
-    // 2) per-page: [Clean Image] -> OCR — v14 ki tarah SEQUENTIAL
-    for (let i = 0; i < images.length; i++) {
-      const img = images[i];
-      const pageNum = i + 1;
-      const callsBefore = snapshotApiCalls();
-      let pageTextCount = 0;
-      let pageOk = false;
-
-      if (_shouldStop()) { abortVision(); stoppedEarly = true; break; }
-
-      try {
-        // ═══ CALL 1: OCR/JSON (now FIRST) ═══
-        // Clean Image is no longer a separate AI call. We OCR first to
-        // get every text block's exact bounding box, then (if Clean Image
-        // is on) paint white over those exact boxes deterministically -
-        // same reliable approach as Text-based mode. The old AI clean-
-        // image call was verified to leave the original text fully intact
-        // on dense pages, and it cost an extra API call per page.
-        emit({ type: 'page_start', page: pageNum, totalPages: images.length });
-        const result = await v14ProcessSingleImage(model, img.dataUrl, img.width, img.height, pageNum, sharedStartTokens);
-        if (result.startTokensNeeded > sharedStartTokens) sharedStartTokens = result.startTokensNeeded;
-        let currentJson = result.blocks;
-        const pageHasVisualBg = !!result.hasVisualBackground;
-
-        if (!pageDims) pageDims = { width: img.width, height: img.height };
-
-        // Image is always kept behind the text. Cleaning method is decided
-        // per page from the OCR's has_visual_background flag:
-        //  - real background (logo/seal/photo/texture) -> AI clean (removes
-        //    text, keeps graphics), with local-paint fallback if it fails
-        //  - plain text page -> deterministic local paint (reliable, free)
-        let bgDataUrl = img.dataUrl;
-        let bgIsCleaned = false;
-        if (currentJson.length > 0) {
-          if (pageHasVisualBg) {
-            try {
-              log('P' + pageNum + ': page has a visual background — AI-cleaning (' + cleanModel + ')...');
-              bgDataUrl = await v14CleanImageAI(cleanModel, img.dataUrl);
-              bgIsCleaned = true;
-              log('P' + pageNum + ': background AI-cleaned (graphics preserved)');
-            } catch (cleanErr) {
-              if (_shouldStop()) { abortVision(); stoppedEarly = true; break; }
-              log('P' + pageNum + ': AI clean failed (' + cleanErr.message + ') — falling back to local paint', 'warn');
-              try {
-                bgDataUrl = await v14PaintOverTextBoxes(img.dataUrl, currentJson);
-                bgIsCleaned = true;
-                log('P' + pageNum + ': background cleaned via local paint (' + currentJson.length + ' region(s))');
-              } catch (paintErr) {
-                log('P' + pageNum + ': local paint also failed (' + paintErr.message + ') — using ORIGINAL image', 'warn');
-                bgDataUrl = img.dataUrl;
-              }
-            }
-          } else {
-            try {
-              bgDataUrl = await v14PaintOverTextBoxes(img.dataUrl, currentJson);
-              bgIsCleaned = true;
-              log('P' + pageNum + ': background cleaned via local paint (' + currentJson.length + ' region(s))');
-            } catch (paintErr) {
-              log('P' + pageNum + ': local paint failed (' + paintErr.message + ') — using ORIGINAL image', 'warn');
-              bgDataUrl = img.dataUrl;
-            }
-          }
-        }
-
-        if (_shouldStop()) { abortVision(); stoppedEarly = true; break; }
-
-        // translation step ko guaranteed unique id chahiye
-        currentJson = currentJson.map((b, idx) => Object.assign({}, b, {
-          id: b.id || ('pg' + pageNum + '_b' + idx),
-          page: pageNum
-        }));
-
-        allPagesJson = allPagesJson.concat(currentJson);
-        pageBackgrounds[pageNum] = { bgDataUrl: bgDataUrl, bgIsCleaned: bgIsCleaned };
-
-        log('P' + pageNum + ': ' + currentJson.length + ' line-boxes' + (bgIsCleaned ? ' (cleaned background)' : (withImage ? ' (with image)' : '')));
-        pageTextCount = currentJson.length;
-        pageOk = true;
-      } catch (err) {
-        if (_shouldStop()) { abortVision(); stoppedEarly = true; break; }
-        // ek page fail se poora run mat girao — record karke aage badho
-        // (v14 behaviour), lekin chup mat raho.
-        pageErrors.push({ page: pageNum, message: err.message });
-        log('P' + pageNum + ' FAILED: ' + err.message + ' — continuing with the next page', 'error');
-      }
-
-      const callsAfter = snapshotApiCalls();
-      emit({
-        type: 'page',
-        page: pageNum,
-        totalPages: totalPages,
-        jsonCalls: callsAfter.json - callsBefore.json,
-        imageCalls: callsAfter.image - callsBefore.image,
-        textData: pageTextCount,
-        ok: pageOk
-      });
-
-      log('Vision OCR: ' + pageNum + '/' + totalPages + ' pages');
-
-      // v14: pages ke beech chhota gap
-      if (pageNum < totalPages && !_shouldStop()) {
-        await new Promise(function (resolve) { setTimeout(resolve, 500); });
-      }
-    }
-
-    if (allPagesJson.length === 0) {
-      if (stoppedEarly) throw new Error('Process was stopped — no page completed');
-      const errorList = pageErrors.map(function (e) { return 'Page ' + e.page + ': ' + e.message; }).join('; ');
-      throw new Error('No text was detected — 0 textboxes. ' + (errorList || 'Check the console (F12).'));
-    }
-    if (stoppedEarly) log('Stop requested — partial output up to ' + Object.keys(pageBackgrounds).length + '/' + totalPages + ' pages');
-    if (pageErrors.length) log('WARNING: page(s) ' + pageErrors.map(function (e) { return e.page; }).join(', ') + ' skipped', 'warn');
-
-    // OCR checkpoint, per explicit direction: as soon as OCR/extraction
-    // finishes and this (untranslated) document is ready, hand it to
-    // the caller immediately - BEFORE translation runs - so it can be
-    // downloaded right away rather than waiting for the whole pipeline
-    // to finish.
-    if (onCheckpoint) {
-      try {
-        const ocrBlob = _assembleHybridDocumentBlob(allPagesJson, pageDims, totalPages, pageBackgrounds, withImage);
-        onCheckpoint('ocr', ocrBlob);
-      } catch (ckErr) {
-        log('OCR checkpoint document could not be assembled: ' + ckErr.message, 'warn');
-      }
-    }
-
-    // 3) ═══ CALL 3: TRANSLATION — sirf EK baar, POORE document ke liye ═══
-    if (!keepOriginal && !_shouldStop()) {
-      const updBefore = snapshotApiCalls();
-      try {
-        log('[Final Call] Translating the whole document to ' + targetLang + ' (detecting document type + tone)...');
-        const translationResult = await v14TranslateAllPages(model, allPagesJson, targetLang, true);
-        const applied = v14ApplyTranslations(allPagesJson, translationResult.translations);
-        allPagesJson = applied.blocks;
-        log('Translation: ' + applied.replacedCount + ' line(s) translated');
-        log('Document type: "' + translationResult.document_type + '", Domain: "' + (translationResult.domain || 'n/a') +
-            '", Source region: "' + (translationResult.source_region || 'n/a') +
-            '", Target variant: "' + (translationResult.target_variant || 'n/a') +
-            '", Tone/era: "' + translationResult.era_tone + '"');
-      } catch (translateErr) {
-        if (_shouldStop()) {
-          log('Stop requested — translation cancelled, output uses the ORIGINAL text', 'warn');
-        } else {
-          log('TRANSLATION DID NOT HAPPEN (' + translateErr.message + ') — the output has the ORIGINAL untranslated text', 'error');
-        }
-      }
-      const updAfter = snapshotApiCalls();
-      emit({
-        type: 'update',
-        jsonCalls: updAfter.json - updBefore.json,
-        imageCalls: updAfter.image - updBefore.image,
-        textData: allPagesJson.length
-      });
-    }
-
-    // 4) FINAL TEXT (translated ya original) se document assemble karo -
-    // reuses _assembleHybridDocumentBlob (same helper as the OCR
-    // checkpoint above), rather than a second copy of this logic.
-    const finalBlob = _assembleHybridDocumentBlob(allPagesJson, pageDims, totalPages, pageBackgrounds, withImage);
-
-    // Translation checkpoint, per explicit direction: right after the
-    // translated document is ready (whether or not a separate "final
-    // output" review step runs afterward), hand it to the caller
-    // immediately so it can download right away.
-    if (onCheckpoint && !keepOriginal) {
-      try { onCheckpoint('translation', finalBlob); } catch (ckErr) { log('Translation checkpoint callback failed: ' + ckErr.message, 'warn'); }
-    }
-
-    log('Word document ready: ' + allPagesJson.length + ' textboxes');
-    return finalBlob;
-  }
-
-  async function translateTexts(apiKey, model, texts, targetLang, pageType){
-    if (!texts.length) return texts;
-    const prompt =
-`The JSON array below contains OCR'd lines from a document — treat this OCR text as FROZEN/IMMUTABLE. You are ONLY translating it into ${targetLang}, not re-reading, correcting, or improving it. These lines are individual and out of context, possibly fragmentary.
-
-Rules:
-- Translate literally, staying as close to the source wording and word order as ${targetLang} grammar allows. Do not summarize, paraphrase, expand, or produce a smoother/more fluent rewrite than the source supports.
-- Every source word/token should have a corresponding translated token — do not silently omit or merge words.
-- You are forbidden from "fixing" apparent OCR mistakes. If a source line looks broken or incomplete, translate it as-is (broken/incomplete) rather than completing it into a full sentence.
-- Translate each line LITERALLY and independently. Never substitute a semantic paraphrase, summary, or "improved" version for the literal text. Transliterate proper names and domain terms that have no established ${targetLang} equivalent.
-${pageType ? '- Document page context (auto-detected from this page itself, not assumed for the whole document): "' + pageType + '". Match the register, terminology, formality and tone appropriate to exactly this kind of page.' : ''}
-- Proper names, personal names, botanical/medical/Latin names, and historical/technical terms with no established ${targetLang} equivalent must be transliterated, not translated or replaced with a generic description.
-- If a source line contains the character □ (marking an illegible OCR character), preserve □ at the corresponding position in the output — do not remove it or guess what it represents.
-- Return ONLY a JSON array, same length and same order as the input, where each element is an object {"s": exact unmodified copy of the source line, "t": its ${targetLang} translation}. The "s" field must be character-identical to the input line — it is used to verify alignment. No explanation, no markdown fences, no other keys.
-
-${JSON.stringify(texts)}`;
-
-    const body = { model: model, temperature: 0, max_tokens: 12000,
-      messages: [{ role: 'user', content: prompt }] };
-
-    for (let attempt = 1; attempt <= 2; attempt++){
-      let resp;
-      try { resp = await _visionFetch(body); }
-      catch (netErr) { if (_shouldStop()) return texts; throw netErr; }
-      if (!resp.ok){
-        const t = await resp.text();
-        throw new Error('OpenRouter translate HTTP ' + resp.status + ': ' + t.slice(0, 300));
-      }
-      const data = await resp.json();
-      let raw = (data.choices && data.choices[0] && data.choices[0].message.content) || '';
-      raw = raw.replace(/```json/gi, '').replace(/```/g, '').trim();
-      const a = raw.indexOf('['), b = raw.lastIndexOf(']');
-      if (a !== -1 && b > a) raw = raw.slice(a, b + 1);
-      try {
-        let arr = null;
-        try {
-          arr = JSON.parse(raw);
-        } catch (pe) {
-          // SALVAGE: poora JSON toota (ek line ka malformed {s,t} object) —
-          // individual objects regex se nikaalo taaki poore page ki
-          // translation na jaye. (page 2 ka "parse fail" issue ka fix)
-          const objs = raw.match(/\{[^{}]*"t"\s*:[^{}]*\}/g);
-          if (objs && objs.length){
-            const salv = [];
-            objs.forEach(function(o){ try { salv.push(JSON.parse(o)); } catch (e2){ salv.push(null); } });
-            if (salv.length){ arr = salv; log('Translation: JSON partial tha — ' + salv.filter(Boolean).length + ' line(s) salvage ki', 'warn'); }
-          }
-          if (!arr) throw pe;
-        }
-        // length mismatch par bhi kaam chalao: jitne mile utne map karo,
-        // baaki original (poora page mat girao)
-        if (!Array.isArray(arr)) throw new Error('not an array');
-        if (arr.length !== texts.length){
-          log('Translation: ' + arr.length + '/' + texts.length + ' line(s) aaye — baaki original rakhe', 'warn');
-        }
-        let misaligned = 0;
-        const out = texts.map(function(srcTxt, i){
-          const m = arr[i];
-          if (m == null) return texts[i];
-          if (typeof m === 'string') return m === '' ? texts[i] : m; // fallback: plain string array bhi chalega
-          const s = (m.s == null) ? '' : String(m.s);
-          const t = (m.t == null) ? '' : String(m.t);
-          // echo verification: agar model ne source galat quote kiya to us
-          // line par alignment bharosemand nahi — original text rakho
-          if (s.trim() !== String(texts[i]).trim()){ misaligned++; return texts[i]; }
-          return t === '' ? texts[i] : t;
-        });
-        if (misaligned) log('Translation: ' + misaligned + ' line(s) echo-mismatch — original kept', 'warn');
-        // Per-line debug hataya (activity log flood karta tha). Sirf summary.
-        log('Translation: ' + out.length + ' line(s) translated', 'ok');
-        return out;
-      } catch (e){
-        if (_shouldStop()) return texts;   // stop: original rakho, dobara call mat karo
-        if (attempt === 2){
-          log('Translation parse fail, keeping original text for this page: ' + e.message, 'warn');
-          return texts; // fail-safe: don't lose content, just skip translation for this page
-        }
-      }
-    }
-  }
-
-  async function translateLinesInPlace(apiKey, model, lines, targetLang){
-    const texts = lines.map(function(L){ return L.runs.map(function(r){ return r.text; }).join(''); });
-    const translated = await translateTexts(apiKey, model, texts, targetLang, lines.pageType || '');
-    lines.forEach(function(L, i){
-      const t = translated[i] || texts[i];
-      const base = L.runs[0] || { sizePt: 11, color: '000000', family: 'Arial' };
-      L.runs = [{ text: t, sizePt: base.sizePt, bold: base.bold, italic: base.italic, color: base.color, family: base.family }];
-      L.rtl = hasRTL(t);
-      // NOTE: box width ab NAHI badhate — coordinate fidelity pehle; lamba
-      // text layout-fit engine (autofitPage) font-scale/wrap se sambhalta hai
-    });
-  }
-
-  // NAMESPACED exports - this file is one of 5 fully-separate,
-  // per-service copies of the same engine (split per explicit user
-  // direction: each service must have its own independent file).
-  // Kept as a namespaced OBJECT (not flat window.X = Y) so that
-  // loading all 5 copies on the same page can never let one
-  // service's copy silently overwrite another's.
-    // ============================================================
-    // NEW pdf.js text-layer translation pipeline, per explicit
-    // direction: replaces the old vision/OCR-based Hybrid pipeline
-    // for the Document Translation service. No OCR here (Lexora's
-    // separate OCR service covers scanned documents) - this extracts
-    // text, vectors (rects/borders), and images directly from the
-    // PDF's own content stream, and reuses v14TranslateAllPages
-    // (below) for the actual translation call, so the domain-expert
-    // glossary and reviewer-agent behavior stay shared with every
-    // other engine in this file rather than being duplicated.
-    // ============================================================
-
+  // ===== VERBATIM FROM PROJECT js/engine-translation.js lines 5625-8860 (pdf.js text-layer pipeline, v18 rules, 3-step translation) =====
   function makePositionId(prefix, left, top, w, h) {
     return prefix + '_' + Math.round(left) + 'x' + Math.round(top) + '_' + Math.round(w) + 'x' + Math.round(h);
   }
@@ -5709,6 +1276,53 @@ ${JSON.stringify(texts)}`;
     return rects;
   }
 
+  // Straight vertical lines that are STROKED (not filled), e.g. a column border or a page rule. They are not rectangles, so
+  // extractFillRectsSimple never sees them; they are only used as borders that text beside them must not run past.
+  function extractStrokedVerticalLines(ops, pageH, scale) {
+    const OPS = pdfjsLib.OPS;
+    function multiply(m1, m2) {
+      return [
+        m1[0]*m2[0]+m1[1]*m2[2], m1[0]*m2[1]+m1[1]*m2[3],
+        m1[2]*m2[0]+m1[3]*m2[2], m1[2]*m2[1]+m1[3]*m2[3],
+        m1[4]*m2[0]+m1[5]*m2[2]+m2[4], m1[4]*m2[1]+m1[5]*m2[3]+m2[5]
+      ];
+    }
+    const strokeOps = [OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke];
+    let ctm = [1, 0, 0, 1, 0, 0];
+    const stack = [];
+    let pts = null;
+    const lines = [];
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      const fn = ops.fnArray[i];
+      const args = ops.argsArray[i] || [];
+      if (fn === OPS.save) stack.push(ctm.slice());
+      else if (fn === OPS.restore) { if (stack.length) ctm = stack.pop(); }
+      else if (fn === OPS.transform) ctm = multiply(args, ctm);
+      else if (fn === OPS.constructPath && args && args[0] && args[1]) {
+        pts = [];
+        const opTypes = args[0], coords = args[1];
+        let j = 0;
+        for (let oi = 0; oi < opTypes.length; oi++) {
+          const op = opTypes[oi];
+          if (op === OPS.moveTo || op === OPS.lineTo) { pts.push([coords[j], coords[j + 1]]); j += 2; }
+          else if (op === OPS.rectangle) { pts.push([coords[j], coords[j + 1]], [coords[j] + coords[j + 2], coords[j + 1] + coords[j + 3]]); j += 4; }
+          else if (op === OPS.curveTo) { pts.push([coords[j + 4], coords[j + 5]], [NaN, NaN]); j += 6; }
+          else if (op === OPS.curveTo2 || op === OPS.curveTo3) { pts.push([coords[j + 2], coords[j + 3]], [NaN, NaN]); j += 4; }
+        }
+      } else if (strokeOps.indexOf(fn) >= 0) {
+        if (pts && pts.length >= 2 && !pts.some(function (p) { return !isFinite(p[0]) || !isFinite(p[1]); })) {
+          const t = pts.map(function (p) { return [ctm[0] * p[0] + ctm[2] * p[1] + ctm[4], ctm[1] * p[0] + ctm[3] * p[1] + ctm[5]]; });
+          const xs = t.map(function (p) { return p[0]; }), ys = t.map(function (p) { return p[1]; });
+          const w = Math.max.apply(null, xs) - Math.min.apply(null, xs);
+          const h = Math.max.apply(null, ys) - Math.min.apply(null, ys);
+          if (w <= 1.5 && h * scale > 20) lines.push({ x: Math.min.apply(null, xs) * scale, yTop: (pageH - Math.max.apply(null, ys)) * scale, w: Math.max(w * scale, 0.5), h: h * scale });
+        }
+        pts = null;
+      } else if (fn === OPS.fill || fn === OPS.eoFill || fn === OPS.endPath) pts = null;
+    }
+    return lines;
+  }
+
   function isNearWhite(hex) {
     const m = /^([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
     if (!m) return false;
@@ -5780,6 +1394,111 @@ ${JSON.stringify(texts)}`;
     return { bold: bold, italic: italic };
   }
 
+  // ===== Rotated text (any angle) =====
+  // A text item whose baseline is not horizontal (a vertical side note, an upside-down footer, a diagonal stamp ...).
+  // These are kept out of the normal row/column detection and become their own one-line regions: the line is laid out
+  // horizontally in a private area below the page (so it never meets other text), translated and fitted like any other
+  // line, and drawn back at its real place by rotating that area ('rot.matrix').
+  function itemAngleDeg(item) { const t = item.transform; return Math.atan2(t[1], t[0]) * 180 / Math.PI; }
+  // An OCR layer may write a right-to-left word with a negative x scale ([-a 0 0 d]): the text is upright, it just runs leftwards from its start point.
+  function isMirroredUprightItem(item) { const t = item.transform; return t[0] < 0 && t[3] > 0 && Math.abs(t[1]) < 0.2 * Math.abs(t[0]) && Math.abs(t[2]) < 0.2 * Math.abs(t[3]); }
+  function isRotatedItem(item) { return !isMirroredUprightItem(item) && Math.abs(itemAngleDeg(item)) > 10; }   // up to 10 degrees is a slightly crooked line of text: an upright box   // up to 10 degrees is a slightly crooked line of text: an upright box
+
+  async function extractRotatedLineRegions(page, pageNum, scale, pageH, sx, sy, ph, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio) {
+    const tc = await page.getTextContent();
+    const styleByFont = {};
+    const its = [];
+    tc.items.forEach(function (item) {
+      if (!item.str || !item.str.trim() || !isRotatedItem(item)) return;
+      if (!/[\p{L}\p{N}]/u.test(item.str)) return;   // a dash or a mark alone is no text to turn (OCR often reads a cell line as a rotated dash)
+      if ((item.str.match(/[\p{L}\p{N}]/gu) || []).length < 2) return;   // one lone letter/digit is an OCR fragment, not a line of text
+      const t = item.transform;
+      const ang = itemAngleDeg(item), rad = ang * Math.PI / 180;
+      const c = Math.cos(rad), sn = Math.sin(rad);
+      const fs = Math.hypot(t[0], t[1]) * scale || 10;
+      const e = t[4] * scale, f = t[5] * scale;               // baseline start, detection units, y up
+      let st = styleByFont[item.fontName];
+      if (st === undefined) {
+        let fo = null; try { fo = page.commonObjs.get(item.fontName); } catch (x) { fo = null; }
+        st = classifyFontBoldItalic(fo); styleByFont[item.fontName] = st;
+      }
+      its.push({ str: item.str, ang: ang, c: c, s: sn, fs: fs, e: e, f: f, w: (item.width ? item.width * scale : fs * 0.6),
+        u: e * c + f * sn, v: -e * sn + f * c, bold: st.bold, italic: st.italic });
+    });
+    if (!its.length) return [];
+    // one line = same angle (within 2 degrees), same baseline offset, items following each other along the baseline
+    const lines = [];
+    its.sort(function (a, b) { return a.u - b.u; });
+    its.forEach(function (it) {
+      const ln = lines.find(function (l) {
+        const da = Math.abs(((l.ang - it.ang + 540) % 360) - 180);
+        if (da > 2 || Math.abs(l.v - it.v) > 0.5 * Math.max(l.fs, it.fs)) return false;
+        const gap = it.u - l.uEnd;
+        return gap <= 4 * it.fs && gap >= -0.5 * it.fs;
+      });
+      if (ln) { ln.items.push(it); ln.uEnd = Math.max(ln.uEnd, it.u + it.w); }
+      else lines.push({ ang: it.ang, c: it.c, s: it.s, v: it.v, fs: it.fs, uEnd: it.u + it.w, items: [it] });
+    });
+    const regions = [];
+    let k = 0;
+    lines.forEach(function (ln) {
+      const first = ln.items[0];
+      let text = '';
+      ln.items.forEach(function (it, i) {
+        if (i > 0) {
+          const prev = ln.items[i - 1];
+          if (it.u - (prev.u + prev.w) > 0.15 * it.fs && !/\s$/.test(text) && !/^\s/.test(it.str)) text += ' ';
+        }
+        text += it.str;
+      });
+      text = text.replace(/\s+/g, ' ').trim();
+      if (!text) return;
+      const dir = classifyDirection(text);
+      if (dir === 'rtl') {
+        // items were read left to right along the baseline: for right-to-left script the logical order is the reverse
+        const rev = ln.items.slice().reverse(); text = '';
+        rev.forEach(function (it, i) { if (i > 0) text += ' '; text += it.str; });
+        text = text.replace(/\s+/g, ' ').trim();
+      }
+      const fs = Math.max.apply(null, ln.items.map(function (it) { return it.fs; }));
+      const L = Math.max(1, ln.uEnd - first.u);
+      const hgt = fs * 1.2, lx = 20, vy = pageH + 40 + k * (fs * 2.5 + 10);
+      k++;
+      // matrix (points) that turns the private horizontal layout back onto the page
+      const Bx = lx * sx, By = ph - (vy + 0.85 * fs) * sy;
+      const P0x = first.e * sx, P0y = ph - (pageH - first.f) * sy;
+      const cc = ln.c, ss = ln.s;
+      const matrix = [cc, ss, -ss, cc, P0x - (cc * Bx - ss * By), P0y - (ss * Bx + cc * By)];
+      // axis-aligned box of the real (rotated) text, detection units, y down: used to find the background colour
+      const xs = [], ys = [];
+      [[0, -0.85 * fs], [L, -0.85 * fs], [0, 0.35 * fs], [L, 0.35 * fs]].forEach(function (p) {
+        const px = first.e + p[0] * cc - p[1] * ss, py = first.f + p[0] * ss + p[1] * cc;
+        xs.push(px); ys.push(pageH - py);
+      });
+      const bx0 = Math.min.apply(null, xs), by0 = Math.min.apply(null, ys);
+      let color = '000000';
+      if (pageImgData) {
+        const mx = first.e + (first.w / 2) * cc - (0.3 * fs) * ss, my = pageH - (first.f + (first.w / 2) * ss + (0.3 * fs) * cc);
+        const half = Math.max(3, fs * 0.3);
+        color = sampleTextColorFromPixels(pageImgData, pageImgWidth, pageImgHeight, mx * colorSampleRatio, my * colorSampleRatio, half * colorSampleRatio, half * colorSampleRatio);
+      }
+      const bold = ln.items.filter(function (it) { return it.bold; }).length * 2 >= ln.items.length;
+      const italic = ln.items.filter(function (it) { return it.italic; }).length * 2 >= ln.items.length;
+      const rid = makePositionId('P' + pageNum + '_ROT', lx, vy, L, hgt);
+      regions.push({
+        region_id: rid, region_type: 'rotated',
+        region_box: { left: lx, top: vy, w: L, h: hgt },
+        blue_boxes: [{
+          id: rid + '_BLUE_0', yTop: vy, height: hgt, left: lx, right: lx + L, naturalLeft: lx, naturalRight: lx + L,
+          text: text, markupText: bold ? '<b>' + text + '</b>' : text, fontSize: fs, direction: dir,
+          color: color, bold: bold, italic: italic, underline: false
+        }],
+        rot: { matrix: matrix, angle: Math.round(ln.ang * 10) / 10, realBox: { x: bx0, yTop: by0, w: Math.max.apply(null, xs) - bx0, h: Math.max.apply(null, ys) - by0 } }
+      });
+    });
+    return regions;
+  }
+
   async function extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio) {
     const textContent = await page.getTextContent();
     const ratio = colorSampleRatio || 1;
@@ -5787,14 +1506,16 @@ ${JSON.stringify(texts)}`;
     const items = [];
     textContent.items.forEach(function(item) {
       if (!item.str || !item.str.trim()) return;
+      if (isRotatedItem(item)) return;   // rotated text is handled by extractRotatedLineRegions
       const visible = item.str.replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]/g, '');
       if (visible.length === 0) return;
       const tr = item.transform;
-      const pdfX = tr[4] * scale;
+      const mirroredUpright = isMirroredUprightItem(item);
       const pdfY = tr[5] * scale;
       const fontSize = (item.height ? item.height * scale : Math.hypot(tr[2], tr[3]) * scale) || 10;
       const yTop = pageH - pdfY - fontSize;
-      const itemWidth = (item.width ? item.width * scale : fontSize * 0.6);
+      const itemWidth = (item.width ? Math.abs(item.width) * scale : fontSize * 0.6);
+      const pdfX = mirroredUpright ? tr[4] * scale - itemWidth : tr[4] * scale;
       let style = styleByFontName[item.fontName];
       if (style === undefined) {
         let fontObj = null;
@@ -5816,7 +1537,35 @@ ${JSON.stringify(texts)}`;
         bold: style.bold, italic: style.italic
       });
     });
+    fixVisualOrderArabic(items);
     return items;
+  }
+
+  // Some searchable PDFs (OCR output) store Arabic words with the characters in VISUAL
+  // (left-to-right) order, i.e. every Arabic word is written backwards. Detect that from the
+  // page's own words: in correct Arabic many words START with the article "ال"; in reversed
+  // text they END with "لا". When the reversed pattern clearly dominates, every Arabic word
+  // is turned back (letters with their marks stay together; Latin/number runs stay as they are).
+  function fixVisualOrderArabic(items) {
+    const arWords = [];
+    items.forEach(function (it) {
+      const w = it.str.replace(/[ً-ٰٟـ]/g, '').replace(/^[^ء-ي]+|[^ء-ي]+$/g, '');
+      if (w.length >= 3 && /^[ء-ي]+$/.test(w)) arWords.push(w);
+    });
+    if (arWords.length < 6) return;
+    let starts = 0, ends = 0;
+    arWords.forEach(function (w) {
+      if (w.slice(0, 2) === 'ال') starts++;
+      if (w.slice(-2) === 'لا') ends++;
+    });
+    if (!(ends >= 3 && ends > starts * 1.5)) return;
+    items.forEach(function (it) {
+      if (!/[ء-ي]/.test(it.str)) return;
+      const clusters = it.str.match(/[\s\S][ً-ٰٟ]*/g) || [];
+      let s = clusters.reverse().join('');
+      s = s.replace(/[A-Za-z0-9]+(?:[.,][A-Za-z0-9]+)*/g, function (run) { return run.split('').reverse().join(''); });
+      it.str = s;
+    });
   }
 
   function dominantFormat(entries, textOf) {
@@ -5848,10 +1597,19 @@ ${JSON.stringify(texts)}`;
   function groupItemsIntoLines(items) {
     const lines = [];
     items.forEach(function(item) {
-      const tol = Math.max(3, item.fontSize * 0.5);
-      let line = lines.find(function(ln) { return Math.abs(ln.yTop - item.yTop) <= tol; });
-      if (!line) { line = { yTop: item.yTop, items: [] }; lines.push(line); }
+      // ===== PATCH (standalone, not in project): size-aware line matching =====
+      // The project lets a BIG item pull in everything within half of ITS size above/below it
+      // (a huge title swallowed the small banner text next to it). When the sizes differ 2x or
+      // more, the tolerance is taken from the SMALLER size instead. Similar sizes: unchanged.
+      let line = lines.find(function(ln) {
+        const lo = Math.min(item.fontSize, ln.minFs), hi = Math.max(item.fontSize, ln.maxFs);
+        const tol = (hi / lo >= 2) ? Math.max(3, lo * 0.5) : Math.max(3, item.fontSize * 0.5);
+        return Math.abs(ln.yTop - item.yTop) <= tol;
+      });
+      if (!line) { line = { yTop: item.yTop, items: [], minFs: item.fontSize, maxFs: item.fontSize }; lines.push(line); }
       line.items.push(item);
+      line.minFs = Math.min(line.minFs, item.fontSize);
+      line.maxFs = Math.max(line.maxFs, item.fontSize);
       line.yTop = Math.min(line.yTop, item.yTop);
     });
     lines.forEach(function(ln) {
@@ -5881,11 +1639,28 @@ ${JSON.stringify(texts)}`;
     return arabicCount > latinCount ? 'rtl' : 'ltr';
   }
 
+  function ltrNumberRunsFixed(sorted) {
+    const numLike = function (s) { return /^[0-9\u0660-\u0669\-\.\/:,]+$/.test(String(s || '').trim()) && String(s || '').trim().length > 0; };
+    const out = sorted.slice();
+    let k = 0;
+    while (k < out.length) {
+      if (!numLike(out[k].str)) { k++; continue; }
+      let e = k;
+      while (e + 1 < out.length && numLike(out[e + 1].str)) e++;
+      if (e > k) {
+        const run = out.slice(k, e + 1).reverse();
+        for (let q = 0; q < run.length; q++) out[k + q] = run[q];
+      }
+      k = e + 1;
+    }
+    return out;
+  }
+
   function reconstructLogicalText(items, direction, fontSize) {
     if (items.length === 0) return '';
-    const sorted = items.slice().sort(function (a, b) {
+    const sorted = (function () { const s = items.slice().sort(function (a, b) {
       return direction === 'rtl' ? b.x - a.x : a.x - b.x;
-    });
+    }); return direction === 'rtl' ? ltrNumberRunsFixed(s) : s; })();
     const boundaryThreshold = Math.max(0.5, fontSize * 0.15);
     let text = sorted[0].str;
     for (let i = 1; i < sorted.length; i++) {
@@ -5904,9 +1679,9 @@ ${JSON.stringify(texts)}`;
 
   function reconstructLogicalTextWithMarkup(items, direction, fontSize) {
     if (items.length === 0) return '';
-    const sorted = items.slice().sort(function (a, b) {
+    const sorted = (function () { const s = items.slice().sort(function (a, b) {
       return direction === 'rtl' ? b.x - a.x : a.x - b.x;
-    });
+    }); return direction === 'rtl' ? ltrNumberRunsFixed(s) : s; })();
     const boundaryThreshold = Math.max(0.5, fontSize * 0.15);
     function openTags(st) { return (st.bold ? '<b>' : '') + (st.italic ? '<i>' : '') + (st.underline ? '<u>' : ''); }
     function closeTags(st) { return (st.underline ? '</u>' : '') + (st.italic ? '</i>' : '') + (st.bold ? '</b>' : ''); }
@@ -5975,7 +1750,7 @@ ${JSON.stringify(texts)}`;
         color: groupFormat.color,
         bold: hasAnyTag ? sp.bold : groupFormat.bold,
         italic: hasAnyTag ? sp.italic : groupFormat.italic,
-        underline: hasAnyTag ? sp.underline : false
+        underline: hasAnyTag ? sp.underline : !!groupFormat.underline
       };
     });
   }
@@ -6391,6 +2166,11 @@ ${JSON.stringify(texts)}`;
     return (ox * oy) / areaA;
   }
 
+  // patch_mirror.py: Arabic-Indic digits -> Western digits (LTR output only)
+  function westernDigitsOnly(s) {
+    return String(s).replace(/[\u0660-\u0669]/g, function (c) { return String(c.charCodeAt(0) - 0x0660); })
+      .replace(/[\u06F0-\u06F9]/g, function (c) { return String(c.charCodeAt(0) - 0x06F0); });
+  }
   function buildDocxTextPlacements(pageRegions, responseByRegionId, pd, fontForChar) {
     const groupPlacements = [];
     const fallbackCandidates = [];
@@ -6399,11 +2179,19 @@ ${JSON.stringify(texts)}`;
     // text is not pushed past a table's edge onto the white page.
     let contentMinX = Infinity, contentMaxX = -Infinity;
     pageRegions.forEach(function (r) {
+      if (r.region_type === 'rotated') return;   // private layout area, not part of the page's content
       const rb = r.region_box;
       if (rb) { contentMinX = Math.min(contentMinX, rb.left); contentMaxX = Math.max(contentMaxX, rb.left + rb.w); }
       (r.blue_boxes || []).forEach(function (b) { contentMinX = Math.min(contentMinX, b.left); contentMaxX = Math.max(contentMaxX, b.right); });
     });
 
+    // Picture pages: the OCR boxes give every line a slightly different height, although the page uses one body size.
+    // Boxes close to the page's median size are drawn with that median, so the translated page keeps one size.
+    const picSizes = [];
+    pageRegions.forEach(function (r) { if (r.region_type === 'rotated') return; (r.blue_boxes || []).forEach(function (b) { if (b.pic && b.fontSize > 0) picSizes.push(b.fontSize); }); });
+    picSizes.sort(function (x, y) { return x - y; });
+    const picMedian = picSizes.length >= 8 ? picSizes[Math.floor((picSizes.length - 1) / 2)] : 0;
+    const pageHasRtl = pageRegions.some(function (r) { return r.region_type !== 'rotated' && (r.blue_boxes || []).some(function (b) { return b.direction === 'rtl'; }); });
     pageRegions.forEach(function (region) {
       if (!region.blue_boxes || region.blue_boxes.length === 0) return;
       const blueById = new Map();
@@ -6411,20 +2199,36 @@ ${JSON.stringify(texts)}`;
       const groups = responseByRegionId.get(region.region_id) || [];
       const coveredIds = new Set();
       groups.forEach(function (group) {
-        const boxes = (group.source_box_ids || []).map(function (id) { return blueById.get(id); }).filter(Boolean);
-        if (boxes.length === 0) return;
-        boxes.forEach(function (b) { coveredIds.add(b.id); });
+        // status "skip" = already in the output language: nothing is injected, the boxes stay as they are
+        // (an annotation's original text is removed from the file, so its skipped text must be drawn again)
+        if (group.status === 'skip' && region.region_type !== 'annotation') return;
+        const boxes0 = (group.source_box_ids || []).map(function (id) { return blueById.get(id); }).filter(Boolean);
+        if (boxes0.length === 0) return;
+        boxes0.forEach(function (b) { coveredIds.add(b.id); });
+        // a box made of several wrapped lines is analysed line by line (same as before the lines were joined)
+        const boxes = [];
+        boxes0.forEach(function (b) {
+          if (b._lines && b._lines.length > 1) b._lines.forEach(function (l, li) { boxes.push(Object.assign({}, b, l, { left: Math.max(l.left != null ? l.left : b.left, b.left), right: Math.min(l.right != null ? l.right : b.right, b.right), _lineText: l.text }, li > 0 ? { text: '', markupText: '' } : {})); });
+          else boxes.push(b);
+        });
         const left = Math.min.apply(null, boxes.map(function (b) { return b.left; }));
         const right = Math.max.apply(null, boxes.map(function (b) { return b.right; }));
         const top = Math.min.apply(null, boxes.map(function (b) { return b.yTop; }));
         const bottom = Math.max.apply(null, boxes.map(function (b) { return b.yTop + b.height; }));
-        const fmt = dominantFormat(boxes, function (b) { return b.text; });
+        const fmt = dominantFormat(boxes, function (b) { return b._lineText != null ? b._lineText : b.text; });
         // fontSize/geometry are stored in the internal detection-scale units
         // (same as left/right/yTop) — must go through pd.sx/pd.sy exactly like
         // position does, or the font renders at the wrong (scaled) size.
-        const fontSizeRaw = Math.max.apply(null, boxes.map(function (b) { return b.fontSize || 10; }));
+        // ===== PATCH (standalone, not in project): robust group font size =====
+        // OCR polygon heights are noisy (one line with tall glyphs/dots reads bigger), and the project's
+        // max-of-lines then blew one paragraph up. Use the lower median of the lines' sizes instead.
+        const fontSizeRaw = (function () {
+          const a = boxes.map(function (b) { return b.fontSize || 10; }).sort(function (x, y) { return x - y; });
+          const own = a[Math.floor((a.length - 1) / 2)];
+          return (picMedian && boxes.every(function (b) { return b.pic; }) && own >= 0.5 * picMedian && own <= 1.6 * picMedian) ? picMedian : own;
+        })();
         const fontSizePt = fontSizeRaw * pd.sy;
-        const text = mergeSplitAddresses(group.translated_text || group.source_text || '',
+        let text = mergeSplitAddresses(group.translated_text || group.source_text || '',
           boxes.slice().sort(function (a, b) { return a.yTop - b.yTop; }).map(function (b) { return b.text; }));
         // Direction (character shaping/reading order) must reflect the
         // TRANSLATED text actually being shown, not the source box's own
@@ -6432,6 +2236,8 @@ ${JSON.stringify(texts)}`;
         // itself reads. Alignment (left/right/center/justify), on the other
         // hand, is a layout decision the SOURCE document made (e.g. a centered
         // heading) and is captured from the source geometry so it carries over.
+        const direction0 = classifyDirection(text) === 'rtl' ? 'rtl' : 'ltr';
+        if (direction0 === 'ltr') text = westernDigitsOnly(text);
         const direction = classifyDirection(text) === 'rtl' ? 'rtl' : 'ltr';
         const sourceDirection = boxes[0].direction || 'ltr';
         // First-line indent / hanging indent (e.g. "A. ..." or "a) ..." items
@@ -6455,7 +2261,37 @@ ${JSON.stringify(texts)}`;
             indentInfo = { firstLeft: firstLeft, contLeft: contLeft };
           }
         }
-        const alignment = detectGroupAlignment(boxes, indentInfo ? indentInfo.contLeft : left, right, sourceDirection, region.region_type);
+        // Direction rule (user, 2026-11-26): the placement side changes only when the source text is NOT centre/justify
+        // AND the source direction differs from the target direction. Otherwise the source alignment is kept.
+        const alignmentFromSource = detectGroupAlignment(boxes, indentInfo ? indentInfo.contLeft : left, right, sourceDirection, region.region_type);
+        // Mixed region (LTR and RTL boxes in one region): the text keeps the side of its own source direction.
+        // Normal region: the side follows the target direction when the source direction differs.
+        const regionIsMixed = Array.from(new Set(region.blue_boxes.map(function (b) { return b.direction || 'ltr'; }))).length > 1;
+        // Group status (from the translator, per region group): "multi" = the group holds both RTL and LTR
+        // text, so no box of it changes side (source alignment kept); "LTR" = every box of the group is placed
+        // with RTL alignment (right); "RTL" = every box is placed with LTR alignment (left). Centre/justify
+        // text is never moved. No status (or "none") = the older rule below.
+        let gStatus = String((group && group.groupstatus) || '').toLowerCase();
+        // The LTR/RTL group status only flips sides on a page that has right-to-left source text. A page made only of
+        // left-to-right text (e.g. Italian -> English) keeps the source alignment of every box.
+        if (!pageHasRtl && (gStatus === 'ltr' || gStatus === 'rtl')) gStatus = 'multi';
+        // Picture page: a group made only of right-to-left boxes is a pure-RTL group, whatever label the region as a whole got ("multi" because other cells of the region are Latin)
+        if (picMedian && gStatus === 'multi' && region.region_box && boxes.every(function (b) { return b.pic && b.direction === 'rtl'; })) {
+          // only text that sits flush against the right edge of its cell (a right-aligned Arabic label); centred or free-standing text keeps its place
+          const rbx = region.region_box, nrMax = Math.max.apply(null, boxes.map(function (b) { return b.naturalRight != null ? b.naturalRight : b.right; }));
+          if (nrMax >= rbx.left + rbx.w - 0.1 * rbx.w) gStatus = 'rtl';
+        }
+        // A continuous paragraph (two or more lines flowing into each other) that is alone in its region is
+        // judged by its OWN direction, even when its region group is "multi": RTL paragraph -> placed LTR,
+        // LTR -> RTL. (Several cells sharing one region keep the "multi" rule.)
+        if (pageHasRtl && gStatus === 'multi' && boxes.length >= 2 && region.blue_boxes.length === boxes0.length) gStatus = (sourceDirection === 'rtl') ? 'rtl' : 'ltr';
+        const alignment = (gStatus === 'multi')
+          ? alignmentFromSource
+          : ((gStatus === 'ltr' || gStatus === 'rtl')
+            ? ((alignmentFromSource === 'center' || alignmentFromSource === 'justify') ? alignmentFromSource : (gStatus === 'ltr' ? 'right' : 'left'))
+            : ((alignmentFromSource === 'center' || alignmentFromSource === 'justify' || sourceDirection === direction)
+              ? alignmentFromSource
+              : (regionIsMixed ? (sourceDirection === 'rtl' ? 'right' : 'left') : (direction === 'rtl' ? 'right' : 'left'))));
 
         // A paragraph's LAST line being shorter is just where the paragraph
         // ends, not a "shaped" layout - so it is left out of this check.
@@ -6537,9 +2373,56 @@ ${JSON.stringify(texts)}`;
           const naturalRight = Math.max.apply(null, boxes.map(function (b) { return (b.naturalRight != null ? b.naturalRight : b.right); }));
           if (sourceDirection === 'rtl') { boxRight = naturalRight; }
           else { boxLeft = naturalLeft; }
+          // Short hard-wrapped lines (a signature block, an address): the translation wraps at about the width the
+          // original block had, not across the whole region.
+          if (boxes.length >= 2) {
+            if (sourceDirection === 'rtl' && alignment === 'right') {
+              const w0 = naturalRight - Math.min.apply(null, boxes.map(function (b) { return (b.naturalLeft != null ? b.naturalLeft : b.left); }));
+              if (w0 < 0.75 * (naturalRight - left)) boxLeft = Math.max(left, naturalRight - w0 * 1.15);
+            } else if (sourceDirection !== 'rtl' && alignment === 'left') {
+              const w0 = Math.max.apply(null, boxes.map(function (b) { return (b.naturalRight != null ? b.naturalRight : b.right); })) - naturalLeft;
+              if (w0 < 0.75 * (right - naturalLeft)) boxRight = Math.min(right, naturalLeft + w0 * 1.15);
+            }
+          }
+        }
+        // RTL source placed left-aligned. Green (free text) regions: the translation starts at the box's
+        // own left edge, no extra left inset. Red regions (table cells): the source's right-side space is
+        // mirrored as the left inset, so the text keeps some air from the cell border.
+        if (!indentInfo && alignment === 'left' && sourceDirection === 'rtl') {
+          if (region.region_type === 'green') {
+            boxLeft = left;
+          } else {
+            const mirrorNR = Math.max.apply(null, boxes.map(function (b) { return (b.naturalRight != null ? b.naturalRight : b.right); }));
+            boxLeft = left + Math.max(0, right - mirrorNR);
+          }
+          boxRight = right;
         }
         let xPt = boxLeft * pd.sx, wPt = (boxRight - boxLeft) * pd.sx;
-        const yTopPt = top * pd.sy, hPt = (bottom - top) * pd.sy;
+        const yTopPt = top * pd.sy;
+        let hPt = (bottom - top) * pd.sy;
+        // Picture page, a group that is the only content of its table cell: the translation may use the whole cell height
+        // (a longer English text then wraps instead of shrinking to the height of the one-line Arabic original).
+        if (picMedian && boxes.every(function (b) { return b.pic; }) && region.region_type === 'red' && region.region_box && boxes0.length === region.blue_boxes.length) {
+          const cellBottom = (region.region_box.top + region.region_box.h) * pd.sy - 1;
+          if (cellBottom - yTopPt > hPt) hPt = cellBottom - yTopPt;
+        }
+        // Picture page, a free-text paragraph: the translation may use the empty space under it (up to the next text below),
+        // so a longer English text is not shrunk to the height of the Arabic lines it replaces.
+        if (picMedian && boxes.every(function (b) { return b.pic; }) && region.region_type === 'green') {
+          const gx0 = Math.min.apply(null, boxes.map(function (b) { return b.naturalLeft != null ? b.naturalLeft : b.left; })), gx1 = Math.max.apply(null, boxes.map(function (b) { return b.naturalRight != null ? b.naturalRight : b.right; }));
+          const gBottom = bottom;
+          let nextTop = Infinity;
+          pageRegions.forEach(function (r2) {
+            if (r2 === region || r2.region_type === 'rotated') return;
+            (r2.blue_boxes || []).forEach(function (o) {
+              const ox0 = o.naturalLeft != null ? o.naturalLeft : o.left, ox1 = o.naturalRight != null ? o.naturalRight : o.right;
+              const ov = Math.min(gx1, ox1) - Math.max(gx0, ox0);
+              if (o.yTop >= gBottom - 0.3 * (gBottom - top) && o.yTop > top + 1 && ov > 0.3 * Math.min(gx1 - gx0, ox1 - ox0)) nextTop = Math.min(nextTop, o.yTop);
+            });
+          });
+          const roomPt = (nextTop - 0.4 * Math.max.apply(null, boxes.map(function (b) { return b.fontSize || 10; }))) * pd.sy - yTopPt;   // leave a little air above the next text
+          if (roomPt > hPt) hPt = Math.min(roomPt, 1.6 * hPt + 4);
+        }
         const styledSpans = buildStyledSpansFromMarkup(text, fmt);
         // A single word / e-mail address / number (no whitespace) that is
         // wider than its box is never wrapped or shrunk: the box is widened
@@ -6602,7 +2485,8 @@ ${JSON.stringify(texts)}`;
           x: xPt, yTop: yTopPt, w: wPt, h: hPt,
           spans: styledSpans, fontSize: fittedFontSizePt,
           direction: direction, align: docxAlignmentToJc(alignment),
-          indentLeftPt: indentLeftPt, firstLineOffsetPt: firstLineOffsetPt, noWrap: singleToken
+          indentLeftPt: indentLeftPt, firstLineOffsetPt: firstLineOffsetPt, noWrap: singleToken,
+          _rawFont: tokenFontPt, _para: region.region_type === 'green' || (picMedian > 0 && boxes.every(function (b) { return b.pic; })), _cell: region.region_type === 'red' && boxes.length === 1, _pic: boxes.every(function (b) { return b.pic; }), _rot: region.rot
         });
       });
       region.blue_boxes.forEach(function (b) {
@@ -6619,7 +2503,7 @@ ${JSON.stringify(texts)}`;
         fallbackCandidates.push({
           x: boxLeft * pd.sx, yTop: b.yTop * pd.sy, w: wPt, h: hPt,
           spans: fallbackSpans, fontSize: computeFittedFontSizeRealSpans(fallbackSpans, wPt, hPt, fontSizePt, fontForChar),
-          direction: bDirection, align: bDirection === 'rtl' ? 'right' : 'left'
+          direction: bDirection, align: bDirection === 'rtl' ? 'right' : 'left', _rot: region.rot
         });
       });
     });
@@ -6627,6 +2511,42 @@ ${JSON.stringify(texts)}`;
     // A fallback (untranslated/original) box that substantially overlaps a
     // translated group's box would just duplicate/clutter that same area —
     // skip it rather than render two texts on top of each other.
+    // Free-text (green region) blocks of the same source font size get ONE font size on the page (the smallest any of them needed to fit),
+    // so the page does not mix e.g. 10.6 pt and 12 pt body text. Sizes within 12 % of the largest are made equal; a block that
+    // had to shrink much more (a very dense paragraph) is left as it is and does not drag the others down.
+    (function unifyParagraphFonts() {
+      const paras = groupPlacements.filter(function (p) { return p._para && p._rawFont > 0; });
+      const used = new Set();
+      paras.forEach(function (p) {
+        if (used.has(p)) return;
+        // a picture page's source sizes are measured from the picture, so they are only about equal: within 15 % is one size
+        const sizeTol = p._pic ? 0.15 * p._rawFont : 0.5;
+        const same = paras.filter(function (q) { return !used.has(q) && Math.abs(q._rawFont - p._rawFont) <= sizeTol && (q._pic === p._pic) && (p._pic || (q.direction || 'ltr') === (p.direction || 'ltr')); });
+        same.forEach(function (q) { used.add(q); });
+        const mx = Math.max.apply(null, same.map(function (q) { return q.fontSize; }));
+        const eligible = same.filter(function (q) { return q.fontSize >= (p._pic ? 0.75 : 0.88) * mx; });
+        if (eligible.length < 2) return;
+        const m = Math.min.apply(null, eligible.map(function (q) { return q.fontSize; }));
+        eligible.forEach(function (q) { q.fontSize = m; });
+      });
+    })();
+    // Table-cell labels (red regions) of the same source size get one size too: sizes within 15 % of each other are one size class,
+    // and every member that did not have to shrink much (>= 88 % of the largest fitted size in the class) is set to the smallest of them.
+    (function unifyCellFonts() {
+      const cells = groupPlacements.filter(function (p) { return !p._para && !p._rot && p._rawFont > 0 && p._cell; });
+      const used = new Set();
+      cells.slice().sort(function (x, y) { return x._rawFont - y._rawFont; }).forEach(function (p) {
+        if (used.has(p)) return;
+        const cls = cells.filter(function (q) { return !used.has(q) && q._rawFont <= p._rawFont * 1.15 && q._rawFont >= p._rawFont / 1.15; });
+        cls.forEach(function (q) { used.add(q); });
+        if (cls.length < 2) return;
+        const mx = Math.max.apply(null, cls.map(function (q) { return q.fontSize; }));
+        const eligible = cls.filter(function (q) { return q.fontSize >= 0.88 * mx; });
+        if (eligible.length < 2) return;
+        const m = Math.min.apply(null, eligible.map(function (q) { return q.fontSize; }));
+        eligible.forEach(function (q) { q.fontSize = m; });
+      });
+    })();
     const placements = groupPlacements.slice();
     fallbackCandidates.forEach(function (fc) {
       const overlapsGroup = groupPlacements.some(function (gp) { return docxRectsOverlap(fc, gp) > 0.3; });
@@ -6887,6 +2807,20 @@ ${JSON.stringify(texts)}`;
       const justifiedMatches = nonLast.filter(touchesBothMargins).length;
       const isJustified = nonLast.length > 0 && (justifiedMatches / nonLast.length) >= 0.7;
       if (isJustified) return 'justify';
+      // Picture page: the region box is wider than the printed column (page margins around it), so the margins cannot be
+      // used as the edges. A paragraph whose full lines all end at the same two edges, and that fills most of the area, is justified.
+      if (nonLast.length > 0 && nonLast.every(function (b) { return b.pic; })) {
+        // a short first line (a heading that the text continues after) does not count; the full lines after it decide
+        const sets = [nonLast]; if (nonLast.length >= 3) sets.push(nonLast.slice(1));
+        for (let si = 0; si < sets.length; si++) {
+          const set = sets[si];
+          const lefts = set.map(function (b) { return (b.naturalLeft != null) ? b.naturalLeft : b.left; }), rights = set.map(function (b) { return (b.naturalRight != null) ? b.naturalRight : b.right; });
+          const cl = Math.min.apply(null, lefts), cr = Math.max.apply(null, rights);
+          const lineTol = Math.max(3, (cr - cl) * 0.02);
+          const edgesAgree = lefts.every(function (x) { return x - cl <= lineTol; }) && rights.every(function (x) { return cr - x <= lineTol; });
+          if (edgesAgree && (cr - cl) >= 0.75 * boxWidth && (set.length >= 2 || (cr - cl) >= 0.85 * boxWidth)) return 'justify';
+        }
+      }
       // Even short of that threshold, a genuinely multi-line paragraph
       // whose lines mostly start at the SAME left edge is body text, not
       // a centered heading - the naturalLeft/naturalRight MIN/MAX
@@ -6968,6 +2902,21 @@ ${JSON.stringify(texts)}`;
     return Object.keys(bounds).map(function(k) { return bounds[k]; });
   }
 
+  // patch_rowmerge.py: keep only the gap splits that sit on a vertical rectangle edge inside the row
+  function keepBorderSeparatedSplits(splitIdx, items, rects, rowTop, rowBottom) {
+    if (!splitIdx || splitIdx.length === 0) return splitIdx;
+    const tol = 3;
+    return splitIdx.filter(function (i) {
+      if (!items[i] || !items[i + 1]) return true;
+      const x = (items[i].x + items[i].width + items[i + 1].x) / 2;
+      return rects.some(function (r) {
+        if (r.h < 5 || r.w < 5) return false;
+        const overlapsRow = r.yTop < rowBottom && r.yTop + r.h > rowTop;
+        if (!overlapsRow) return false;
+        return Math.abs(r.x - x) <= tol || Math.abs(r.x + r.w - x) <= tol;
+      });
+    });
+  }
   function buildBlocks(lines, rects) {
     const STRUCTURAL_MIN_DIM = 15;
     const structural = rects.filter(function(r) { return Math.max(r.w, r.h) > STRUCTURAL_MIN_DIM; });
@@ -6981,16 +2930,45 @@ ${JSON.stringify(texts)}`;
       }
     }
     const parentGroups = computeGroupBounds(structural, sParent);
+    const areaLeft = lines.length ? Math.min.apply(null, lines.map(function (l) { return l.left; })) : 0;
+    const areaRight = lines.length ? Math.max.apply(null, lines.map(function (l) { return l.right; })) : 0;
     const sorted = lines.slice().sort(function(a, b) { return a.yTop - b.yTop; });
     const blocks = [];
     let current = null;
     sorted.forEach(function(line) {
-      const covered = parentGroups.some(function(g) {
-        const yOverlap = line.yTop >= g.top - 2 && line.yTop <= g.bottom + 2;
+      const coveringGroups = parentGroups.filter(function(g) {
+        // the middle of the line is inside the frame (a very big word that only starts inside a banner is not in the banner)
+        const midY = line.yTop + (line.maxFontSize || 10) * 0.5;
+        const yOverlap = line.yTop >= g.top - 2 && midY <= g.bottom + 2;
         if (!yOverlap) return false;
         return line.left <= g.right && line.right >= g.left;
       });
-      if (covered) { if (current) { blocks.push(current); current = null; } return; }
+      if (coveringGroups.length) {
+        // only the words that sit inside a frame belong to it; words of the same line that sit outside every frame
+        // (e.g. text next to a highlighted word or a box) stay free text
+        const outside = line.items.filter(function(it) {
+          const cx = it.x + it.width / 2;
+          return !coveringGroups.some(function(g) { return cx >= g.left - 2 && cx <= g.right + 2; });
+        });
+        if (outside.length === 0) {
+          // a frame much narrower than the text area (a side box) does not cut the text beside it into separate blocks;
+          // a wide frame (a table across the page) does
+          const wide = coveringGroups.some(function (g) { return (g.right - g.left) >= 0.7 * (areaRight - areaLeft); });
+          if (wide && current) { blocks.push(current); current = null; }
+          return;
+        }
+        if (outside.length < line.items.length) {
+          line = {
+            yTop: Math.min.apply(null, outside.map(function(it) { return it.yTop; })), items: outside,
+            minFs: Math.min.apply(null, outside.map(function(it) { return it.fontSize; })),
+            maxFs: Math.max.apply(null, outside.map(function(it) { return it.fontSize; })),
+            left: Math.min.apply(null, outside.map(function(it) { return it.x; })),
+            right: Math.max.apply(null, outside.map(function(it) { return it.x + it.width; })),
+            maxFontSize: Math.max.apply(null, outside.map(function(it) { return it.fontSize; }))
+          };
+        }
+        // a line whose words are all outside the frames goes on as it is
+      }
       if (current) {
         const prevLine = current[current.length - 1];
         const prevBottom = prevLine.yTop + prevLine.maxFontSize * 1.2;
@@ -7111,6 +3089,38 @@ ${JSON.stringify(texts)}`;
     return out;
   }
 
+  // Chinese, Japanese, Korean, Thai, Lao, Khmer and Burmese text has no spaces between words: such a "word" is cut
+  // at the places the browser's own word segmenter (Intl.Segmenter) gives, so a line can break inside it. A closing
+  // mark never starts a line and an opening mark never ends one.
+  const NO_SPACE_SCRIPT_RE = /[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF\u2E80-\u312F\u3130-\u318F\u31F0-\u9FFF\uA960-\uA97F\uAC00-\uD7FF\uF900-\uFAFF\uFF00-\uFFEF]|[\u{20000}-\u{2FA1F}]/u;
+  const NO_LINE_START_RE = /^[\u3001\u3002\uFF0C\uFF0E\uFF1A\uFF1B\uFF01\uFF1F\uFF09\u3009\u300B\u300D\u300F\u3011,.;:!?)\]}%\u2019\u201D]/;
+  const NO_LINE_END_RE = /[\u3008\u300A\u300C\u300E\u3010\uFF08(\[{\u2018\u201C]$/;
+  let _wordSegmenter = null;
+  function splitBreakable(chars) {
+    const text = chars.map(function (c) { return c.ch; }).join('');
+    if (chars.length < 2 || !NO_SPACE_SCRIPT_RE.test(text)) return [chars];
+    const cuts = [];   // positions (in rich chars) before which a new part may start
+    let unitStart = [];   // UTF-16 offset of every rich char
+    let off = 0; chars.forEach(function (c) { unitStart.push(off); off += c.ch.length; });
+    const offsetsAtCut = new Set();
+    if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+      if (!_wordSegmenter) _wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+      let pos = 0;
+      for (const s of _wordSegmenter.segment(text)) { pos += s.segment.length; if (pos < text.length) offsetsAtCut.add(pos); }
+    } else {
+      chars.forEach(function (c, i) { if (i > 0 && NO_SPACE_SCRIPT_RE.test(c.ch)) offsetsAtCut.add(unitStart[i]); });
+    }
+    chars.forEach(function (c, i) { if (i > 0 && offsetsAtCut.has(unitStart[i])) cuts.push(i); });
+    const parts = [];
+    let from = 0;
+    cuts.forEach(function (ci) {
+      if (NO_LINE_START_RE.test(chars[ci].ch) || NO_LINE_END_RE.test(chars[ci - 1].ch)) return;
+      parts.push(chars.slice(from, ci)); from = ci;
+    });
+    parts.push(chars.slice(from));
+    return parts;
+  }
+
   function tokenizeForWrapRich(richChars) {
     const tokens = [];
     let i = 0;
@@ -7119,7 +3129,8 @@ ${JSON.stringify(texts)}`;
       const isSpace = /\s/.test(richChars[i].ch);
       let j = i + 1;
       while (j < richChars.length && richChars[j].ch !== '\n' && /\s/.test(richChars[j].ch) === isSpace) j++;
-      tokens.push({ type: isSpace ? 'space' : 'word', chars: richChars.slice(i, j) });
+      if (isSpace) tokens.push({ type: 'space', chars: richChars.slice(i, j) });
+      else splitBreakable(richChars.slice(i, j)).forEach(function (part) { tokens.push({ type: 'word', chars: part }); });
       i = j;
     }
     return tokens;
@@ -7227,9 +3238,13 @@ ${JSON.stringify(texts)}`;
 
   function findGapSplits(items) {
     const gaps = [];
+    // ===== PATCH (standalone, not in project): gap measured from the furthest right edge so far =====
+    // (items of different lines overlap in x; the project measured only against the previous item, so a
+    // free vertical corridor could be "found" where an earlier, wider item still covers it)
+    let runRight = -Infinity;
     for (let i = 1; i < items.length; i++) {
-      const prevRight = items[i-1].x + items[i-1].width;
-      gaps.push(items[i].x - prevRight);
+      runRight = Math.max(runRight, items[i-1].x + items[i-1].width);
+      gaps.push(items[i].x - runRight);
     }
     if (gaps.length === 0) return [];
     const sorted = gaps.slice().sort(function(a, b) { return a - b; });
@@ -7302,6 +3317,172 @@ ${JSON.stringify(texts)}`;
     }
   }
 
+  // ===== PATCH (standalone, not in project): per-line gap split =====
+  // A line whose words have a big horizontal gap inside it (e.g. "... reference number is"
+  // on the left and "NCBK..." on the far right) is split into separate blue boxes. A gap is
+  // "big" when it is wider than 3x the line's font size (generic, not tuned to any file).
+  // Box boundaries: the first box's right edge and the second box's left edge are the point
+  // midway between the end of the first box's last word and the start of the second box's
+  // first word (same midpoint rule the project already uses for green-region splits).
+  // The first box keeps the region's left edge, the last keeps the region's right edge.
+  const _gutterCache = new WeakMap();
+  function pageColumnGutters(textItems) {
+    if (_gutterCache.has(textItems)) return _gutterCache.get(textItems);
+    const out = [];
+    const asc = groupItemsIntoLines(textItems).sort(function (p, q) { return p.yTop - q.yTop; });
+    let run = [];
+    const flush = function () {
+      if (run.length >= 3) {
+        const fs = run.reduce(function (m, l) { return Math.max(m, l.maxFontSize || 0); }, 0) || 10;
+        const iv = [];
+        run.forEach(function (l) { l.items.forEach(function (it) { iv.push([it.x, it.x + it.width]); }); });
+        iv.sort(function (p, q) { return p[0] - q[0]; });
+        const merged = [];
+        iv.forEach(function (x) {
+          const last = merged[merged.length - 1];
+          if (last && x[0] <= last[1] + 0.2) last[1] = Math.max(last[1], x[1]); else merged.push([x[0], x[1]]);
+        });
+        const list = [];
+        for (let i = 1; i < merged.length; i++) {
+          if (merged[i][0] - merged[i - 1][1] >= 0.45 * fs) list.push([merged[i - 1][1], merged[i][0]]);
+        }
+        if (list.length) out.push({ top: run[0].yTop, bottom: run[run.length - 1].yTop + (run[run.length - 1].maxFontSize || 10) * 1.2, list: list });
+      }
+      run = [];
+    };
+    asc.forEach(function (l) {
+      const prev = run[run.length - 1];
+      if (prev && l.yTop - (prev.yTop + (prev.maxFontSize || 10) * 1.2) > 0.6 * Math.max(prev.maxFontSize || 10, l.maxFontSize || 10)) flush();
+      run.push(l);
+    });
+    flush();
+    _gutterCache.set(textItems, out);
+    return out;
+  }
+
+  function joinWrappedLinesOf(region) {
+      const list = region.blue_boxes;
+      if (list.length < 2) return;
+      // List labels ("4.", "a)", "(iii)", "-" ...) sitting at the start of a line, left (or right for RTL) of the line's
+      // own text box. A label is not part of the wrapped text: the line it labels starts a NEW paragraph (never a
+      // continuation of the line above), and the label is put in front of that paragraph's text afterwards.
+      const labelRe = /^(?:<[^>]+>)*\s*(?:\(?[0-9ivxlcdmIVXLCDM]{1,4}[.)]|\(?[A-Za-z][.)]|\([A-Za-z0-9]{1,4}\)|[\u2022\u2013\u2014\-\u25AA\u25CF])\s*(?:<[^>]+>)*$/;
+      const labelOf = new Map();   // text box -> its label box
+      list.forEach(function (s) {
+        const plain = String(s.text || '').trim();
+        if (!plain || plain.length > 6 || !labelRe.test(String(s.markupText || s.text || '').trim())) return;
+        let best = null;
+        list.forEach(function (p) {
+          if (p === s || labelOf.has(p)) return;
+          if ((p.direction || 'ltr') !== (s.direction || 'ltr')) return;
+          const ov = Math.min(s.yTop + s.height, p.yTop + p.height) - Math.max(s.yTop, p.yTop);
+          if (ov < 0.5 * Math.min(s.height, p.height)) return;
+          const rtl = (s.direction === 'rtl');
+          const gapX = rtl ? (s.naturalLeft - p.naturalRight) : (p.naturalLeft - s.naturalRight);
+          if (gapX < 0 || gapX > 80) return;
+          if (!best || gapX < (rtl ? (s.naturalLeft - best.naturalRight) : (best.naturalLeft - s.naturalRight))) best = p;
+        });
+        if (best) labelOf.set(best, s);
+      });
+      const labelBoxes = new Set(Array.from(labelOf.values()));
+      const order = list.filter(function (b) { return !labelBoxes.has(b); }).sort(function (a, b) { return a.yTop - b.yTop; });
+      // Picture pages: lines of one paragraph sit at the page's usual line pitch; a clearly bigger gap above a line is a paragraph / heading break
+      let usualGap = null;
+      let wideColumn = false;
+      if (order.length >= 8) {   // a text column has many lines as wide as the column itself (a table band of narrow cells does not)
+        const x0 = Math.min.apply(null, order.map(function (b) { return b.naturalLeft; })), x1 = Math.max.apply(null, order.map(function (b) { return b.naturalRight; }));
+        wideColumn = order.filter(function (b) { return (b.naturalRight - b.naturalLeft) >= 0.85 * (x1 - x0); }).length >= 8;   // many lines span the whole column
+      }
+      if (wideColumn && order.every(function (b) { return b.pic; })) {
+        const gp = [];
+        for (let i = 1; i < order.length; i++) gp.push(order[i].yTop - (order[i - 1].yTop + order[i - 1].height));
+        gp.sort(function (x, y) { return x - y; });
+        usualGap = gp[Math.floor((gp.length - 1) / 2)];
+      }
+      const nextOf = new Map(), hasPrev = new Set();
+      order.forEach(function (q) {
+        if (labelOf.has(q)) return;
+        let best = null, bestGap = Infinity;
+        order.forEach(function (p) {
+          if (p === q || nextOf.has(p) || p.yTop >= q.yTop) return;
+          if ((p.direction || 'ltr') !== (q.direction || 'ltr')) return;
+          // a line that opens with its own list number ("2.", "3)", "1-") begins a new item: it never continues the line above
+          if (/^(?:\(?\d{1,3}[.)\-\u2013]|\(?[A-Za-z][.)])$/.test(String(q.text || '').trim().split(/\s+/)[0] || '') && String(q.text || '').trim().split(/\s+/).length > 1) return;
+          const fs = Math.max(p.fontSize || 0, q.fontSize || 0);
+          if (!(fs > 0)) return;
+          const gap = q.yTop - (p.yTop + p.height);
+          // text sizes of a scanned / OCR page vary from line to line: lines that touch and start at the same left edge may differ more
+          const sizeRatio = Math.max(p.fontSize, q.fontSize) / Math.min(p.fontSize, q.fontSize);
+          const tightlyStacked = Math.abs(gap) <= 0.15 * fs && Math.abs(p.naturalLeft - q.naturalLeft) <= 0.3 * fs;
+          const shortLast = String(q.text || '').trim().split(/\s+/).length <= 2;   // the last short line of a paragraph is a few words: its height is noisier
+          if (sizeRatio > (tightlyStacked ? 1.5 : (shortLast && p.pic && q.pic ? 1.4 : 1.15))) return;
+          // OCR text boxes of a picture are drawn tighter than the real letters, so the same line spacing leaves a larger gap
+          const maxGap = (p.pic && q.pic) ? 0.85 : 0.5;
+          if (gap > maxGap * fs || gap < -0.5 * p.height) return;
+          if (usualGap !== null && gap > usualGap + 0.3 * fs) return;
+          const tol = Math.max(2, 0.5 * fs);
+          const pLab = labelOf.get(p);
+          const aligned = Math.abs(p.naturalLeft - q.naturalLeft) <= tol
+            || (pLab && Math.abs(pLab.naturalLeft - q.naturalLeft) <= tol)
+            || Math.abs(p.naturalRight - q.naturalRight) <= tol
+            || Math.abs((p.naturalLeft + p.naturalRight) / 2 - (q.naturalLeft + q.naturalRight) / 2) <= tol;
+          // a list item whose number sits inside its own first line ("2. text ..."): the lines below start where the TEXT starts,
+          // a hanging indent further in from the number - on the left edge for left-to-right text, on the right edge for right-to-left text
+          const firstTok = String(p.text || '').trim().split(/\s+/)[0] || '';
+          const hanging = labelRe.test(firstTok) && !labelOf.has(p) && p.text.trim().length > firstTok.length
+            && (p.direction === 'rtl'
+              ? (q.naturalRight <= p.naturalRight + tol && p.naturalRight - q.naturalRight <= 4 * fs)
+              : (q.naturalLeft >= p.naturalLeft - tol && q.naturalLeft - p.naturalLeft <= 4 * fs));
+          // first-line indent: the first line starts a little inside the margin the next line starts at, and runs on past it
+          const indentedFirst = !hasPrev.has(p) && !labelOf.has(p)
+            && (p.direction === 'rtl'
+              ? (p.naturalRight < q.naturalRight && q.naturalRight - p.naturalRight <= 2 * fs && p.naturalLeft <= q.naturalLeft + tol)
+              : (p.naturalLeft > q.naturalLeft && p.naturalLeft - q.naturalLeft <= 2 * fs && p.naturalRight >= q.naturalRight - tol));
+          if (!aligned && !hanging && !indentedFirst) return;
+          if (gap < bestGap) { best = p; bestGap = gap; }
+        });
+        if (best && !hasPrev.has(q)) { nextOf.set(best, q); hasPrev.add(q); }
+      });
+      const merged = new Set();
+      // a label joins the text box it labels (put in front of its text), also when that text is a single line
+      labelOf.forEach(function (lab, p) {
+        p.text = String(lab.text || '').trim() + ' ' + p.text;
+        p.markupText = String(lab.markupText || lab.text || '').trim() + ' ' + (p.markupText || p.text);
+        p.naturalLeft = Math.min(p.naturalLeft, lab.naturalLeft); p.naturalRight = Math.max(p.naturalRight, lab.naturalRight);
+        p.left = Math.min(p.left, lab.left); p.right = Math.max(p.right, lab.right);
+        merged.add(lab);
+      });
+      order.forEach(function (first) {
+        if (hasPrev.has(first)) return;
+        const chain = [first];
+        let cur = first;
+        while (nextOf.has(cur)) { cur = nextOf.get(cur); chain.push(cur); }
+        if (chain.length < 2) return;
+        const last = chain[chain.length - 1];
+        // keep each line's own geometry: the alignment analysis (centered / justified / shaped) must
+        // still see the separate lines of a wrapped paragraph
+        first._lines = [].concat.apply([], chain.map(function (c) { return c._lines ? c._lines : [{ yTop: c.yTop, height: c.height, left: c.left, right: c.right, naturalLeft: c.naturalLeft, naturalRight: c.naturalRight, text: c.text, markupText: c.markupText, fontSize: c.fontSize, bold: c.bold, italic: c.italic, underline: c.underline }]; }));
+        first.text = chain.map(function (c) { return c.text; }).join(' ');
+        first.markupText = chain.map(function (c) { return c.markupText; }).join(' ');
+        first.height = (last.yTop + last.height) - first.yTop;
+        first.left = Math.min.apply(null, chain.map(function (c) { return c.left; }));
+        first.right = Math.max.apply(null, chain.map(function (c) { return c.right; }));
+        first.naturalLeft = Math.min.apply(null, chain.map(function (c) { return c.naturalLeft; }));
+        first.naturalRight = Math.max.apply(null, chain.map(function (c) { return c.naturalRight; }));
+        first.fontSize = Math.max.apply(null, chain.map(function (c) { return c.fontSize; }));
+        // the merged paragraph's own format is the one most of its text has (a bold first line is not a bold paragraph)
+        (function () {
+          const wt = function (c) { return Math.max(1, String(c.text || '').length); };
+          const tot = chain.reduce(function (sum, c) { return sum + wt(c); }, 0);
+          ['bold', 'italic', 'underline'].forEach(function (k) {
+            first[k] = chain.reduce(function (sum, c) { return sum + (c[k] ? wt(c) : 0); }, 0) * 2 > tot;
+          });
+        })();
+        chain.slice(1).forEach(function (c) { merged.add(c); });
+      });
+      if (merged.size) region.blue_boxes = list.filter(function (b) { return !merged.has(b); });
+  }
+
   function addBlueBoxesToRegion(targetPage, region, textItems, sx, sy, ph, rgb, fixMode, consumedItems, boxMode) {
     const regionBox = region.region_box;
     let owned = computeOwnedTextItems(textItems, regionBox, fixMode);
@@ -7309,47 +3490,169 @@ ${JSON.stringify(texts)}`;
     owned.forEach(function(it) { consumedItems.add(it); });
     if (owned.length === 0) return;
 
-    // Sort top-to-bottom so blue_boxes are numbered/sent in correct reading order —
-    // text extraction order in the PDF content stream is not guaranteed to match
-    // visual order, and OpenRouter's paragraph grouping depends on this order.
     const bls = groupItemsIntoLines(owned).sort(function (a, b) { return a.yTop - b.yTop; });
     const direction = classifyDirection(owned.map(function(it) { return it.str; }).join(''));
 
-    let blueIdx = 0;
-    bls.forEach(function (bl) {
-      if (!hasVisibleText(bl.items, fixMode)) return;
-      blueIdx++;
-      const lineTop = bl.yTop;
-      const lineHeight = Math.max(4, (bl.maxFontSize || 10) * 1.2);
-      // Only draw blue border if boxMode === 'with'
-      if (boxMode === 'with') {
-        targetPage.drawRectangle({
-          x: regionBox.left * sx,
-          y: ph - (lineTop + lineHeight) * sy,
-          width: regionBox.w * sx,
-          height: lineHeight * sy,
-          borderColor: rgb(0, 0, 1), borderWidth: 0.6
-        });
+    function splitLineAtBigGaps(bl) {
+      const items = bl.items; // already sorted by x
+      // OCR word boxes (picture pages) have noisier gaps than real text, so the cut is less eager there
+      const picLine = !!(items.length && items.every(function (it) { return it.pic; }));
+      const gapLimit = 0.8 * (bl.maxFontSize || 10);
+      const RTL_CH = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+      // Justified text: a line of single words whose gaps are all wide and nearly the same (at least 2 gaps) is one run of text
+      // with stretched spaces, not several columns - it is not cut at the gaps.
+      let isJustified = false;
+      if (items.length >= 3) {
+        const gs = [];
+        for (let i = 1; i < items.length; i++) gs.push(items[i].x - (items[i - 1].x + items[i - 1].width));
+        // the space after a bullet or a list number is wider than the word spaces: it is not part of the test
+        const lineHasRtl = items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); });
+        if (!lineHasRtl && /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(items[0].str || '').trim())) gs.shift();
+        if (gs.length < 2) gs.push(0, 0);
+        // gaps inside a word (a hyphen split off, touching pieces) are not word gaps
+        const wg = gs.filter(function (g) { return g > 0.25 * (bl.maxFontSize || 10); });
+        const allWords = items.every(function (it) { return !/\s/.test(String(it.str || '').trim()); });
+        // only when pieces of a word were really found (and the line has at least 4 words) are they left out of the test
+        const useGaps = (!lineHasRtl && wg.length < gs.length && wg.length >= 2) ? wg : gs;
+        const gmin = Math.min.apply(null, useGaps), gmax = Math.max.apply(null, useGaps);
+        isJustified = allWords && gmin > 0 && gmax / gmin <= 1.6 && gmin <= 2.5 * (bl.maxFontSize || 10);   // gaps of several font sizes are columns, not stretched word spaces
       }
-      const lineFormat = dominantFormat(bl.items, function (it) { return it.str; });
-      region.blue_boxes.push({
-        id: makePositionId(region.region_id + '_BLUE', bl.left, lineTop, bl.right - bl.left, lineHeight),
-        yTop: lineTop,
-        height: lineHeight,
-        left: regionBox.left,
-        right: regionBox.left + regionBox.w,
-        naturalLeft: bl.left,
-        naturalRight: bl.right,
-        text: reconstructLogicalText(bl.items, direction, bl.maxFontSize || 10),
-        markupText: reconstructLogicalTextWithMarkup(bl.items, direction, bl.maxFontSize || 10),
-        fontSize: bl.maxFontSize || 10,
-        direction: direction,
-        color: lineFormat.color,
-        bold: lineFormat.bold,
-        italic: lineFormat.italic,
-        underline: lineFormat.underline
+      const segs = [];
+      let cur = [items[0]];
+      for (let i = 1; i < items.length; i++) {
+        const gap = items[i].x - (items[i - 1].x + items[i - 1].width);
+        // also a split where the text size changes a lot (>=1.5x) across a real gap
+        // (e.g. a small side note sitting on the same line as a big heading)
+        const fa = items[i - 1].fontSize || 0, fb = items[i].fontSize || 0;
+        const sizeJump = fa > 0 && fb > 0 && Math.max(fa, fb) / Math.min(fa, fb) >= 1.5 && gap > 0.3 * Math.min(fa, fb);
+        // a bullet or list number stays its own piece (it labels the paragraph that follows) also in a justified line
+        const markerCut = i === 1 && gap > 0.25 * (bl.maxFontSize || 10) && /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(items[0].str || '').trim()) && !/[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(items[0].str || ''));
+        const gutterCut = !!bl._gutters && !items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); }) && bl._gutters.some(function (g) { return items[i - 1].x + items[i - 1].width <= g[0] + 1 && items[i].x >= g[1] - 1; });
+        const looseGap = picLine && RTL_CH.test(String(items[i].str || '')) === RTL_CH.test(String(items[i - 1].str || ''));   // picture OCR: word gaps are noisy, but never join Arabic with Latin
+        if ((gap > (looseGap ? 1.6 : 1) * gapLimit && !isJustified && !bl._para) || markerCut || gutterCut || sizeJump) { segs.push(cur); cur = []; }
+        cur.push(items[i]);
+      }
+      segs.push(cur);
+      return segs.map(function (segItems) {
+        return {
+          items: segItems,
+          fs: Math.max.apply(null, segItems.map(function (it) { return it.fontSize || 0; })) || (bl.maxFontSize || 10),
+          left: Math.min.apply(null, segItems.map(function (it) { return it.x; })),
+          right: Math.max.apply(null, segItems.map(function (it) { return it.x + it.width; }))
+        };
+      });
+    }
+
+    // A line that is cut at a wide gap but sits in a paragraph is one line of that paragraph with stretched spaces (a narrow column
+    // with two or three words per line), not two columns: its neighbour line has the same left edge and is one piece of text itself.
+    // Columns of text side by side with only a narrow gap between them (an address block, a footer in columns): where a vertical
+    // channel stays free of text over at least three lines in a row (looked at over the whole page), the lines are cut there, so
+    // every column is its own text.
+    pageColumnGutters(textItems).forEach(function (g) {
+      bls.forEach(function (l) {
+        if (l.yTop >= g.top - 1 && l.yTop <= g.bottom) l._gutters = (l._gutters || []).concat(g.list);
       });
     });
+
+    (function markParagraphLines() {
+      const hasRtlItems = function (bl) { return bl.items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); }); };
+      const isMarker = function (it) { return /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(it.str || '').trim()); };
+      // the text of a line starts after its bullet / list number
+      const textItems = function (bl) { return (bl.items.length > 1 && isMarker(bl.items[0])) ? bl.items.slice(1) : bl.items; };
+      const lineL = function (bl) { return Math.min.apply(null, textItems(bl).map(function (it) { return it.x; })); };
+      const lineR = function (bl) { return Math.max.apply(null, bl.items.map(function (it) { return it.x + it.width; })); };
+      const cut = bls.map(function (bl) { return bl.items.length >= 2 && splitLineAtBigGaps(bl).length > 1; });
+      const verdict = bls.map(function () { return false; });
+      const near = function (bl, i, j) {
+        const nb = bls[j], fs = bl.maxFontSize || 10;
+        if (hasRtlItems(nb) || Math.abs(nb.yTop - bl.yTop) > 1.8 * fs) return false;
+        if (Math.abs(lineL(nb) - lineL(bl)) > 0.6 * fs) return false;
+        const R = lineR(bl), nR = lineR(nb);
+        if (nR > R + 0.6 * fs) return false;
+        if (j < i && nR < R - 0.6 * fs) return false;     // the line above must reach as far right as this one
+        return true;
+      };
+      // a cut line next to a line that is not cut is a paragraph line; a cut line next to a paragraph line is one too
+      let changed = true, guard = 0;
+      while (changed && guard++ < 50) {
+        changed = false;
+        bls.forEach(function (bl, i) {
+          if (verdict[i] || !cut[i] || hasRtlItems(bl)) return;
+          [i - 1, i + 1].forEach(function (j) {
+            if (verdict[i] || j < 0 || j >= bls.length) return;
+            if ((!cut[j] || verdict[j]) && near(bl, i, j)) { verdict[i] = true; changed = true; }
+          });
+        });
+      }
+      bls.forEach(function (bl, i) { bl._para = verdict[i]; });
+    })();
+
+    let blueIdx = 0;
+    bls.forEach(function (bl) {
+      let segs = splitLineAtBigGaps(bl);
+      const bounds = segs.map(function (sg, i) {
+        return {
+          left: i === 0 ? regionBox.left : (segs[i - 1].right + sg.left) / 2,
+          right: i === segs.length - 1 ? regionBox.left + regionBox.w : (sg.right + segs[i + 1].left) / 2
+        };
+      });
+      segs.forEach(function (sg, i) { sg.bLeft = bounds[i].left; sg.bRight = bounds[i].right; });
+      // reading order: right-to-left text reads its rightmost box first
+      const segDirOf = function (sg) { return classifyDirection(sg.items.map(function (it) { return it.str; }).join('')) === 'rtl' ? 'rtl' : 'ltr'; };
+      const rowIsMixed = segs.length > 1 && segs.some(function (sg) { return segDirOf(sg) !== direction; });
+      if (direction === 'rtl') segs = segs.slice().reverse();
+      segs.forEach(function (sg) {
+        if (!hasVisibleText(sg.items, fixMode)) return;
+        blueIdx++;
+        const sgDir = rowIsMixed ? segDirOf(sg) : direction;
+        const lineTop = bl.yTop;
+        const lineHeight = Math.max(4, sg.fs * 1.2);
+        const lineFormat = dominantFormat(sg.items, function (it) { return it.str; });
+        region.blue_boxes.push({
+          id: makePositionId(region.region_id + '_BLUE', sg.left, lineTop, sg.right - sg.left, lineHeight),
+          yTop: lineTop,
+          height: lineHeight,
+          left: sg.bLeft,
+          right: sg.bRight,
+          naturalLeft: sg.left,
+          naturalRight: sg.right,
+          text: reconstructLogicalText(sg.items, sgDir, sg.fs),
+          markupText: reconstructLogicalTextWithMarkup(sg.items, sgDir, sg.fs),
+          fontSize: sg.fs,
+          pic: sg.items.every(function (it) { return it.pic; }),
+          direction: sgDir,
+          color: lineFormat.color,
+          bold: lineFormat.bold,
+          italic: lineFormat.italic,
+          underline: lineFormat.underline
+        });
+      });
+    });
+    // ===== Wrapped lines of one paragraph become ONE blue box =====
+    // Two boxes in the same region are joined when the lower one looks like the wrapped
+    // continuation of the upper one: same direction, similar font size, a normal line gap
+    // (no more than half a font size), and the same alignment (left edges, right edges or
+    // centers match). Each box has at most one box joined above it and one below it, so
+    // boxes standing side by side in different columns are never mixed.
+    joinWrappedLinesOf(region);
+    // ===== PATCH (standalone, not in project): blue boxes of one region must not overlap =====
+    // Lines of different columns that share a few pixels of height (a logo block, a label next to a value)
+    // each stretched to the region edge. Where two boxes overlap in x AND y and their real text does not
+    // overlap, the shared edge is moved to the middle of the gap between the two texts.
+    const bb = region.blue_boxes;
+    for (let a = 0; a < bb.length; a++) {
+      for (let b = a + 1; b < bb.length; b++) {
+        const p = bb[a], q = bb[b];
+        const yOv = Math.min(p.yTop + p.height, q.yTop + q.height) - Math.max(p.yTop, q.yTop);
+        if (yOv <= 0.3 * Math.min(p.height, q.height)) continue;
+        if (Math.min(p.right, q.right) - Math.max(p.left, q.left) <= 0) continue;
+        const l = p.naturalLeft <= q.naturalLeft ? p : q, r = l === p ? q : p;
+        if (l.naturalRight >= r.naturalLeft) continue;           // the texts themselves overlap: leave as is
+        const mid = (l.naturalRight + r.naturalLeft) / 2;
+        l.right = Math.min(l.right, mid); r.left = Math.max(r.left, mid);
+      }
+    }
+    // (the text boxes are drawn at the very end of detection, from their final geometry)
   }
 
   function tokenizePdfContentStream(bytes) {
@@ -7646,10 +3949,10 @@ ${JSON.stringify(texts)}`;
   // missing from this engine, so fetch(AMIRI_FONT_URL) threw a
   // ReferenceError (caught silently) and every Arabic character fell back
   // to Helvetica, which pdf-lib cannot encode ("WinAnsi cannot encode").
-  const AMIRI_FONT_URL = 'https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf';
-  const AMIRI_BOLD_FONT_URL = 'https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf';
-  const AMIRI_ITALIC_FONT_URL = 'https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Italic.ttf';
-  const AMIRI_BOLDITALIC_FONT_URL = 'https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-BoldItalic.ttf';
+  const AMIRI_FONT_URL = '/fonts/amiri/Amiri-Regular.ttf';
+  const AMIRI_BOLD_FONT_URL = '/fonts/amiri/Amiri-Bold.ttf';
+  const AMIRI_ITALIC_FONT_URL = '/fonts/amiri/Amiri-Italic.ttf';
+  const AMIRI_BOLDITALIC_FONT_URL = '/fonts/amiri/Amiri-BoldItalic.ttf';
 
   async function buildBasePdf(arrayBuffer, opts) {
     opts = opts || {};
@@ -7757,9 +4060,142 @@ ${JSON.stringify(texts)}`;
         pageImgData = null;
       }
 
-      const rectsRaw = extractFillRectsSimple(ops, pageH / scale, scale).filter(function(r) { return !isNearWhite(r.color); });
+      let pagePicture = false;   // the page is only a picture with a text layer from OCR
+      let rectsRaw = extractFillRectsSimple(ops, pageH / scale, scale).filter(function(r) { return !isNearWhite(r.color); });
+      // ===== PATCH (standalone, not in project): rectangles from the picture of an image-only page =====
+      if (rectsRaw.length === 0 && pageImgData && pageIsImageOnly(ops, viewport.width / scale, pageH / scale)) {
+        pagePicture = true;
+        const earlyText = await extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+        rectsRaw = rasterRectsForPage(pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio, earlyText).filter(function(r) { return !isNearWhite(r.color); });
+        // a rectangle with no text inside is not made at all
+        const rasterLines = rasterLinesForPage(pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio, earlyText);
+        // A vertical rule found in the picture that stands inside a filled cell (a separator between two cells of one band)
+        // cuts that fill into two cells there, when no word crosses the rule.
+        (function () {
+          const verticals = rasterLines.filter(function (ln) { return ln.h > ln.w; });
+          if (!verticals.length) return;
+          const result = [];
+          rectsRaw.forEach(function (r) {
+            if (Math.min(r.w, r.h) <= 5) { result.push(r); return; }
+            const xs = [];
+            verticals.forEach(function (v) {
+              if (v.x <= r.x + 8 || v.x >= r.x + r.w - 8) return;
+              if (v.yTop < r.yTop - 6 || v.yTop + v.h > r.yTop + r.h + 6 || v.h < 0.25 * r.h) return;
+              if (earlyText.some(function (it) { return it.width > 0 && v.x > it.x + 2 && v.x < it.x + it.width - 2 && v.yTop < it.yTop + it.fontSize && v.yTop + v.h > it.yTop; })) return;
+              if (!xs.some(function (q) { return Math.abs(q - v.x) <= 3; })) xs.push(v.x);
+            });
+            xs.sort(function (p, q) { return p - q; });
+            if (!xs.length) { result.push(r); return; }
+            let from = r.x;
+            xs.concat([r.x + r.w]).forEach(function (to) {
+              if (to - from >= 12) result.push({ x: from, yTop: r.yTop, w: to - from, h: r.h, color: r.color });
+              from = to;
+            });
+          });
+          rectsRaw = result;
+        })();
+        // Cells of one table share their column edges. A filled cell found in the picture that spans an edge which other cells
+        // of the page start or end at (when a faint gap between two cells was lost) is split there, but only where no word
+        // crosses that edge and text stands on both sides of it.
+        (function () {
+          const solid = rectsRaw.filter(function (r) { return Math.min(r.w, r.h) > 5; });
+          const edges = [];
+          solid.forEach(function (r) { edges.push({ x: r.x, r: r }); edges.push({ x: r.x + r.w, r: r }); });
+          const result = [];
+          rectsRaw.forEach(function (r) {
+            if (Math.min(r.w, r.h) <= 5) { result.push(r); return; }
+            const cand = [];
+            edges.forEach(function (e) {
+              if (e.r === r || e.x <= r.x + 12 || e.x >= r.x + r.w - 12) return;
+              const c1 = [0, 2, 4].map(function (k) { return parseInt(r.color.substr(k, 2), 16); }), c2 = [0, 2, 4].map(function (k) { return parseInt(e.r.color.substr(k, 2), 16); });
+              const vGap = Math.max(r.yTop, e.r.yTop) - Math.min(r.yTop + r.h, e.r.yTop + e.r.h);
+              if (vGap > 90) return;   // a cell of the same table is not far away
+              if (Math.abs(c1[0] - c2[0]) > 8 || Math.abs(c1[1] - c2[1]) > 8 || Math.abs(c1[2] - c2[2]) > 8) return;   // cells of the same table share one fill
+              const sup = cand.find(function (c) { return Math.abs(c.x - e.x) <= 2.5; });
+              if (sup) { if (sup.rs.indexOf(e.r) < 0) sup.rs.push(e.r); } else cand.push({ x: e.x, rs: [e.r] });
+            });
+            const cuts = cand.filter(function (c) {
+              if (c.rs.length < 2) return false;
+              const inside = earlyText.filter(function (it) { const cy = it.yTop + it.fontSize / 2; return cy >= r.yTop && cy <= r.yTop + r.h; });
+              if (inside.some(function (it) { return c.x > it.x + 2 && c.x < it.x + it.width - 2; })) return false;
+              const leftSide = inside.filter(function (it) { return it.x + it.width / 2 < c.x; }), rightSide = inside.filter(function (it) { return it.x + it.width / 2 > c.x; });
+              if (!leftSide.length || !rightSide.length) return false;
+              // the space between the two cells' text must be a column gutter, wider than the space between two words
+              const gutter = Math.min.apply(null, rightSide.map(function (it) { return it.x; })) - Math.max.apply(null, leftSide.map(function (it) { return it.x + it.width; }));
+              const fsMax = Math.max.apply(null, inside.map(function (it) { return it.fontSize; }));
+              return gutter >= 1.2 * fsMax;
+            }).map(function (c) { return c.x; }).sort(function (a, b) { return a - b; });
+            if (!cuts.length) { result.push(r); return; }
+            let from = r.x;
+            cuts.concat([r.x + r.w]).forEach(function (to) {
+              if (to - from >= 12) result.push({ x: from, yTop: r.yTop, w: to - from, h: r.h, color: r.color });
+              from = to;
+            });
+          });
+          rectsRaw = result;
+        })();
+        const beforeN = rectsRaw.length;
+        rectsRaw = rectsRaw.filter(function(r) {
+          return earlyText.some(function(it) {
+            const cx = it.x + it.width / 2, cy = it.yTop + it.fontSize / 2;
+            return cx >= r.x - 1 && cx <= r.x + r.w + 1 && cy >= r.yTop - 1 && cy <= r.yTop + r.h + 1;
+          });
+        });
+        // a shape found in a picture whose side runs through the middle of a word is not a frame: a frame edge never cuts a word
+        const beforeCut = rectsRaw.length;
+        rectsRaw = rectsRaw.filter(function (r) {
+          return !earlyText.some(function (it) {
+            if (!(it.width > 0)) return false;
+            const vOv = Math.min(r.yTop + r.h, it.yTop + it.fontSize) - Math.max(r.yTop, it.yTop);
+            if (vOv < 0.5 * it.fontSize) return false;
+            // an OCR box is a little wider than its word: only an edge well inside the word is a cut
+            const m = Math.max(0.2 * it.width, 2.5), lo = it.x + m, hi = it.x + it.width - m;
+            return (r.x > lo && r.x < hi) || (r.x + r.w > lo && r.x + r.w < hi);
+          });
+        });
+        // table rules found in the picture (they hold no text by nature): only a rule whose end runs through a word is dropped
+        rasterLines.forEach(function (ln) {
+          // a "rule" that mostly runs through written words is part of the letters, not a border
+          let inText = 0;
+          earlyText.forEach(function (it) {
+            if (!(it.width > 0)) return;
+            const t0 = it.yTop + 0.1 * it.fontSize, t1 = it.yTop + 0.9 * it.fontSize;
+            if (ln.w >= ln.h) {
+              if (ln.yTop >= t0 && ln.yTop <= t1) inText += Math.max(0, Math.min(ln.x + ln.w, it.x + it.width) - Math.max(ln.x, it.x));
+            } else if (ln.x >= it.x && ln.x <= it.x + it.width) {
+              inText += Math.max(0, Math.min(ln.yTop + ln.h, t1) - Math.max(ln.yTop, t0));
+            }
+          });
+          if (inText > 0.25 * Math.max(ln.w, ln.h)) return;
+          const cutsWord = earlyText.some(function (it) {
+            if (!(it.width > 0)) return false;
+            const vOv = Math.min(ln.yTop + ln.h, it.yTop + it.fontSize) - Math.max(ln.yTop, it.yTop);
+            if (vOv < 0.5 * it.fontSize) return false;
+            const lo = it.x + 0.08 * it.width, hi = it.x + 0.92 * it.width;
+            return (ln.x > lo && ln.x < hi) || (ln.x + ln.w > lo && ln.x + ln.w < hi);
+          });
+          if (!cutsWord) rectsRaw.push(ln);
+        });
+        // The edge of a filled band is the border of the row next to it when a vertical rule of that row starts or ends there
+        // (a digital page draws this border as a line of its own, in a picture it is only the colour change).
+        (function () {
+          const vs = rasterLines.filter(function (ln) { return ln.h > ln.w; });
+          rectsRaw.filter(function (r) { return Math.min(r.w, r.h) > 5; }).forEach(function (r) {
+            [r.yTop, r.yTop + r.h].forEach(function (y, k) {
+              const touching = vs.some(function (v) {
+                const end = k === 0 ? v.yTop + v.h : v.yTop;
+                return Math.abs(end - y) <= 5 && v.x >= r.x - 3 && v.x <= r.x + r.w + 3;
+              });
+              if (touching) rectsRaw.push({ x: r.x, yTop: y, w: r.w, h: 1, color: r.color });
+            });
+          });
+        })();
+        log('Page ' + pageNum + ': ' + (beforeCut - rectsRaw.length) + ' shape(s) cutting through a word dropped.');
+        log('Page ' + pageNum + ': ' + (beforeN - rectsRaw.length) + ' empty rectangle(s) (no text inside) dropped.');
+        log('Page ' + pageNum + ': image-only page - ' + rectsRaw.length + ' rectangle/line shape(s) found from the picture.');
+      }
       const seenRectKeys = new Set();
-      const rects = rectsRaw.filter(function(r) {
+      const rectsPre = rectsRaw.filter(function(r) {
         if (!Number.isFinite(r.x) || !Number.isFinite(r.yTop) || !Number.isFinite(r.w) || !Number.isFinite(r.h)) return false;
         if (r.w <= 0 || r.h <= 0) return false;
         const key = r.x.toFixed(2) + '_' + r.yTop.toFixed(2) + '_' + r.w.toFixed(2) + '_' + r.h.toFixed(2) + '_' + r.color;
@@ -7769,6 +4205,17 @@ ${JSON.stringify(texts)}`;
       });
 
       const textItems = await extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+      if (pagePicture) textItems.forEach(function (it) { it.pic = true; });
+      if (pagePicture && pageImgData) markPictureStyles(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+      // A small shape that sits inside one wide piece of text (a few letters' worth of a larger word, found in a picture) is not a frame around
+      // text: it would cut the word's line apart.
+      const rects = rectsPre.filter(function (r) {
+        if (r.w < 5 || r.h < 5) return true;
+        return !textItems.some(function (it) {
+          if (!(it.width > 0) || !(r.w < 0.35 * it.width)) return false;
+          return r.x >= it.x - 1 && r.x + r.w <= it.x + it.width + 1 && r.yTop >= it.yTop - 0.3 * it.fontSize && r.yTop + r.h <= it.yTop + 1.6 * it.fontSize;
+        });
+      });
       (function detectUnderlines(items, allRects) {
         const thinRects = allRects.filter(function (r) { return r.h <= 3 && r.w >= 2; });
         if (thinRects.length === 0) return;
@@ -7813,12 +4260,6 @@ ${JSON.stringify(texts)}`;
           return;
         }
       
-        if (boxMode === 'with') {
-          targetPage.drawRectangle({
-            x: r.x * sx, y: ph - (r.yTop + r.h) * sy, width: r.w * sx, height: r.h * sy,
-            borderColor: rgb(0.8, 0, 0), borderWidth: 0.6
-          });
-        }
         totalBoxes++;
         pageRegions.push({
           region_id: makePositionId('P' + pageNum + '_RED', r.x, r.yTop, r.w, r.h),
@@ -7831,16 +4272,6 @@ ${JSON.stringify(texts)}`;
       // ===== PASS 1b: TABLE CELLS =====
       const tableCells = detectTableCells(rects, textItems);
       tableCells.forEach(function(cell) {
-        if (boxMode === 'with') {
-          targetPage.drawRectangle({
-            x: cell.left * sx,
-            y: ph - (cell.top + cell.h) * sy,
-            width: cell.w * sx,
-            height: cell.h * sy,
-            borderColor: rgb(0.8, 0, 0),
-            borderWidth: 0.6
-          });
-        }
         totalBoxes++;
         pageRegions.push({
           region_id: makePositionId('P' + pageNum + '_CELL', cell.left, cell.top, cell.w, cell.h),
@@ -7856,26 +4287,29 @@ ${JSON.stringify(texts)}`;
       blocksForBase.forEach(function(block) {
         const allItems = [];
         block.forEach(function(l) { allItems.push.apply(allItems, l.items); });
-        if (allItems.length < 2) return;
+        // a block of one single item is kept when it holds a letter (an isolated footer / header line); a lone number or symbol is not text
+        if (allItems.length < 2 && !(allItems.length === 1 && /\p{L}/u.test(allItems[0].str || ''))) return;
         allItems.sort(function(a, b) { return a.x - b.x; });
 
-        const splitIdx = (block.length > 10) ? [] : findGapSplits(allItems);
+        let splitIdx = (block.length > 10) ? [] : findGapSplits(allItems);
         const rowTop = Math.min.apply(null, block.map(function(l) { return l.yTop; }));
         const rowBottom = Math.max.apply(null, block.map(function(l) { return l.yTop + l.maxFontSize * 1.2; }));
         const rowH = rowBottom - rowTop;
+        splitIdx = keepBorderSeparatedSplits(splitIdx, allItems, rects, rowTop, rowBottom);
         const blockMaxFont = Math.max.apply(null, block.map(function(l) { return l.maxFontSize; }));
         const containerTol = Math.max(15, blockMaxFont * 2);
-        const container = findContainingBounds(rowTop, rowH, groupBoundsList, containerTol);
+        // a thin line (an underline, a rule) narrower than the text itself is not a frame around it: it must not set the row's width
+        const textL = Math.min.apply(null, allItems.map(function (it) { return it.x; }));
+        const textR = Math.max.apply(null, allItems.map(function (it) { return it.x + it.width; }));
+        const frameGroups = groupBoundsList.filter(function (g) {
+          const isThin = (g.bottom - g.top) < 5 || (g.right - g.left) < 5;
+          return !isThin || (g.right - g.left) >= (textR - textL);
+        });
+        const container = findContainingBounds(rowTop, rowH, frameGroups, containerTol);
         const rowLeft = container ? container.left : contentLeft;
         const rowRight = container ? container.right : contentRight;
 
         if (splitIdx.length === 0) {
-          if (boxMode === 'with') {
-            targetPage.drawRectangle({
-              x: rowLeft * sx, y: ph - rowBottom * sy, width: (rowRight - rowLeft) * sx, height: rowH * sy,
-              borderColor: rgb(0, 0.5, 0), borderWidth: 0.6
-            });
-          }
           totalBoxes++;
           pageRegions.push({
             region_id: makePositionId('P' + pageNum + '_REG', rowLeft, rowTop, rowRight - rowLeft, rowH),
@@ -7892,12 +4326,6 @@ ${JSON.stringify(texts)}`;
           const right = (s === segments.length - 1) ? rowRight : (segments[s].right + segments[s+1].left) / 2;
           const segItems = allItems.filter(function(it) { return it.x + it.width/2 >= left && it.x + it.width/2 <= right; });
           if (segItems.length === 0) continue;
-          if (boxMode === 'with') {
-            targetPage.drawRectangle({
-              x: left * sx, y: ph - rowBottom * sy, width: (right - left) * sx, height: rowH * sy,
-              borderColor: rgb(0, 0.5, 0), borderWidth: 0.6
-            });
-          }
           totalBoxes++;
           pageRegions.push({
             region_id: makePositionId('P' + pageNum + '_REG', left, rowTop, right - left, rowH),
@@ -7948,16 +4376,97 @@ ${JSON.stringify(texts)}`;
         });
       } catch (annotErr) { console.warn('Annotation capture failed for page', pageNum, annotErr); }
 
-      pageData.set(pageNum, { targetPage, sx, sy, ph, rects, textItems, pageRegions });
+      // Text at any other angle (vertical, upside-down, diagonal): one region per line, see extractRotatedLineRegions
+      try {
+        const rotRegions = await extractRotatedLineRegions(page, pageNum, scale, pageH, sx, sy, ph, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+        rotRegions.forEach(function (r) { totalBoxes++; pageRegions.push(r); });
+      } catch (rotErr) { console.warn('Rotated text capture failed for page', pageNum, rotErr); }
+
+      let strokedRules = [];
+      try { strokedRules = extractStrokedVerticalLines(ops, pageH / scale, scale); } catch (ruleErr) { strokedRules = []; }
+      pageData.set(pageNum, { targetPage, sx, sy, ph, rects, textItems, pageRegions, strokedRules });
     }
 
     // PASS 3: Blue boxes
     log.textContent += `\nPass 3: Adding blue boxes to all regions...\n`;
     let totalBlueBoxes = 0;
     for (const [pageNum, pd] of pageData) {
+      // ===== MERGE: one-line regions stacked on each other are the lines of one paragraph =====
+      // Regions (red or green) that hold a single line of text each, have the same left edge and width, touch each other
+      // from top to bottom and are not cut apart by a paragraph end (a short line, a bullet / number at the start of the next
+      // line) become one region, so the paragraph is one text box.
+      (function mergeStackedLineRegions() {
+        const rtlRe = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+        const markerRe = /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/;
+        const info = [];
+        pd.pageRegions.forEach(function (r) {
+          if ((r.region_type !== 'red' && r.region_type !== 'green') || !r.region_box || (r.blue_boxes && r.blue_boxes.length)) return;
+          // the items whose own middle is inside the region (a neighbouring line that only overlaps a few units does not count)
+          const items = computeOwnedTextItems(pd.textItems, r.region_box, fixMode).filter(function (it) {
+            const mid = it.yTop + (it.fontSize || 10) * 0.5;
+            return mid >= r.region_box.top && mid <= r.region_box.top + r.region_box.h;
+          });
+          if (!items.length) return;
+          const ls = groupItemsIntoLines(items);
+          if (ls.length !== 1) return;
+          if (items.some(function (it) { return rtlRe.test(String(it.str || '')); })) return;
+          const xs = items.slice().sort(function (p, q) { return p.x - q.x; });
+          const fs = ls[0].maxFontSize || 10;
+          info.push({
+            r: r, box: r.region_box, fs: fs,
+            textL: xs[0].x, textR: Math.max.apply(null, items.map(function (it) { return it.x + it.width; })),
+            words: items.map(function (it) { return String(it.str || ''); }).join(' ').split(/\s+/).filter(Boolean).length,
+            startsMarker: xs.length > 1 && markerRe.test(String(xs[0].str || '').trim())
+          });
+        });
+        info.sort(function (p, q) { return p.box.top - q.box.top; });
+        const used = new Set(), gone = new Set();
+        info.forEach(function (first) {
+          if (used.has(first)) return;
+          const run = [first]; used.add(first);
+          for (;;) {
+            const cur = run[run.length - 1];
+            const bottom = cur.box.top + cur.box.h;
+            let next = null;
+            info.forEach(function (c) {
+              if (used.has(c) || c === cur) return;
+              const gap = c.box.top - bottom;
+              if (gap < -3 || gap > 3) return;
+              // the last line of a paragraph may sit in a narrower shape (same left edge, not wider)
+              if (Math.abs(c.box.left - cur.box.left) > 2 || c.box.w > cur.box.w + 2 || c.box.w < 0.5 * cur.box.w) return;
+              if (Math.max(c.fs, cur.fs) / Math.min(c.fs, cur.fs) > 1.15) return;
+              if (c.startsMarker) return;                                            // a new list item
+              if (cur.textR < cur.box.left + cur.box.w - 1.5 * cur.fs) return;     // the line above stops short: the paragraph ended
+              if (cur.words < 3) return;                                            // a cell with one or two words is not a wrapped line
+              if (Math.abs(c.textL - cur.textL) > 1.5 * cur.fs && !(cur.startsMarker)) return;
+              if (!next || c.box.top < next.box.top) next = c;
+            });
+            if (!next) break;
+            run.push(next); used.add(next);
+          }
+          if (run.length < 2) return;
+          const top = Math.min.apply(null, run.map(function (c) { return c.box.top; }));
+          const bot = Math.max.apply(null, run.map(function (c) { return c.box.top + c.box.h; }));
+          first.r.region_box = { left: first.box.left, top: top, w: first.box.w, h: bot - top };
+          first.r.region_id = makePositionId('P' + pageNum + (first.r.region_type === 'red' ? '_RED' : '_REG'), first.box.left, top, first.box.w, bot - top);
+          run.slice(1).forEach(function (c) { gone.add(c.r); });
+          totalBoxes -= run.length - 1;
+        });
+        if (gone.size) pd.pageRegions = pd.pageRegions.filter(function (r) { return !gone.has(r); });
+      })();
+
       const redRegions = pd.pageRegions
         .filter(function(r) { return r.region_type === 'red'; })
-        .sort(function(a, b) { return a.region_box.top - b.region_box.top; });
+        // regions that start at (nearly) the same height: the bigger one first, so a cell is not split by a smaller shape inside it
+        // whose top happens to be a hair higher
+        .sort(function(a, b) {
+          const ta = Math.round(a.region_box.top), tb = Math.round(b.region_box.top);
+          if (ta !== tb) return a.region_box.top - b.region_box.top;
+          const aa = a.region_box.w * a.region_box.h, ab = b.region_box.w * b.region_box.h;
+          if (ab > 1.5 * aa) return 1;                  // b is clearly the bigger one: b first
+          if (aa > 1.5 * ab) return -1;
+          return a.region_box.top - b.region_box.top;   // about the same size: keep the order by top
+        });
       const greenRegions = pd.pageRegions.filter(function(r) { return r.region_type === 'green'; });
       const consumedItems = new Set();
 
@@ -7967,6 +4476,311 @@ ${JSON.stringify(texts)}`;
       greenRegions.forEach(function(region) {
         addBlueBoxesToRegion(pd.targetPage, region, pd.textItems, pd.sx, pd.sy, pd.ph, rgb, fixMode, consumedItems, boxMode);
       });
+
+      // ===== SPLIT: a green region holding several stacked paragraphs becomes one region per row =====
+      // Boxes whose vertical extents overlap (the same row) stay together; a box that starts below the
+      // previous row's bottom starts a new region (same left/right as the original region).
+      (function splitGreenRegionsIntoRows() {
+        const out = [];
+        pd.pageRegions.forEach(function (region) {
+          if (region.region_type !== 'green' || region.blue_boxes.length < 2) { out.push(region); return; }
+          const sortedBoxes = region.blue_boxes.slice().sort(function (a, b) { return a.yTop - b.yTop; });
+          const clusters = [];
+          sortedBoxes.forEach(function (b) {
+            const last = clusters[clusters.length - 1];
+            if (last && b.yTop < last.bottom - 0.3 * b.height) {
+              last.boxes.push(b);
+              last.bottom = Math.max(last.bottom, b.yTop + b.height);
+            } else {
+              clusters.push({ boxes: [b], top: b.yTop, bottom: b.yTop + b.height });
+            }
+          });
+          if (clusters.length < 2) { out.push(region); return; }
+          const rb = region.region_box;
+          clusters.forEach(function (c, ci) {
+            // a little air above and below the row (at most half the gap to the next row), so the
+            // blue boxes stay clear of the region border
+            const padTop = ci === 0 ? 2 : Math.max(0, Math.min(2, (c.top - clusters[ci - 1].bottom) / 2));
+            const padBottom = ci === clusters.length - 1 ? 2 : Math.max(0, Math.min(2, (clusters[ci + 1].top - c.bottom) / 2));
+            const top = c.top - padTop, h = Math.max(1, c.bottom + padBottom - top);
+            out.push({
+              region_id: makePositionId('P' + pageNum + '_REG', rb.left, top, rb.w, h),
+              region_type: 'green',
+              region_box: { left: rb.left, top: top, w: rb.w, h: h },
+              blue_boxes: c.boxes
+            });
+          });
+          totalBoxes += clusters.length - 1;
+        });
+        pd.pageRegions = out;
+      })();
+
+      // ===== A one-line region directly above the line-regions of its own paragraph takes them in =====
+      // (the first line of a paragraph sits in a text block with the heading above it; the other lines are in line shapes below it)
+      (function absorbParagraphTail() {
+        const rtlRe = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+        const markerRe = /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/;
+        const gone = new Set();
+        pd.pageRegions.forEach(function (A) {
+          if (gone.has(A) || (A.region_type !== 'green' && A.region_type !== 'red') || !A.blue_boxes || A.blue_boxes.length !== 1) return;
+          const ab = A.blue_boxes[0];
+          if (ab._lines || rtlRe.test(String(ab.text || '')) || String(ab.text || '').split(/\s+/).filter(Boolean).length < 3) return;
+          if (markerRe.test(String(ab.text || '').trim().split(/\s+/)[0] || '')) return;
+          for (;;) {
+            const ar = A.region_box, aBottom = ar.top + ar.h;
+            const fs = ab.fontSize || 10;
+            // the line must run to the right edge of its region: the paragraph goes on below it
+            const lastBox = A.blue_boxes[A.blue_boxes.length - 1];
+            if ((lastBox.naturalRight != null ? lastBox.naturalRight : lastBox.right) < ar.left + ar.w - 1.5 * fs) break;
+            let B = null;
+            pd.pageRegions.forEach(function (c) {
+              if (c === A || gone.has(c) || c.region_type !== 'red' || !c.blue_boxes || !c.blue_boxes.length || !c.region_box) return;
+              const cb = c.region_box, gap = cb.top - aBottom;
+              if (gap < -3 || gap > 3) return;
+              if (Math.abs(cb.left - ar.left) > 2 || cb.w > ar.w + 2 || cb.w < 0.5 * ar.w) return;
+              const first = c.blue_boxes.slice().sort(function (p, q) { return p.yTop - q.yTop; })[0];
+              if (rtlRe.test(String(first.text || '')) || markerRe.test(String(first.text || '').trim().split(/\s+/)[0] || '')) return;
+              if (Math.abs((first.fontSize || 10) / fs - 1) > 0.15) return;
+              if (!B || cb.top < B.region_box.top) B = c;
+            });
+            if (!B) break;
+            const top = ar.top, bot = Math.max(aBottom, B.region_box.top + B.region_box.h);
+            A.blue_boxes = A.blue_boxes.concat(B.blue_boxes);
+            A.region_box = { left: ar.left, top: top, w: ar.w, h: bot - top };
+            A.region_id = makePositionId('P' + pageNum + (A.region_type === 'red' ? '_RED' : '_REG'), ar.left, top, ar.w, bot - top);
+            gone.add(B);
+            totalBoxes--;
+            joinWrappedLinesOf(A);
+            break;
+          }
+        });
+        if (gone.size) pd.pageRegions = pd.pageRegions.filter(function (r) { return !gone.has(r); });
+      })();
+
+      // ===== GROUP: side-by-side regions of the same type with the same top and height =====
+      // Regions stay separate (own region_box, own region_id, own blue boxes). Regions of one type
+      // (red or green) whose top and height both match within 3 units and which touch left-to-right
+      // (horizontal gap within 3 units) get the same group_id. A region with no such neighbour gets
+      // a group_id of its own.
+      (function groupSameRowRegions() {
+        const TOL = 3;
+        let groupNo = 0;
+        ['red', 'green'].forEach(function (type) {
+          const list = pd.pageRegions.filter(function (r) { return r.region_type === type; });
+          const par = list.map(function (_, i) { return i; });
+          for (let a = 0; a < list.length; a++) {
+            for (let b = a + 1; b < list.length; b++) {
+              const A = list[a].region_box, B = list[b].region_box;
+              if (Math.abs(A.top - B.top) > TOL || Math.abs(A.h - B.h) > TOL) continue;
+              const hGap = Math.max(A.left - (B.left + B.w), B.left - (A.left + A.w));
+              if (hGap > TOL) continue;
+              unionRoots(par, a, b);
+            }
+          }
+          const idByRoot = new Map();
+          list.forEach(function (r, i) {
+            const root = findRoot(par, i);
+            if (!idByRoot.has(root)) idByRoot.set(root, 'P' + pageNum + '_GRP' + (++groupNo));
+            r.group_id = idByRoot.get(root);
+          });
+        });
+      })();
+
+      // ===== A green region never runs into a region that sits beside it =====
+      // When another region is at the same height to the left or right of a green region's text, the green region (and its
+      // text boxes) end at that region's border instead of running under/over it. The region ids stay as they were.
+      (function clampBesideRegions() {
+        const regs = pd.pageRegions.filter(function (r) { return r.region_type !== 'rotated' && r.region_box; });
+        // a thin vertical line (a rule, a column border) is a border too: text beside it does not run past it
+        const rulesAsRegions = (pd.rects || []).filter(function (q) { return q.w < 5 && q.h > 20; }).concat(pd.strokedRules || []).map(function (q) {
+          return { region_type: 'rule', region_box: { left: q.x, top: q.yTop, w: q.w, h: q.h }, blue_boxes: [] };
+        });
+        const borders = regs.concat(rulesAsRegions);
+        regs.forEach(function (g) {
+          if (g.region_type !== 'green' || !g.blue_boxes || !g.blue_boxes.length) return;
+          const gb = g.region_box;
+          const nat = function (b) { return [b.naturalLeft != null ? b.naturalLeft : b.left, b.naturalRight != null ? b.naturalRight : b.right]; };
+          const contentL = Math.min.apply(null, g.blue_boxes.map(function (b) { return nat(b)[0]; }));
+          const contentR = Math.max.apply(null, g.blue_boxes.map(function (b) { return nat(b)[1]; }));
+          let newL = gb.left, newR = gb.left + gb.w;
+          borders.forEach(function (n) {
+            if (n === g) return;
+            const nb = n.region_box;
+            const ov = Math.min(gb.top + gb.h, nb.top + nb.h) - Math.max(gb.top, nb.top);
+            if (ov < 0.5 * gb.h) return;                                   // not really on the same row
+            const nL = nb.left, nR = nb.left + nb.w;
+            if (nL >= contentR - 1 && nL < newR) newR = nL;                 // neighbour to the right of the text
+            else if (nR <= contentL + 1 && nR > newL) newL = nR;            // neighbour to the left of the text
+          });
+          // a region of several lines: each line is checked on its own against the regions beside it (only some lines of a
+          // paragraph may sit next to a box)
+          g.blue_boxes.forEach(function (b) {
+            const units = (b._lines && b._lines.length > 1) ? b._lines : [b];
+            units.forEach(function (u) {
+              const uh = u.height || b.height, ut = u.yTop != null ? u.yTop : b.yTop;
+              const uNL = u.naturalLeft != null ? u.naturalLeft : (u.left != null ? u.left : b.left);
+              const uNR = u.naturalRight != null ? u.naturalRight : (u.right != null ? u.right : b.right);
+              borders.forEach(function (n) {
+                if (n === g) return;
+                const nb = n.region_box;
+                const ov = Math.min(ut + uh, nb.top + nb.h) - Math.max(ut, nb.top);
+                if (ov < 0.5 * uh) return;
+                const nL = nb.left, nR = nb.left + nb.w;
+                const cur = u.right != null ? u.right : b.right, curL = u.left != null ? u.left : b.left;
+                if (nL >= uNR - 1 && nL < cur) u.right = nL;
+                else if (nR <= uNL + 1 && nR > curL) u.left = nR;
+              });
+            });
+            if (b._lines && b._lines.length > 1) {
+              // the box keeps its own bounds; it only gets narrower when every one of its lines was pulled in
+              b.left = Math.max(b.left, Math.min.apply(null, b._lines.map(function (l) { return l.left; })));
+              b.right = Math.min(b.right, Math.max.apply(null, b._lines.map(function (l) { return l.right; })));
+            }
+          });
+          // a wrapped box whose lines now have different extents (the first line is wider than the lines beside another region)
+          // becomes one box per run of equal-extent lines, all in the same region
+          const rebuilt = [];
+          let splitDone = false;
+          g.blue_boxes.forEach(function (b) {
+            if (!(b._lines && b._lines.length > 1)) { rebuilt.push(b); return; }
+            const eff = b._lines.map(function (l) { return { l: Math.max(l.left != null ? l.left : b.left, b.left), r: Math.min(l.right != null ? l.right : b.right, b.right) }; });
+            const runs = [];
+            // lines count as "different" only when their extents differ clearly (more than 30 % of the box width): a small
+            // difference is just a neighbouring box nibbling a few units
+            const diffTol = Math.max(2, 0.3 * (b.right - b.left));
+            eff.forEach(function (e, i) {
+              const last = runs[runs.length - 1];
+              if (last && Math.abs(e.l - last.l) <= diffTol && Math.abs(e.r - last.r) <= diffTol) last.idx.push(i);
+              else runs.push({ l: e.l, r: e.r, idx: [i] });
+            });
+            if (runs.length < 2 || b._lines.some(function (l) { return l.text == null; })) { rebuilt.push(b); return; }
+            splitDone = true;
+            runs.forEach(function (run, k) {
+              const ls = run.idx.map(function (i) { return b._lines[i]; });
+              const top = ls[0].yTop, bottom = ls[ls.length - 1].yTop + ls[ls.length - 1].height;
+              const nb = Object.assign({}, b, {
+                id: k === 0 ? b.id : b.id + '_S' + k,
+                yTop: top, height: bottom - top, left: run.l, right: run.r,
+                naturalLeft: Math.min.apply(null, ls.map(function (l) { return l.naturalLeft != null ? l.naturalLeft : run.l; })),
+                naturalRight: Math.max.apply(null, ls.map(function (l) { return l.naturalRight != null ? l.naturalRight : run.r; })),
+                text: ls.map(function (l) { return l.text; }).join(' '), markupText: ls.map(function (l) { return l.markupText; }).join(' '),
+                fontSize: Math.max.apply(null, ls.map(function (l) { return l.fontSize || b.fontSize; })),
+                _lines: ls.length > 1 ? ls : undefined
+              });
+              if (ls.length === 1) delete nb._lines;
+              rebuilt.push(nb);
+            });
+          });
+          if (splitDone) g.blue_boxes = rebuilt;
+          if (newL === gb.left && newR === gb.left + gb.w) return;
+          gb.left = newL; gb.w = newR - newL;
+          g.blue_boxes.forEach(function (b) {
+            b.left = Math.max(b.left, newL); b.right = Math.min(b.right, newR);
+            if (b._lines) b._lines.forEach(function (l) { if (l.left != null) l.left = Math.max(l.left, newL); if (l.right != null) l.right = Math.min(l.right, newR); });
+          });
+        });
+      })();
+
+      // ===== Nothing without text is kept =====
+      // A text box with no text is dropped; a region with no text box left (no text in any of its boxes) is dropped with it.
+      pd.pageRegions.forEach(function (r) {
+        r.blue_boxes = (r.blue_boxes || []).filter(function (b) {
+          return String(b.text || b.markupText || '').replace(/<[^>]*>/g, '').replace(/[\s\u00A0\u200B-\u200F\u202A-\u202E\uFEFF]/g, '').length > 0;
+        });
+      });
+      pd.pageRegions = pd.pageRegions.filter(function (r) { return r.blue_boxes.length > 0; });
+
+      // Rotated text lines: region outline (green) and text box (lime) drawn in the private layout, turned back into place
+      if (boxMode === 'with') {
+        pd.pageRegions.forEach(function (r) {
+          if (r.region_type !== 'rotated' || !r.rot) return;
+          pd.targetPage.pushOperators(PDFLib.pushGraphicsState(), PDFLib.concatTransformationMatrix.apply(null, r.rot.matrix));
+          const rb = r.region_box;
+          pd.targetPage.drawRectangle({ x: rb.left * pd.sx, y: pd.ph - (rb.top + rb.h) * pd.sy, width: rb.w * pd.sx, height: rb.h * pd.sy, borderColor: rgb(0, 0.5, 0), borderWidth: 0.6 });
+          r.blue_boxes.forEach(function (bx) {
+            pd.targetPage.drawRectangle({ x: (bx.left + 1.5) * pd.sx, y: pd.ph - (bx.yTop + bx.height - 1.5) * pd.sy, width: (bx.right - bx.left - 3) * pd.sx, height: (bx.height - 3) * pd.sy, borderColor: rgb(0.5, 0.85, 0), borderWidth: 0.6 });
+          });
+          pd.targetPage.pushOperators(PDFLib.popGraphicsState());
+        });
+      }
+
+      // Outline of a set of line rectangles [{t, h, l, r}] as ONE shape: rows of the same extent form a plain rectangle, a row
+      // that is wider/narrower than the next one gives a step.
+      function steppedOutline(rects, color) {
+        rects = rects.slice().sort(function (p, q) { return p.t - q.t; });
+        const bands = [];
+        rects.forEach(function (q) {
+          const last = bands[bands.length - 1];
+          if (last && q.t < last.y1 - 0.3 * q.h) { last.l = Math.min(last.l, q.l); last.r = Math.max(last.r, q.r); last.y1 = Math.max(last.y1, q.t + q.h); }
+          else bands.push({ y0: q.t, y1: q.t + q.h, l: q.l, r: q.r });
+        });
+        bands.forEach(function (bd, i) { if (i < bands.length - 1 && bands[i + 1].y0 - bd.y1 < 0.6 * (bd.y1 - bd.y0)) bd.y1 = bands[i + 1].y0; });
+        const seg = function (x1, y1, x2, y2) {
+          if (Math.abs(x1 - x2) < 0.01 && Math.abs(y1 - y2) < 0.01) return;
+          pd.targetPage.drawLine({ start: { x: x1 * pd.sx, y: pd.ph - y1 * pd.sy }, end: { x: x2 * pd.sx, y: pd.ph - y2 * pd.sy }, thickness: 0.6, color: color });
+        };
+        bands.forEach(function (bd, i) {
+          const prev = bands[i - 1], next = bands[i + 1];
+          seg(bd.l, bd.y0, bd.l, bd.y1); seg(bd.r, bd.y0, bd.r, bd.y1);
+          if (!prev || bd.y0 - prev.y1 > 0.5) seg(bd.l, bd.y0, bd.r, bd.y0);
+          else { seg(Math.min(bd.l, prev.l), bd.y0, Math.max(bd.l, prev.l), bd.y0); seg(Math.min(bd.r, prev.r), bd.y0, Math.max(bd.r, prev.r), bd.y0); }
+          if (!next || next.y0 - bd.y1 > 0.5) seg(bd.l, bd.y1, bd.r, bd.y1);
+        });
+      }
+
+      // Text boxes, drawn from their final geometry. Boxes inside a red region are orange, inside a green region lime.
+      // Each drawn box is kept a small margin inside its region's border (drawing only; the stored geometry is unchanged).
+      if (boxMode === 'with') {
+        pd.pageRegions.forEach(function (region) {
+          if (region.region_type !== 'red' && region.region_type !== 'green') return;
+          const regionBox = region.region_box;
+          const boxColor = region.region_type === 'green' ? rgb(0.5, 0.85, 0) : rgb(1, 0.5, 0);
+          const m = 1.5;
+          // a box made of several wrapped lines is ONE box: drawn as one outline (a plain rectangle when all its lines have the same extent)
+          const drawUnits = [];
+          region.blue_boxes.forEach(function (bx) {
+            if (bx._lines && bx._lines.length > 1) {
+              steppedOutline(bx._lines.map(function (ln) {
+                return { t: ln.yTop, h: ln.height, l: Math.max(ln.left != null ? ln.left : bx.left, bx.left), r: Math.min(ln.right != null ? ln.right : bx.right, bx.right) };
+              }), boxColor);
+            }
+            else drawUnits.push(bx);
+          });
+          drawUnits.forEach(function (bx) {
+            let l = Math.max(bx.left, regionBox.left + m);
+            let r = Math.min(bx.right, regionBox.left + regionBox.w - m);
+            let t = Math.max(bx.yTop, regionBox.top + m);
+            let b = Math.min(bx.yTop + bx.height, regionBox.top + regionBox.h - m);
+            if (r <= l || b <= t) { l = bx.left; r = bx.right; t = bx.yTop; b = bx.yTop + bx.height; }
+            pd.targetPage.drawRectangle({ x: l * pd.sx, y: pd.ph - b * pd.sy, width: (r - l) * pd.sx, height: (b - t) * pd.sy, borderColor: boxColor, borderWidth: 0.6 });
+          });
+        });
+      }
+
+      // Draw the red / green region outlines.
+      if (boxMode === 'with') {
+        pd.pageRegions.forEach(function (r) {
+          if (r.region_type !== 'red' && r.region_type !== 'green') return;
+          const rb = r.region_box;
+          // a green region is outlined by the extent of its own lines (stepped outline): a full-width first line and
+          // narrower lines beside another region give a stepped shape, not one rectangle
+          if (r.region_type === 'green' && r.blue_boxes.length) {
+            const rects = [];
+            r.blue_boxes.forEach(function (b) {
+              if (b._lines && b._lines.length > 1) b._lines.forEach(function (l) {
+                rects.push({ t: l.yTop, h: l.height, l: Math.max(l.left != null ? l.left : b.left, b.left), r: Math.min(l.right != null ? l.right : b.right, b.right) });
+              });
+              else rects.push({ t: b.yTop, h: b.height, l: b.left, r: b.right });
+            });
+            steppedOutline(rects, rgb(0, 0.5, 0));
+            return;
+          }
+          pd.targetPage.drawRectangle({
+            x: rb.left * pd.sx, y: pd.ph - (rb.top + rb.h) * pd.sy, width: rb.w * pd.sx, height: rb.h * pd.sy,
+            borderColor: r.region_type === 'red' ? rgb(0.8, 0, 0) : rgb(0, 0.5, 0), borderWidth: 0.6
+          });
+        });
+      }
 
       const pageBlueCount = pd.pageRegions.reduce(function(a, r) { return a + r.blue_boxes.length; }, 0);
       totalBlueBoxes += pageBlueCount;
@@ -8065,7 +4879,14 @@ ${JSON.stringify(texts)}`;
   // reviewer) goes over every group with R1-R17 plus a selected,
   // non-conflicting subset of Lexora's rules, domain glossary persona,
   // target country and learned rules. PII masking is kept.
-  const LANGUAGE_TO_BCP47 = { English: 'en', Arabic: 'ar', Hindi: 'hi', Urdu: 'ur', French: 'fr', Spanish: 'es', German: 'de', Chinese: 'zh' };
+  const LANGUAGE_TO_BCP47 = {
+    English: 'en', Arabic: 'ar', Hindi: 'hi', Urdu: 'ur', French: 'fr', Spanish: 'es', German: 'de', Chinese: 'zh',
+    'Chinese (Simplified)': 'zh', 'Chinese (Traditional)': 'zh', Italian: 'it', Portuguese: 'pt', Russian: 'ru', Japanese: 'ja', Korean: 'ko',
+    Turkish: 'tr', 'Persian (Farsi)': 'fa', Bengali: 'bn', Punjabi: 'pa', Gujarati: 'gu', Marathi: 'mr', Tamil: 'ta', Telugu: 'te',
+    Kannada: 'kn', Malayalam: 'ml', Thai: 'th', Vietnamese: 'vi', Indonesian: 'id', Malay: 'ms', Dutch: 'nl', Polish: 'pl',
+    Ukrainian: 'uk', Greek: 'el', Hebrew: 'he', Swahili: 'sw', Amharic: 'am', Pashto: 'ps', Nepali: 'ne', Sinhala: 'si',
+    Burmese: 'my', Khmer: 'km', Lao: 'lo', Mongolian: 'mn', Kazakh: 'kk', Uzbek: 'uz'
+  };
 
   function v18TranslationRuleLines(targetLanguage) {
     return [
@@ -8085,7 +4906,8 @@ ${JSON.stringify(texts)}`;
       'R14. Follow "note" field if present.',
       'R15. Verify: every blue_box id once; no split/merge; repetition preserved.',
       'R16. Do NOT repeat the source text in your output — we already have it. Return only source_box_ids and translated_text per group, nothing else.',
-      'R17. FORMATTING MARKUP: source text may contain <b></b> (bold), <i></i> (italic), <u></u> (underline) tags around specific words/phrases. In translated_text, wrap the CORRESPONDING translated words with the SAME tags — same meaning, not necessarily the same word order or word count. Do not add tags where the source had none, and do not drop tags that were present.'
+      'R17. FORMATTING MARKUP: source text may contain <b></b> (bold), <i></i> (italic), <u></u> (underline) tags around specific words/phrases. In translated_text, wrap the CORRESPONDING translated words with the SAME tags — same meaning, not necessarily the same word order or word count. Do not add tags where the source had none, and do not drop tags that were present.',
+      'R18. NUMBER FORMAT RULE. Scope: convert a spelled-out number word (one, two, three, four, ...) to its digit form (1, 2, 3, 4, ...) ONLY when it is part of a reference label, i.e. when it follows a structural keyword: Article, Section, Clause, Chapter, Part, Schedule, Annexure, Appendix, Exhibit, Option, Step, Point, Rule, Item, Line, Column, Row, Figure, Table, Question, Answer. Pattern: keyword + spelled-out number. Arabic equivalents follow the same rule: the labels (المادة، البند، الفقرة، الجزء، الفصل، الباب، الملحق، الجدول، الشكل، الخيار، الخطوة، النقطة، القاعدة، العنصر، السطر، العمود، الصف، السؤال، الإجابة) followed by an Arabic cardinal number word (واحد، اثنان، ثلاثة، أربعة، خمسة، ستة، سبعة، ثمانية، تسعة، عشرة) become digits. Arabic ordinals used as the number of a reference label (المادة الثانية، المادة الثالثة، المادة الرابعة، البند الأول) ARE reference labels: convert to digits (Article 2, Article 3, Article 4, Clause 1), never Article Two / Article Three. Arabic ordinals in ordinary prose (الطرف الأول = the first party) stay unchanged. DO convert: Article one -> Article 1; Option two -> Option 2; Section three -> Section 3; Step four -> Step 4. DO NOT convert (keep the original word form) in all other cases: prose and narrative (There are three reasons); counts and quantities (two apples, five members); ordinals (first, second, third); dates, times, years and measurements; idioms and natural usage; any number word that is not part of a reference label. Examples that stay unchanged: There are three options available. / The first chapter was interesting. / Two people agreed. / We discussed five points in the meeting. Ambiguity rule: if it is unclear whether a number word is a reference label or ordinary text, keep the original word form. Golden rule: convert word-numbers to digits only when they function as a document-structure reference label; everywhere else keep the words exactly as written. Digits already present in the source stay as they are.'
     ];
   }
 
@@ -8364,28 +5186,39 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return valid;
   }
 
+  // group_id -> texts of every box of that region group (set by translateRegionsV18, read by the translation call)
+  let _v18GroupTexts = new Map();
+  function normGroupStatus(v) {
+    const x = String(v || '').trim().toLowerCase();
+    return x === 'multi' ? 'multi' : (x === 'rtl' ? 'RTL' : (x === 'ltr' ? 'LTR' : ''));
+  }
+
   function buildGroupTranslationPrompt(targetLanguage) {
     return [
       'You are a professional document translator. Translate each entry into ' + targetLanguage + '.',
       '',
-      'INPUT: a JSON array of entries, each with an id and a text. Each entry is ONE complete translation unit that has already been grouped - translate it as a whole.',
+      'INPUT: a JSON array of entries, each with an id, a group_id and a text, followed by a GROUPS list. Each entry is ONE complete translation unit that has already been grouped - translate it as a whole.',
       '',
       'RULES:',
       'R1. Every entry id must appear in your output EXACTLY ONCE.',
       'R6. Reuse the same translation for the same defined term.',
       'R7. Never invent, infer, or complete text.',
       'R8. DUPLICATES: preserve exact repetition.',
-      'R9. IDENTICAL TEXTS in different entries are legitimate.',
+      'R9. IDENTICAL TEXTS in different entries are legitimate. NEVER drop, merge or skip an entry because its text, or its translation, is identical to another entry. Example: one entry "Expiry Date" (English) and another entry with the Arabic for "Expiry Date" are two separate entries; the Arabic one is translated to "Expiry Date" and BOTH stay in the output.',
       'R10. If already in ' + targetLanguage + ', return UNCHANGED.',
       'R11. ABBREVIATIONS: Do NOT expand.',
       'R12. SHORT PHRASES: Translate as short.',
       'R13. MIXED-LANGUAGE TEXT: translate source, keep target unchanged, preserve both.',
       'R14. Follow "note" field if present.',
-      'R16. Do NOT repeat the source text in your output — we already have it. Return only id and translated_text per entry, nothing else.',
+      'R19. STATUS: every entry in your output must carry a "status". If the entry\'s text is ALREADY entirely in ' + targetLanguage + ' (so nothing needs translating), set "status": "skip" and return its text unchanged in translated_text. Otherwise set "status": "translate". Never skip an entry that is only partly in ' + targetLanguage + '; mixed text is "translate" (R13).',
+      'R20. GROUPSTATUS: each entry carries a "group_id". After the entries you also get a GROUPS list: for every group_id, the texts of ALL boxes of that group (including boxes that are not among the entries). Judge each group from those texts, counting only letters (digits, punctuation and spaces are NOT counted): "RTL letters" = Arabic-script (Arabic, Persian, Urdu) letters, "LTR letters" = Latin letters. If the group has MORE THAN 3 RTL letters AND MORE THAN 3 LTR letters, its groupstatus is "multi". If it has only RTL letters (3 or fewer LTR), its groupstatus is "RTL". If it has only LTR letters (3 or fewer RTL), its groupstatus is "LTR". If it has no letters at all, its groupstatus is "none". Every entry of the same group_id gets the same groupstatus.',
+      'R21. LEGAL REGISTER (only when the entry is part of a contract or other legal text): write it the way a lawyer drafts in ' + targetLanguage + ', not word for word. In English: "shall" for an obligation, "may" for a permission, "may not" / "shall not" for a prohibition, "entered into by and between", "represented by", "hereinafter referred to as". A long chain of conditions is written as clear, parallel conditions, but who must do what, who may do what, every exception ("except", "unless"), every condition ("if", "provided that") and every reservation ("without prejudice to") stays exactly as in the source: never add, drop, soften or strengthen one. Not legal text: ignore this rule.',
+      'R16. Do NOT repeat the source text in your output — we already have it. Return only id, status, groupstatus and translated_text per entry, nothing else.',
       'R17. FORMATTING MARKUP: source text may contain <b></b> (bold), <i></i> (italic), <u></u> (underline) tags around specific words/phrases. In translated_text, wrap the CORRESPONDING translated words with the SAME tags — same meaning, not necessarily the same word order or word count. Do not add tags where the source had none, and do not drop tags that were present.',
+      'R18. NUMBER FORMAT RULE. Scope: convert a spelled-out number word (one, two, three, four, ...) to its digit form (1, 2, 3, 4, ...) ONLY when it is part of a reference label, i.e. when it follows a structural keyword: Article, Section, Clause, Chapter, Part, Schedule, Annexure, Appendix, Exhibit, Option, Step, Point, Rule, Item, Line, Column, Row, Figure, Table, Question, Answer. Pattern: keyword + spelled-out number. Arabic equivalents follow the same rule: the labels (المادة، البند، الفقرة، الجزء، الفصل، الباب، الملحق، الجدول، الشكل، الخيار، الخطوة، النقطة، القاعدة، العنصر، السطر، العمود، الصف، السؤال، الإجابة) followed by an Arabic cardinal number word (واحد، اثنان، ثلاثة، أربعة، خمسة، ستة، سبعة، ثمانية، تسعة، عشرة) become digits. Arabic ordinals used as the number of a reference label (المادة الثانية، المادة الثالثة، المادة الرابعة، البند الأول) ARE reference labels: convert to digits (Article 2, Article 3, Article 4, Clause 1), never Article Two / Article Three. Arabic ordinals in ordinary prose (الطرف الأول = the first party) stay unchanged. DO convert: Article one -> Article 1; Option two -> Option 2; Section three -> Section 3; Step four -> Step 4. DO NOT convert (keep the original word form) in all other cases: prose and narrative (There are three reasons); counts and quantities (two apples, five members); ordinals (first, second, third); dates, times, years and measurements; idioms and natural usage; any number word that is not part of a reference label. Examples that stay unchanged: There are three options available. / The first chapter was interesting. / Two people agreed. / We discussed five points in the meeting. Ambiguity rule: if it is unclear whether a number word is a reference label or ordinary text, keep the original word form. Golden rule: convert word-numbers to digits only when they function as a document-structure reference label; everywhere else keep the words exactly as written. Digits already present in the source stay as they are.',
       '',
       'OUTPUT: return ONLY a JSON object:',
-      '{"translations": [{"id": "g1", "translated_text": "..."}]}'
+      '{"translations": [{"id": "g1", "status": "translate", "groupstatus": "multi", "translated_text": "..."}, {"id": "g2", "status": "skip", "groupstatus": "LTR", "translated_text": "<text unchanged>"}]}'
     ].join('\n');
   }
 
@@ -8394,6 +5227,17 @@ The translated document must preserve the legal/practical meaning, effect, struc
   // carrying the unit's text) so v18's batching / truncation growth /
   // split logic is reused unchanged. Short ids g1.. are sent and mapped
   // back; the reply is returned in the region shape that function expects.
+  // The first text of a page may be the rest of a paragraph that began at the bottom of the previous page. Judged from the two texts
+  // only: the previous page's last text does not end a sentence, and this page's first text does not start a new item.
+  function looksLikeContinuation(prevText, firstText) {
+    const p = String(prevText || '').replace(/<[^>]*>/g, '').trim(), f = String(firstText || '').replace(/<[^>]*>/g, '').trim();
+    if (p.length < 25 || !f) return false;
+    if (/[.:;!?\u061F\u2026\u3002]["\u201D\u00BB)\]]*$/.test(p)) return false;
+    if (/^(?:\(?\d{1,3}[.)\-\u2013]|\(?[A-Za-z\u0621-\u064A][.)](?:\s|$)|[\u2022*\-\u2013])/.test(f)) return false;
+    if (/^[A-Z]/.test(f)) return false;
+    return true;
+  }
+
   async function callGroupTranslationOnce(model, targetLanguage, maxTokens, unitBatch) {
     const keyByShort = {};
     const entries = unitBatch.map(function (u, i) {
@@ -8401,11 +5245,22 @@ The translated document must preserve the legal/practical meaning, effect, struc
       keyByShort[shortId] = u.region_id;
       const text = u.blue_boxes[0].markupText || u.blue_boxes[0].text;
       const entry = { id: shortId, text: text };
+      if (u._groupId) entry.group_id = u._groupId;
+      if (u._contPrev) entry.note = 'This entry may continue a sentence/paragraph that began at the end of the previous page. The previous page ended with: "' + u._contPrev + '" (context only: do NOT translate or repeat it). Translate only this entry, worded so that it reads naturally as the continuation.';
       const plain = u.blue_boxes[0].text;
       const rep = detectRepeatedPhrase(plain);
-      if (rep) entry.note = 'This entry contains the phrase "' + rep.phrase + '" repeated ' + rep.count + ' times. Preserve exact repetition.';
-      else if (isLikelyAbbreviation(plain)) entry.note = 'This is an abbreviation/acronym. Do NOT expand it.';
+      if (rep) entry.note = (entry.note ? entry.note + ' ' : '') + 'This entry contains the phrase "' + rep.phrase + '" repeated ' + rep.count + ' times. Preserve exact repetition.';
+      else if (isLikelyAbbreviation(plain)) entry.note = (entry.note ? entry.note + ' ' : '') + 'This is an abbreviation/acronym. Do NOT expand it.';
       return entry;
+    });
+    // the GROUPS list: every group_id in this batch with the texts of ALL its boxes (also boxes
+    // that are not being translated), so the group's status can be judged on the whole group
+    const groupsForBatch = [];
+    const seenGids = new Set();
+    entries.forEach(function (e) {
+      if (!e.group_id || seenGids.has(e.group_id)) return;
+      seenGids.add(e.group_id);
+      groupsForBatch.push({ group_id: e.group_id, texts: _v18GroupTexts.get(e.group_id) || [] });
     });
     const pagesSeen = [];
     unitBatch.forEach(function (u) { if (pagesSeen.indexOf(u._pageNum) === -1) pagesSeen.push(u._pageNum); });
@@ -8414,7 +5269,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       model: model,
       messages: [
         { role: 'system', content: buildGroupTranslationPrompt(targetLanguage) },
-        { role: 'user', content: 'ENTRIES:\n' + JSON.stringify(entries) }
+        { role: 'user', content: 'ENTRIES:\n' + JSON.stringify(entries) + '\n\nGROUPS:\n' + JSON.stringify(groupsForBatch) }
       ],
       temperature: 0,
       max_tokens: maxTokens,
@@ -8434,7 +5289,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     (list || []).forEach(function (t) {
       const key = t && keyByShort[String(t.id)];
       if (!key || typeof t.translated_text !== 'string') return;
-      regions.push({ region_id: key, translation_groups: [{ group_order: 1, translated_text: t.translated_text }] });
+      regions.push({ region_id: key, translation_groups: [{ group_order: 1, translated_text: t.translated_text, groupstatus: normGroupStatus(t.groupstatus), status: (String(t.status || '').toLowerCase() === 'skip' ? 'skip' : 'translate') }] });
     });
     return { regions: regions, truncated: finishReason === 'length' || !list };
   }
@@ -8566,6 +5421,52 @@ The translated document must preserve the legal/practical meaning, effect, struc
   // domain glossary, learned rules and reviewer agent. Returns
   // Map(region_id -> translation_groups) with the FINAL text (after
   // reviewer corrections and PII restore).
+  // ---- Meaning check: legal force words (obligation / prohibition / exception / condition / reservation / written form) ----
+  // A cheap local test on every group, no API call: when the Arabic source carries one of these markers and the English translation
+  // has no word that carries the same force (or the English forbids something the source does not), the group is "at risk". Only the
+  // groups at risk go to the reviewer, so the check costs one call at most per 40 groups, and none when nothing is at risk.
+  const SEMANTIC_MARKERS = [
+    { key: 'prohibition', src: /(?<![؀-ۿ])[وف]?لا (?:يجوز|يحق|يسمح|يحل)|يحظر|يمنع|ممنوع|يمتنع/, tgt: /\b(?:not|no|never|prohibit\w*|forbid\w*|refrain\w*|barred|without)\b/i,
+      label: 'a prohibition in the source ("may not") is missing in the translation' },
+    { key: 'obligation', src: /يلتزم|يتعين|يتوجب|(?<![؀-ۿ])[وف]?يجب(?![؀-ۿ])|يتحمل|ملزم|تقع على|عليه ان|على (?:المستاجر|المؤجر|الطرف)/, tgt: /\b(?:shall|must|oblig\w*|undertakes?|undertaking|bears?|bear|responsible|liable|liability|required|requires?|agrees?|has to|have to|is to|are to|needs? to|will)\b/i,
+      label: 'an obligation in the source ("shall") is missing in the translation' },
+    { key: 'exception', src: /باستثناء|ما عدا|(?<![؀-ۿ])[وف]?عدا(?![؀-ۿ])|(?<![؀-ۿ])[وف]?الا(?![؀-ۿ])|مستثني/, tgt: /\b(?:except\w*|unless|save|other than|excluding|exclusive of|apart from|only|but|excepted)\b/i,
+      label: 'an exception in the source ("except", "unless") is missing in the translation' },
+    { key: 'reservation', src: /(?:دون|مع عدم|بدون) (?:الاخلال|المساس|الانتقاص)/, tgt: /\b(?:without prejudice|notwithstanding|without affecting|without limiting|without impairing|without derogat\w*|subject to|reserv\w*|regardless)\b/i,
+      label: 'a legal reservation in the source ("without prejudice to") is missing in the translation' },
+    { key: 'written', src: /(?:موافقه|اذن|تصريح|اشعار|اخطار|طلب|اقرار) (?:خطيه|كتابيه|مكتوبه|خطي|كتابي)|خطيا|كتابيا|كتابه\b/, tgt: /\b(?:written|in writing|writing|notice|notif\w*)\b/i,
+      label: 'a written-form requirement in the source ("written approval / notice") is missing in the translation' },
+    { key: 'condition', src: /(?<![؀-ۿ])[وف]?اذا(?![؀-ۿ])|في حال|في حاله|(?<![؀-ۿ])[وف]?متى(?![؀-ۿ])|ما لم|شريطه ان|بشرط/, tgt: /\b(?:if|in the event|where|provided|in case|upon|when|whenever|unless|once|should|subject to|on condition|conditional|condition)\b/i,
+      label: 'a condition in the source ("if", "provided that") is missing in the translation' }
+  ];
+  function semanticNormalizeArabic(t) {
+    return String(t || '').replace(/<[^>]*>/g, ' ').normalize('NFKC').replace(/(^|\s)ألا(?=\s|$)/g, '$1ان لا')
+      .replace(/[ً-ٰٟـ​-‏‪-‮]/g, '')
+      .replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+      .replace(/\s+/g, ' ').trim();
+  }
+  function semanticRisks(sourceText, translatedText) {
+    const src = semanticNormalizeArabic(sourceText);
+    if ((src.match(/[؀-ۿ]/g) || []).length < 12) return [];
+    const tr = String(translatedText || '').replace(/<[^>]*>/g, ' ');
+    const risks = [];
+    // some PDFs store Arabic in visual order (letters and words reversed): the marker test is made on the text as it stands and on its mirror
+    const mirror = src.split('').reverse().join('');
+    SEMANTIC_MARKERS.forEach(function (m) { if ((m.src.test(src) || m.src.test(mirror)) && !m.tgt.test(tr)) risks.push(m.label); });
+    // the translation forbids something the source does not (no negation or prohibition word anywhere in the source)
+    const negation = /(?<![\u0600-\u06FF])[\u0648\u0641\u0628]?(?:\u0644\u0627|\u063A\u064A\u0631|\u0639\u062F\u0645|\u0644\u0645|\u0644\u064A\u0633|\u062F\u0648\u0646|\u0628\u062F\u0648\u0646)(?![\u0600-\u06FF])|\u064A\u062D\u0638\u0631|\u064A\u0645\u0646\u0639|\u0645\u0645\u0646\u0648\u0639|\u064A\u0645\u062A\u0646\u0639|\u0639\u062F\u0627|\u0627\u0633\u062A\u062B\u0646\u0627\u0621/;
+    if (/\b(?:may not|shall not|must not)\b/i.test(tr) && !negation.test(src) && !negation.test(mirror)) risks.push('the translation forbids something ("may not") that the source does not forbid');
+    return risks;
+  }
+  function digitSignature(t) {
+    const plain = String(t || '').replace(/<[^>]*>/g, ' ')
+      .replace(/[٠-٩]/g, function (c) { return String(c.charCodeAt(0) - 0x0660); })
+      .replace(/[۰-۹]/g, function (c) { return String(c.charCodeAt(0) - 0x06F0); })
+      .replace(/(\d)[,٬٫](?=\d)/g, '$1');
+    return (plain.match(/\d+(?:\.\d+)?/g) || []).sort().join('|');
+  }
+  function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || []).sort().join(''); }
+
   async function translateRegionsV18(model, allRegions, targetLanguage) {
     const onLog = function (msg) { log(String(msg).trim()); };
     const targetCode = LANGUAGE_TO_BCP47[targetLanguage] || 'en';
@@ -8614,9 +5515,21 @@ The translated document must preserve the legal/practical meaning, effect, struc
       });
       return out;
     }
+    // texts of every box of every region group (also regions that are not translated), so the
+    // translator can judge each group as a whole (PII masked like the rest)
+    _v18GroupTexts = new Map();
+    allRegions.forEach(function (region) {
+      if (!region.group_id) return;
+      if (!_v18GroupTexts.has(region.group_id)) _v18GroupTexts.set(region.group_id, []);
+      region.blue_boxes.forEach(function (b) {
+        const t = maskPiiInText(String(b.text || '')).slice(0, 80);
+        if (t) _v18GroupTexts.get(region.group_id).push(t);
+      });
+    });
     const maskedRegions = regionsToTranslate.map(function (region) {
       return {
         region_id: region.region_id,
+        group_id: region.group_id,
         _pageNum: region._pageNum,
         blue_boxes: region.blue_boxes.map(function (b) {
           const maskedText = maskPiiInText(b.text);
@@ -8686,6 +5599,47 @@ The translated document must preserve the legal/practical meaning, effect, struc
       markerSplits += after.length - before.length;
       rangesByRegion.set(r.region_id, after);
     });
+    // ===== PATCH (standalone, not in project): never keep gap-split sibling boxes in one group =====
+    // Boxes that came from splitting ONE line at a big gap (same line, shared boundary) are separate
+    // pieces of text (e.g. a sentence on the left and a reference number far right); the grouping
+    // model must not merge them back into one translation unit.
+    const origBoxById = new Map();
+    regionsToTranslate.forEach(function (rg0) { rg0.blue_boxes.forEach(function (b) { origBoxById.set(b.id, b); }); });
+    let gapSplits = 0;
+    maskedRegions.forEach(function (r) {
+      const before = rangesByRegion.get(r.region_id);
+      const out2 = [];
+      before.forEach(function (rg) {
+        let start = rg[0];
+        for (let ln = rg[0] + 1; ln <= rg[1]; ln++) {
+          const a = origBoxById.get(r.blue_boxes[ln - 2].id), b = origBoxById.get(r.blue_boxes[ln - 1].id);
+          if (a && b && a.yTop === b.yTop && Math.abs(a.right - b.left) < 0.01) { out2.push([start, ln - 1]); start = ln; gapSplits++; }
+        }
+        out2.push([start, rg[1]]);
+      });
+      rangesByRegion.set(r.region_id, out2);
+    });
+    // ===== PATCH (standalone): boxes sitting side by side on the same row (different cells) are never one group =====
+    let sideSplits = 0;
+    maskedRegions.forEach(function (r) {
+      const before = rangesByRegion.get(r.region_id);
+      const out3 = [];
+      before.forEach(function (rg) {
+        let start = rg[0];
+        for (let ln = rg[0] + 1; ln <= rg[1]; ln++) {
+          const a = origBoxById.get(r.blue_boxes[ln - 2].id), b = origBoxById.get(r.blue_boxes[ln - 1].id);
+          if (a && b) {
+            const ov = Math.min(a.yTop + a.height, b.yTop + b.height) - Math.max(a.yTop, b.yTop);
+            const sideBySide = ov > 0.5 * Math.min(a.height, b.height) && (a.right <= b.left + 0.5 || b.right <= a.left + 0.5);
+            if (sideBySide) { out3.push([start, ln - 1]); start = ln; sideSplits++; }
+          }
+        }
+        out3.push([start, rg[1]]);
+      });
+      rangesByRegion.set(r.region_id, out3);
+    });
+    if (sideSplits) onLog('Grouping: ' + sideSplits + ' group(s) split where boxes sat side by side on one row (separate cells).');
+    if (gapSplits) onLog('Grouping: ' + gapSplits + ' group(s) split where a line had a big gap (separate boxes).');
     if (markerSplits) onLog('Grouping: ' + markerSplits + ' group(s) split where a numbered/lettered item started inside them.');
     if (invalid.length) {
       log(invalid.length + ' region(s) could not be grouped after 1 retry - each of their lines is translated as its own group.', 'warn');
@@ -8702,6 +5656,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
           region_id: region.region_id + '::' + gi,
           _pageNum: region._pageNum,
           _regionId: region.region_id,
+          _groupId: region.group_id,
           _boxIds: boxes.map(function (b) { return b.id; }),
           blue_boxes: [{
             id: 'u',
@@ -8718,6 +5673,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
 
     // ---- Call 2: translation of the groups, page-wise, 4 pages at a time ----
     const textByUnit = new Map();
+    const groupStatusByUnit = new Map();   // unit key -> "multi" | "RTL" | "LTR" (as returned by the translator)
+    const skipUnits = new Set();   // groups the model marked status "skip" (already in the target language)
     const callOnce = function (batch, maxTokens) { return callGroupTranslationOnce(model, targetLanguage, maxTokens, batch); };
     const pageOrder = [];
     const unitsByPage = new Map();
@@ -8725,6 +5682,18 @@ The translated document must preserve the legal/practical meaning, effect, struc
       if (!unitsByPage.has(u._pageNum)) { unitsByPage.set(u._pageNum, []); pageOrder.push(u._pageNum); }
       unitsByPage.get(u._pageNum).push(u);
     });
+    // pages that follow each other: the first text of a page that may continue the last text of the page before gets that text as context
+    let continuations = 0;
+    pageOrder.forEach(function (pageNum, idx) {
+      if (idx === 0 || pageOrder[idx - 1] !== pageNum - 1) return;
+      const prevUnits = unitsByPage.get(pageNum - 1), cur = unitsByPage.get(pageNum);
+      const prevLast = prevUnits[prevUnits.length - 1], first = cur[0];
+      if (looksLikeContinuation(prevLast.blue_boxes[0].text, first.blue_boxes[0].text)) {
+        first._contPrev = String(prevLast.blue_boxes[0].text).replace(/<[^>]*>/g, '').trim().slice(-300);
+        continuations++;
+      }
+    });
+    if (continuations) onLog('Pages: ' + continuations + ' page start(s) may continue the paragraph of the page before - sent with that context.');
     const ceilingByPage = new Map();
     pageOrder.forEach(function (pageNum) {
       const n = unitsByPage.get(pageNum).length;
@@ -8733,7 +5702,11 @@ The translated document must preserve the legal/practical meaning, effect, struc
     function storeResults(resultMap) {
       resultMap.forEach(function (groups, key) {
         const t = groups && groups[0] && groups[0].translated_text;
-        if (typeof t === 'string') textByUnit.set(key, t);
+        if (typeof t === 'string') {
+          textByUnit.set(key, t);
+          if (groups[0].status === 'skip') skipUnits.add(key); else skipUnits.delete(key);
+          if (groups[0].groupstatus) groupStatusByUnit.set(key, groups[0].groupstatus);
+        }
       });
     }
     let nextPageIdx = 0;
@@ -8766,7 +5739,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       stillMissing = units.filter(function (u) { return !textByUnit.has(u.region_id); });
     }
     function unitLooksUntranslated(u) {
-      return textByUnit.has(u.region_id) && looksLikelyUntranslated(textByUnit.get(u.region_id) || '', targetLanguage);
+      return textByUnit.has(u.region_id) && !skipUnits.has(u.region_id) && looksLikelyUntranslated(textByUnit.get(u.region_id) || '', targetLanguage);
     }
     let stillBad = units.filter(unitLooksUntranslated);
     for (let attempt = 1; stillBad.length > 0 && attempt <= 2; attempt++) {
@@ -8774,7 +5747,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
       const res = await translateRegionsMinCalls(stillBad, callOnce, retryTokens(stillBad));
       res.forEach(function (groups, key) {
         const t = groups && groups[0] && groups[0].translated_text;
-        if (typeof t === 'string' && !looksLikelyUntranslated(t, targetLanguage)) textByUnit.set(key, t);
+        if (typeof t === 'string' && !looksLikelyUntranslated(t, targetLanguage)) { textByUnit.set(key, t); if (groups[0].status === 'skip') skipUnits.add(key); }
+        if (typeof t === 'string' && groups[0].groupstatus) groupStatusByUnit.set(key, groups[0].groupstatus);
       });
       stillBad = units.filter(unitLooksUntranslated);
     }
@@ -8821,6 +5795,63 @@ The translated document must preserve the legal/practical meaning, effect, struc
       }
     }
 
+    // ---- Meaning check (local test, then the reviewer ONLY on the groups at risk) ----
+    await (async function semanticPass() {
+      if (targetCode !== 'en') { onLog('Meaning check skipped - it covers Arabic source text translated into English.'); return; }
+      const risky = [];
+      units.forEach(function (u) {
+        if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return;
+        const r = semanticRisks(u.blue_boxes[0].markupText || u.blue_boxes[0].text, textByUnit.get(u.region_id));
+        if (r.length) risky.push({ u: u, risks: r });
+      });
+      if (!risky.length) { onLog('Meaning check: no group at risk (obligation / prohibition / exception / condition / reservation / written form kept in every group).'); return; }
+      onLog('Meaning check: ' + risky.length + ' group(s) at risk - sent to the reviewer.', 'warn');
+      let fixed = 0, kept = 0;
+      for (let at = 0; at < risky.length; at += 40) {
+        const part = risky.slice(at, at + 40);
+        const notes = part.map(function (x) { return '- entry ' + x.u.region_id + ': ' + x.risks.join('; '); }).join('\n');
+        const rules = finalAgentRulesBlock(targetLanguage, targetCountry, domainInfo) + (learnedRulesBlock || '') +
+          '\n\nMEANING CHECK - these entries were flagged by a local test. For each one compare the source with the translation and correct the translation ONLY where the legal force really differs: an obligation ("shall"), a permission ("may"), a prohibition ("may not"), an exception, a condition or a reservation ("without prejudice") that the source has must be in the translation, and the translation must not forbid, allow or oblige anything the source does not. Do not change numbers, dates, names or <b><i><u> tags. If the translation is already right, return it unchanged.\n' + notes;
+        try {
+          const reviewed = await v14ReviewTranslation(model,
+            part.map(function (x) { return { id: x.u.region_id, text: x.u.blue_boxes[0].markupText || x.u.blue_boxes[0].text }; }),
+            part.map(function (x) { return { id: x.u.region_id, translated_text: textByUnit.get(x.u.region_id) }; }),
+            targetLanguage, targetCountry, domainInfo, { extraRulesBlock: rules, collect: {}, label: 'Meaning check (' + part.length + ' group(s) at risk)' });
+          const byId = new Map(); (reviewed || []).forEach(function (t) { if (t && t.id) byId.set(t.id, t.translated_text); });
+          part.forEach(function (x) {
+            const id = x.u.region_id, old = textByUnit.get(id), nw = byId.get(id);
+            if (typeof nw !== 'string' || !nw.trim() || nw === old) return;
+            // a correction is taken only when it leaves numbers, dates and formatting tags exactly as they were
+            if (digitSignature(nw) !== digitSignature(old) || tagSignature(nw) !== tagSignature(old) || nw.length > 2.2 * old.length + 20 || nw.length < 0.4 * old.length - 10) {
+              kept++; onLog('Meaning check: correction for page ' + x.u._pageNum + ' not taken (numbers / tags / length changed) - the earlier translation is kept.', 'warn'); return;
+            }
+            textByUnit.set(id, nw); fixed++;
+          });
+        } catch (e) {
+          if (_abort && _abort.signal && _abort.signal.aborted) throw e;
+          onLog('Meaning check could not complete (' + e.message + ') - the groups are kept as they are.', 'warn');
+        }
+      }
+      const still = risky.filter(function (x) { return semanticRisks(x.u.blue_boxes[0].markupText || x.u.blue_boxes[0].text, textByUnit.get(x.u.region_id)).length; });
+      onLog('Meaning check: ' + fixed + ' translation(s) corrected' + (kept ? ', ' + kept + ' correction(s) refused by the number/tag test' : '') + '; ' + still.length + ' group(s) still flagged' +
+        (still.length ? ' for a human check (page ' + Array.from(new Set(still.map(function (x) { return x.u._pageNum; }))).sort(function (a, b) { return a - b; }).join(', ') + ')' : '') + '.', still.length ? 'warn' : 'info');
+    })();
+    // One status per region group_id: all units of the group agree -> that status; they disagree
+    // (e.g. a group split over two calls) -> "multi".
+    const finalStatusByGroupId = new Map();
+    (function () {
+      const seen = new Map();
+      units.forEach(function (u) {
+        const st = groupStatusByUnit.get(u.region_id);
+        if (!u._groupId || !st) return;
+        if (!seen.has(u._groupId)) seen.set(u._groupId, new Set());
+        seen.get(u._groupId).add(st);
+      });
+      seen.forEach(function (set, gid) {
+        finalStatusByGroupId.set(gid, (set.has('multi') || set.size > 1) ? 'multi' : Array.from(set)[0]);
+      });
+    })();
+
     // Assemble the v18 output shape: region_id -> translation_groups. A
     // group that never got a translation keeps its original text.
     maskedRegions.forEach(function (region) {
@@ -8830,6 +5861,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
         return {
           group_order: gi + 1,
           source_box_ids: u._boxIds,
+          status: skipUnits.has(u.region_id) ? 'skip' : 'translate',
+          groupstatus: finalStatusByGroupId.get(u._groupId) || '',
           translated_text: textByUnit.has(u.region_id) ? textByUnit.get(u.region_id) : (u.blue_boxes[0].markupText || u.blue_boxes[0].text)
         };
       }));
@@ -8858,88 +5891,1603 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return translationByRegionId;
   }
 
-  async function buildPdfjsTranslatedDocxBlob(file, opts, logFn) {
-    if (typeof logFn === 'function') _log = logFn;
-    opts = opts || {};
-    const model = opts.model || (window.COMPANY_INFO && window.COMPANY_INFO.textExtractionModel) || 'google/gemini-2.5-flash';
-    const targetLang = opts.targetLang || 'original';
-    const keepOriginal = !targetLang || String(targetLang).toLowerCase() === 'original';
-    if (typeof pdfjsLib === 'undefined') throw new Error('pdf.js failed to load');
-    if (typeof JSZip === 'undefined') throw new Error('JSZip failed to load');
-    if (typeof PDFLib === 'undefined') throw new Error('pdf-lib failed to load');
 
-    const buf = await file.arrayBuffer();
-    // Fresh API-call count / numbering for this file.
-    resetApiCalls();
-    _apiCallSeq = 0;
+  // ======================================================================
+  // STANDALONE ADDITIONS (new code, NOT from the project).
+  // Everything above this line is the project's own engine code (copied
+  // unchanged) + the small prelude. This block adds only what the project
+  // does not have: Azure OCR -> searchable PDF, a detection report, and a
+  // translated-PDF writer (the project's own output is a Word file).
+  // ======================================================================
 
-    // Safety check, per explicit direction (no OCR here - a genuinely
-    // scanned/image-only PDF has no text layer for this pipeline to
-    // extract and belongs in the separate OCR service instead).
-    const probeDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
-    let sampleItems = 0;
-    for (let sp = 1; sp <= Math.min(2, probeDoc.numPages); sp++) {
-      const tc0 = await (await probeDoc.getPage(sp)).getTextContent();
-      sampleItems += tc0.items.filter(function (it) { return it.str && it.str.trim(); }).length;
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  const ARABIC_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+
+  const _fontBytesCache = {};
+  async function loadFontBytes(kind) {
+    const urls = { r: AMIRI_FONT_URL, b: AMIRI_BOLD_FONT_URL, i: AMIRI_ITALIC_FONT_URL, bi: AMIRI_BOLDITALIC_FONT_URL };
+    if (!_fontBytesCache[kind]) {
+      const r = await fetch(urls[kind]);
+      if (!r.ok) throw new Error('font HTTP ' + r.status);
+      _fontBytesCache[kind] = await r.arrayBuffer();
     }
-    if (sampleItems < 3) {
-      throw new Error('This PDF looks scanned/image-based (no real text layer) — use the OCR service for scanned documents instead.');
+    return _fontBytesCache[kind];
+  }
+  // ---- script fonts -------------------------------------------------------------------------------------
+  // Helvetica (WinAnsi) writes Latin-1 text. Every other character of the translation (Latin Extended,
+  // Cyrillic, Greek, Vietnamese, Hebrew, the Indic scripts, Thai, Lao, Khmer, Burmese, Ethiopic, Chinese,
+  // Japanese, Korean) is written with a Noto font from /fonts (listed in /fonts/manifest.json: each font
+  // file with the code point ranges it covers). Only the files the translation really needs are loaded.
+  let _fontManifest = null;
+  async function loadFontManifest() {
+    if (_fontManifest) return _fontManifest;
+    const r = await fetch('/fonts/manifest.json');
+    if (!r.ok) throw new Error('font list HTTP ' + r.status);
+    _fontManifest = await r.json();
+    return _fontManifest;
+  }
+  function pickFontEntry(man, cp, lang) {
+    if (!man._byFam) {
+      man._byFam = {};
+      man.fonts.forEach(function (f) { (man._byFam[f.family] = man._byFam[f.family] || []).push(f); });
+      man._rest = Object.keys(man._byFam);
     }
-
-    log('Detecting regions and layout...');
-    // 'with' draws the detected region/blue boxes onto the pdf-lib copy of
-    // the PDF (drawing only - detection is identical), so that copy is
-    // returned as the "With Box" PDF for checking where boxes were made.
-    const base = await buildBasePdf(buf, { downloadBase: false, boxMode: 'with' });
-    const withBoxPdfBlob = new Blob([await base.pdfDoc.save()], { type: 'application/pdf' });
-    const pageData = base.pageData;
-    const fontForChar = base.fontForChar;
-    const pdfJsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
-    const pageNumbers = Array.from(pageData.keys()).sort(function (a, b) { return a - b; });
-
-    let responseByRegionId = new Map();
-    let combinedResponse = null;
-
-    if (!keepOriginal) {
-      const allRegions = [];
-      for (const pageNum of pageNumbers) {
-        const pd = pageData.get(pageNum);
-        if (!pd) continue;
-        pd.pageRegions.forEach(function (r) {
-          if (r.blue_boxes.length > 0) { r._pageNum = pageNum; allRegions.push(r); }
-        });
-      }
-      log('Total ' + allRegions.length + ' region(s) with text.');
-      if (allRegions.length > 0) {
-        log('Translating ' + allRegions.length + ' region(s) to ' + targetLang + ' (v18 rules R1-R17 + domain glossary + reviewer agent)...');
-        responseByRegionId = await translateRegionsV18(model, allRegions, targetLang);
-        // Final combined response JSON (v18's translate_response_ALL shape),
-        // built AFTER reviewer corrections and PII restore.
-        combinedResponse = { regions: Array.from(responseByRegionId.entries()).map(function (entry) {
-          return { region_id: entry[0], translation_groups: entry[1] };
-        }) };
+    const order = (man.languages[lang] || []).concat(['latinx'], man._rest);
+    for (let k = 0; k < order.length; k++) {
+      const list = man._byFam[order[k]] || [];
+      for (let i = 0; i < list.length; i++) {
+        const rg = list[i].ranges;
+        for (let j = 0; j < rg.length; j++) if (cp >= rg[j][0] && cp <= rg[j][1]) return list[i];
       }
     }
-
-    log('Building translated Word document...');
-    const blob = await buildTranslatedDocxV2(pdfJsDoc, pageData, pageNumbers, responseByRegionId, log, fontForChar);
-    return { blob: blob, combinedResponse: combinedResponse, withBoxPdfBlob: withBoxPdfBlob };
+    return null;
   }
 
+  // Embeds Helvetica x4 and (only when needed) Amiri x4 and the script fonts into a pdf-lib doc.
+  // scriptOpts (optional): { chars: Set of the characters to be written, lang: target language }.
+  async function embedFontSets(doc, needArabic, regularOnly, scriptOpts) {
+    const SF = PDFLib.StandardFonts;
+    const helv = {
+      r: await doc.embedFont(SF.Helvetica), b: await doc.embedFont(SF.HelveticaBold),
+      i: await doc.embedFont(SF.HelveticaOblique), bi: await doc.embedFont(SF.HelveticaBoldOblique)
+    };
+    let amiri = null;
+    const glyphSrc = new Map();   // pdf-lib font -> fontkit font (glyph-level drawing)
+    if (needArabic) {
+      doc.registerFontkit(fontkit);
+      amiri = {};
+      for (const k of (regularOnly ? ['r'] : ['r', 'b', 'i', 'bi'])) {
+        try {
+          const fb = await loadFontBytes(k);
+          amiri[k] = await doc.embedFont(fb, { subset: false });
+          try { glyphSrc.set(amiri[k], fontkit.create(new Uint8Array(fb))); } catch (e2) { /* drawn with drawText instead */ }
+        }
+        catch (e) { log('Amiri font (' + k + ') could not be loaded: ' + e.message, 'warn'); amiri[k] = amiri.r || null; }
+      }
+      if (!amiri.r) amiri = null;
+      else if (regularOnly) { amiri.b = amiri.r; amiri.i = amiri.r; amiri.bi = amiri.r; }
+    }
+    // fonts whose text is measured and drawn as a whole string (the font itself shapes / reorders it)
+    const shaped = new Set();
+    if (amiri) Object.keys(amiri).forEach(function (k) { if (amiri[k]) shaped.add(amiri[k]); });
+    const scriptFont = new Map();   // code point -> pdf-lib font
+    if (scriptOpts && scriptOpts.chars) {
+      const todo = [];
+      scriptOpts.chars.forEach(function (ch) {
+        if (amiri && ARABIC_SCRIPT_RE.test(ch)) return;
+        try { helv.r.encodeText(ch); return; } catch (e) { /* not a Helvetica character */ }
+        todo.push(ch);
+      });
+      if (todo.length) {
+        const man = await loadFontManifest();
+        doc.registerFontkit(fontkit);
+        const wanted = new Map();   // manifest entry -> code points
+        const missing = [];
+        todo.forEach(function (ch) {
+          const cp = ch.codePointAt(0);
+          const e = pickFontEntry(man, cp, scriptOpts.lang);
+          if (!e) { missing.push(ch); return; }
+          if (!wanted.has(e)) wanted.set(e, []);
+          wanted.get(e).push(cp);
+        });
+        const entries = Array.from(wanted.keys());
+        const bytes = await Promise.all(entries.map(async function (e) {
+          const url = e.file.charAt(0) === '/' ? e.file : '/fonts/' + e.file;
+          const r = await fetch(url);
+          if (!r.ok) throw new Error('font ' + e.file + ' HTTP ' + r.status);
+          return r.arrayBuffer();
+        }));
+        for (let i = 0; i < entries.length; i++) {
+          const f = await doc.embedFont(bytes[i], { subset: !entries[i].full });   // CJK slices are WOFF (subset only); the other fonts are whole TTF files
+          try {
+            const fkf = f.embedder && f.embedder.font;
+            if (fkf && !fkf.__safeLayout) {
+              const orig = fkf.layout;
+              fkf.layout = function (s, feat, sc, lg) {
+                try { return orig.call(this, s, feat, sc, lg); }
+                catch (err) { return orig.call(this, s, { mark: false, mkmk: false, curs: false, abvm: false, blwm: false, dist: false, kern: false }, sc, lg); }
+              };
+              fkf.__safeLayout = true;
+            }
+            if (fkf && entries[i].full && entries[i].shape) glyphSrc.set(f, fkf);
+          } catch (e3) { /* keep the font's own layout */ }
+          if (entries[i].shape) shaped.add(f);
+          wanted.get(entries[i]).forEach(function (cp) { scriptFont.set(cp, f); });
+        }
+        if (missing.length) log(missing.length + ' character(s) have no font and are written as "?": ' + missing.slice(0, 12).join(' '), 'warn');
+        log('Fonts for ' + (scriptOpts.lang || 'the output') + ': ' + entries.length + ' font file(s) loaded.');
+      }
+    }
+    const cache = new Map();
+    function variant(set, bold, italic) { return set[(bold ? 'b' : '') + (italic ? 'i' : '') || 'r']; }
+    function fontFor(ch, bold, italic) {
+      if (amiri && ARABIC_SCRIPT_RE.test(ch)) return variant(amiri, bold, italic) || variant(helv, bold, italic);
+      if (scriptFont.size) { const sf = scriptFont.get(ch.codePointAt(0)); if (sf) return sf; }
+      return variant(helv, bold, italic);
+    }
+    // Helvetica (WinAnsi) throws on characters it cannot encode -> '?'.
+    function drawable(font, ch) {
+      const key = font.name + '|' + ch;
+      if (cache.has(key)) return cache.get(key);
+      let out = ch;
+      try { font.encodeText(ch); } catch (e) { out = '?'; }
+      cache.set(key, out);
+      return out;
+    }
+    return { fontFor: fontFor, drawable: drawable, isShaped: function (f) { return shaped.has(f); }, hasScript: scriptFont.size > 0, glyphFont: function (f) { return glyphSrc.get(f) || null; } };
+  }
 
+  // ---------------- STEP 1: Azure OCR -> searchable PDF ----------------
+  async function findScannedPages(buf) {
+    const doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    const scanned = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      const tc = await (await doc.getPage(p)).getTextContent();
+      const n = tc.items.filter(function (it) { return it.str && it.str.trim(); }).length;
+      if (n < 3) scanned.push(p); // same "fewer than 3 text items = scanned" rule as the project's probe
+    }
+    return { numPages: doc.numPages, scanned: scanned };
+  }
+
+  function pagesParam(list) {
+    const parts = [];
+    let i = 0;
+    while (i < list.length) {
+      let j = i;
+      while (j + 1 < list.length && list[j + 1] === list[j] + 1) j++;
+      parts.push(j > i ? (list[i] + '-' + list[j]) : String(list[i]));
+      i = j + 1;
+    }
+    return parts.join(',');
+  }
+
+  // The Azure key lives on the server (AZURE_DI_ENDPOINT / AZURE_DI_KEY): the page only sends the PDF and
+  // asks for the result of the operation.
+  async function _serverJson(url, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
+    const init = { method: 'POST', headers: headers, body: JSON.stringify(body) };
+    if (_abort) init.signal = _abort.signal;
+    const r = await fetch(url, init);
+    let j = {}; try { j = await r.json(); } catch (e) {}
+    if (!r.ok) { const err = new Error((j && j.error) || ('HTTP ' + r.status)); err.status = r.status; throw err; }
+    return j;
+  }
+  async function azureAnalyze(buf, cfg, pagesList) {
+    const pg = pagesList && pagesList.length ? pagesParam(pagesList) : '';
+    let bin = '';
+    const u8 = new Uint8Array(buf);
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    let start;
+    try { start = await _serverJson('/api/translation/azure-start', { pdfBase64: btoa(bin), pages: pg }); }
+    catch (e) { if (e.status === 503) e.noRetry = true; throw e; }
+    log('Azure OCR started - waiting for result...');
+    const t0 = Date.now();
+    while (Date.now() - t0 < 15 * 60 * 1000) {
+      await sleep(1500);
+      const j = await _serverJson('/api/translation/azure-result', { opId: start.opId });
+      if (j.status === 'succeeded') return j.analyzeResult;
+      if (j.status === 'failed') throw new Error('Azure OCR failed: ' + String(j.error || '').slice(0, 400));
+    }
+    throw new Error('Azure OCR timed out.');
+  }
+
+  // pdf-lib shapes Arabic when encoding a whole string, which breaks its text-extraction (ToUnicode)
+  // map (words came back as garbage). The OCR layer is invisible, so encode each character on its
+  // own: one glyph per character, in logical order, and extraction returns the real letters.
+  function encodePerChar(font, text) {
+    const fk = font.embedder && font.embedder.font;
+    if (fk && typeof fk.glyphForCodePoint === 'function') {
+      // custom (Amiri) font: the font's own nominal glyph for each character (no shaping),
+      // which is the glyph its text-extraction map is built from
+      return PDFLib.PDFHexString.of(Array.from(text).map(function (ch) {
+        return fk.glyphForCodePoint(ch.codePointAt(0)).id.toString(16).padStart(4, '0');
+      }).join(''));
+    }
+    return font.encodeText(text);
+  }
+
+  // width the text really gets in the PDF: the sum of the nominal glyph advances (what the font's /W
+  // table says and what the encoding above selects), not the shaped width pdf-lib would report
+  function nominalWidth(font, text, fs) {
+    const fk = font.embedder && font.embedder.font;
+    if (fk && typeof fk.glyphForCodePoint === 'function') {
+      let sum = 0;
+      for (const ch of text) sum += fk.glyphForCodePoint(ch.codePointAt(0)).advanceWidth;
+      return sum * fs / (fk.unitsPerEm || 1000);
+    }
+    return font.widthOfTextAtSize(text, fs);
+  }
+
+  async function buildSearchablePdf(buf, result) {
+    const P = PDFLib;
+    const doc = await P.PDFDocument.load(buf);
+    const pagesRes = (result && result.pages) || [];
+    let needArabic = false;
+    pagesRes.forEach(function (pg) { (pg.words || []).forEach(function (w) { if (ARABIC_SCRIPT_RE.test(w.content || '')) needArabic = true; }); });
+    const fonts = await embedFontSets(doc, needArabic, true); // invisible layer: regular weight only
+    let wordCount = 0;
+    let rotatedPages = 0;
+    for (const pg of pagesRes) {
+      const idx = pg.pageNumber - 1;
+      let page = doc.getPage(idx);
+      // Azure reports the clockwise angle of the text on the scan. Pages whose text is
+      // sideways/upside-down (multiples of 90) are re-drawn upright on a new page, so the
+      // later steps (which assume horizontal text) see a normal page. Small skew is left alone.
+      const rot = ((Math.round(-(Number(pg.angle) || 0) / 90) * 90) % 360 + 360) % 360;
+      let W = pg.width, H = pg.height, mapPt = function (x, y) { return [x, y]; };
+      if (rot) {
+        const ow = page.getWidth(), oh = page.getHeight();
+        if (page.getRotation().angle) log('Page ' + pg.pageNumber + ' already has /Rotate ' + page.getRotation().angle + ' - orientation fix may be off.', 'warn');
+        const emb = await doc.embedPage(page);
+        const swap = (rot === 90 || rot === 270);
+        const np = doc.insertPage(idx, [swap ? oh : ow, swap ? ow : oh]);
+        const org = rot === 90 ? { x: 0, y: ow } : (rot === 180 ? { x: ow, y: oh } : { x: oh, y: 0 });
+        np.drawPage(emb, { x: org.x, y: org.y, rotate: P.degrees(-rot) });
+        doc.removePage(idx + 1);
+        page = np;
+        const W0 = pg.width, H0 = pg.height;
+        if (rot === 90) { mapPt = function (x, y) { return [H0 - y, x]; }; W = H0; H = W0; }
+        else if (rot === 180) { mapPt = function (x, y) { return [W0 - x, H0 - y]; }; }
+        else { mapPt = function (x, y) { return [y, W0 - x]; }; W = H0; H = W0; }
+        rotatedPages++;
+        log('Page ' + pg.pageNumber + ': text angle ' + pg.angle + ' deg - page rotated ' + rot + ' deg clockwise to make it upright.');
+      }
+      const size = page.getSize();
+      const sx = size.width / W, sy = size.height / H;
+      const pgWords = pg.words || [];
+      const polys = pgWords.map(function (w) {
+        const p0 = w && w.polygon; if (!p0 || p0.length < 8) return null;
+        const out = []; for (let q = 0; q < 8; q += 2) { const m = mapPt(p0[q], p0[q + 1]); out.push(m[0], m[1]); } return out;
+      });
+      // OCR polygons hug the ink, so the same label gets a different height (and a different bottom for words
+      // with descenders) from word to word. Words of one line (consecutive words at the same height) therefore
+      // share the line's MEDIAN height and bottom; the project then sees one font size per line instead of noise.
+      (function normaliseLines() {
+        const median = function (a) { const t = a.slice().sort(function (x, y) { return x - y; }); return t[Math.floor((t.length - 1) / 2)]; };
+        const flat = function (p) { return p && Math.abs(p[3] - p[1]) < 0.2 * Math.abs(p[7] - p[1]) && Math.abs(p[7] - p[1]) > 0; };
+        let i = 0;
+        while (i < polys.length) {
+          if (!flat(polys[i])) { i++; continue; }
+          let j = i + 1, cy = (polys[i][1] + polys[i][7]) / 2, hh = Math.abs(polys[i][7] - polys[i][1]);
+          while (j < polys.length && flat(polys[j]) && Math.abs((polys[j][1] + polys[j][7]) / 2 - cy) < 0.5 * hh) j++;
+          if (j - i >= 2) {
+            const H = median(polys.slice(i, j).map(function (p) { return p[7] - p[1]; }));
+            const B = median(polys.slice(i, j).map(function (p) { return p[7]; }));
+            for (let k = i; k < j; k++) { const p = polys[k]; p[7] = p[5] = B; p[1] = p[3] = B - H; }
+          }
+          i = j;
+        }
+      })();
+      for (let wi = 0; wi < pgWords.length; wi++) {
+        const w = pgWords[wi];
+        const poly = polys[wi];
+        if (!poly || !w.content) continue;
+        const x1 = poly[0] * sx, y1 = size.height - poly[1] * sy;   // top-left
+        const x2 = poly[2] * sx, y2 = size.height - poly[3] * sy;   // top-right
+        const x4 = poly[6] * sx, y4 = size.height - poly[7] * sy;   // bottom-left
+        const wPt = Math.hypot(x2 - x1, y2 - y1), hPt = Math.hypot(x4 - x1, y4 - y1);
+        if (!(wPt > 0) || !(hPt > 0)) continue;
+        const ang = Math.atan2(y2 - y1, x2 - x1), cos = Math.cos(ang), sin = Math.sin(ang);
+        const fs = Math.max(1, hPt * 0.95);
+        const hasAr = ARABIC_SCRIPT_RE.test(w.content);
+        const font = fonts.fontFor(hasAr ? '\u0627' : 'a', false, false);
+        let text = '';
+        for (const ch of w.content) text += fonts.drawable(font, ch);
+        const natural = nominalWidth(font, text, fs);
+        // A word followed by another word on the same line is drawn a little narrower (about 7% + 10% of
+        // its height) than its OCR polygon, so the gap to the next word always reads as a word break to
+        // the project's text-line rebuild (it drops whitespace-only items and decides spaces from the gap
+        // alone; stylised fonts give very small polygon gaps). The last word of a line keeps its full width.
+        // The layer is invisible, so nothing shows.
+        const nextPoly = polys[wi + 1];
+        const hRaw = Math.abs(poly[7] - poly[1]);
+        const sameLineNext = nextPoly && Math.abs(nextPoly[1] - poly[1]) < 0.5 * hRaw && nextPoly[0] !== poly[0];
+        const nextIsLeft = sameLineNext && nextPoly[0] < poly[0];     // right-to-left text: the next word sits to the left
+        const wDraw = sameLineNext ? Math.max(wPt * 0.6, wPt * 0.93 - 0.1 * hPt) : wPt;
+        const shiftPt = nextIsLeft ? (wPt - wDraw) : 0;                // then shrink from the left edge instead
+        const squeeze = natural > 0 ? Math.max(5, Math.min(1000, wDraw / natural * 100)) : 100;
+        // origin = bottom-left corner lifted ~20% of the height (descender) along the text's "up" direction
+        const ox = x4 + (-sin) * hPt * 0.2 + cos * shiftPt;
+        const oy = y4 + cos * hPt * 0.2 + sin * shiftPt;
+        const fontKey = page.node.newFontDictionary(font.name, font.ref);
+        page.pushOperators(
+          P.pushGraphicsState(), P.beginText(),
+          P.setTextRenderingMode(P.TextRenderingMode.Invisible),
+          P.setFontAndSize(fontKey, fs),
+          P.setCharacterSqueeze(squeeze),
+          P.setTextMatrix(cos, sin, -sin, cos, ox, oy),
+          P.showText(encodePerChar(font, text)),
+          P.endText(), P.popGraphicsState()
+        );
+        wordCount++;
+      }
+    }
+    const bytes = await saveClean(doc);
+    return { blob: new Blob([bytes], { type: 'application/pdf' }), words: wordCount, rotatedPages: rotatedPages };
+  }
+
+  async function azureOcrSearchablePdf(buf, cfg) {
+    const sc = await findScannedPages(buf);
+    if (sc.scanned.length === 0) {
+      log('All ' + sc.numPages + ' page(s) already have a text layer - nothing to OCR.');
+      return { blob: null, pagesOcred: [], numPages: sc.numPages };
+    }
+    log('Scanned (no text layer) page(s): ' + pagesParam(sc.scanned) + ' of ' + sc.numPages + '. Sending only these to Azure.');
+    const result = await azureAnalyze(buf, cfg, sc.scanned.length === sc.numPages ? null : sc.scanned);
+    log('Azure returned ' + ((result.pages || []).length) + ' page(s). Writing invisible text layer...');
+    const out = await buildSearchablePdf(buf, result);
+    log('Searchable PDF ready: ' + out.words + ' word(s) added.');
+    return { blob: out.blob, pagesOcred: sc.scanned, numPages: sc.numPages, words: out.words };
+  }
+
+  // ---------------- raster rectangles (for image-only / scanned pages) ----------------
+  // A scanned page has no vector rectangles, so the project's table/cell detection finds nothing.
+  // For a page whose content is one big image and that has no vector fills, the page picture is
+  // searched for flat-coloured regions and long thin lines; they are handed to the detection in the
+  // same form as vector fills ({x, yTop, w, h, color} in detection scale).
+  function pageIsImageOnly(ops, pageWpt, pageHpt) {
+    const OPS = pdfjsLib.OPS;
+    let ctm = [1, 0, 0, 1, 0, 0]; const st = []; let best = 0;
+    const GRID = 40, covered = new Uint8Array(GRID * GRID);
+    function mul(m1, m2) { return [m1[0]*m2[0]+m1[1]*m2[2], m1[0]*m2[1]+m1[1]*m2[3], m1[2]*m2[0]+m1[3]*m2[2], m1[2]*m2[1]+m1[3]*m2[3], m1[4]*m2[0]+m1[5]*m2[2]+m2[4], m1[4]*m2[1]+m1[5]*m2[3]+m2[5]]; }
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      const fn = ops.fnArray[i];
+      if (fn === OPS.save) st.push(ctm.slice());
+      else if (fn === OPS.restore) { if (st.length) ctm = st.pop(); }
+      else if (fn === OPS.transform) ctm = mul(ops.argsArray[i], ctm);
+      else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject || fn === OPS.paintImageXObjectRepeat) {
+        best = Math.max(best, Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]));
+        // the picture's corners on the page: a scan stored as many strips / tiles covers the page together, not one by one
+        const xs = [ctm[4], ctm[4] + ctm[0], ctm[4] + ctm[2], ctm[4] + ctm[0] + ctm[2]], ys = [ctm[5], ctm[5] + ctm[1], ctm[5] + ctm[3], ctm[5] + ctm[1] + ctm[3]];
+        const gx0 = Math.max(0, Math.floor(Math.min.apply(null, xs) / pageWpt * GRID)), gx1 = Math.min(GRID - 1, Math.ceil(Math.max.apply(null, xs) / pageWpt * GRID) - 1);
+        const gy0 = Math.max(0, Math.floor(Math.min.apply(null, ys) / pageHpt * GRID)), gy1 = Math.min(GRID - 1, Math.ceil(Math.max.apply(null, ys) / pageHpt * GRID) - 1);
+        for (let gy = gy0; gy <= gy1; gy++) for (let gx = gx0; gx <= gx1; gx++) covered[gy * GRID + gx] = 1;
+      }
+    }
+    if (best >= 0.5 * pageWpt * pageHpt) return true;
+    let coveredCells = 0; for (let c = 0; c < covered.length; c++) coveredCells += covered[c];
+    return coveredCells >= 0.7 * GRID * GRID;   // the strips together cover (nearly) the whole page
+  }
+
+  // Bold and underline of the words of an image-only page, read from the picture (an OCR text layer has no font style).
+  // Bold: the dark strokes of a word are clearly thicker than the page's usual strokes at the same font size - a whole line
+  // is bold when its words are, a single word only when it is far thicker. Underline: a thin dark line under (almost) the whole word.
+  function markPictureStyles(items, img, W, H, ratio) {
+    const lum = function (d) { return (img[d] + img[d + 1] + img[d + 2]) / 3; };
+    const cand = items.filter(function (it) { return it.width > 0 && it.fontSize >= 7 && it.str; });
+    // Words written in light colour on a dark band (a table heading) have the band as background: their ink is the LIGHT pixels.
+    // The background is the median brightness around the word; on a dark one a pixel is ink when it is clearly brighter than it.
+    const inkOf = function (it) {
+      const fs = it.fontSize;
+      const ax0 = Math.max(0, Math.floor(it.x * ratio)), ax1 = Math.min(W - 1, Math.ceil((it.x + it.width) * ratio));
+      const ay0 = Math.max(0, Math.floor((it.yTop - 0.1 * fs) * ratio)), ay1 = Math.min(H - 1, Math.ceil((it.yTop + 1.4 * fs) * ratio));
+      const vals = [];
+      for (let y = ay0; y <= ay1; y += 2) for (let x = ax0; x <= ax1; x += 2) vals.push(lum((y * W + x) * 4));
+      if (!vals.length) return function (v) { return v < 150; };
+      vals.sort(function (a, b) { return a - b; });
+      const bg = vals[Math.floor(vals.length / 2)];
+      if (bg < 140) { const f = function (v) { return v > bg + 70; }; f.onDark = true; return f; }
+      return function (v) { return v < 150; };
+    };
+    cand.forEach(function (it) {
+      const fs = it.fontSize;
+      it._ink = inkOf(it);
+      const x0 = Math.max(0, Math.floor(it.x * ratio)), x1 = Math.min(W - 1, Math.ceil((it.x + it.width) * ratio));
+      const sy0 = Math.max(0, Math.floor((it.yTop + 0.1 * fs) * ratio)), sy1 = Math.min(H - 1, Math.ceil((it.yTop + 0.7 * fs) * ratio));
+      let runSum = 0, runCount = 0;
+      for (let y = sy0; y <= sy1; y++) {
+        let run = 0;
+        for (let x = x0; x <= x1 + 1; x++) {
+          if (x <= x1 && it._ink(lum((y * W + x) * 4))) run++; else { if (run) { runSum += run; runCount++; } run = 0; }
+        }
+      }
+      it._stroke = runCount ? runSum / runCount / (fs * ratio) : 0;
+      let best = 0, bestY = 0;
+      const uy1 = Math.min(H - 1, Math.ceil((it.yTop + 1.5 * fs) * ratio));
+      for (let y = Math.floor((it.yTop + 0.8 * fs) * ratio); y <= uy1; y++) {
+        let c = 0;
+        for (let x = x0; x <= x1; x++) if (it._ink(lum((y * W + x) * 4))) c++;
+        if (c / Math.max(1, x1 - x0 + 1) > best) { best = c / Math.max(1, x1 - x0 + 1); bestY = y; }
+      }
+      it._ul = it._ink.onDark ? 0 : best; it._ulY = bestY;
+      // an underline is a thin line; the edge of a dark band or a thick border is not (looked at in several columns of the word)
+      if (it._ul >= 0.93) {
+        const th = [];
+        for (let k = 1; k <= 5; k++) {
+          const xc = Math.min(x1, x0 + Math.floor((x1 - x0) * k / 6));
+          let a = bestY, b = bestY;
+          while (a > 0 && it._ink(lum(((a - 1) * W + xc) * 4))) a--;
+          while (b < H - 1 && it._ink(lum(((b + 1) * W + xc) * 4))) b++;
+          th.push(b - a + 1);
+        }
+        th.sort(function (u, v) { return u - v; });
+        if (th[2] > 0.3 * fs * ratio + 2) it._ul = 0;
+      }   // below a dark band lies the light page: that is not an underline
+    });
+    const letters = function (it) { return (String(it.str).match(/[\p{L}\p{N}]/gu) || []).length; };
+    const sizable = cand.filter(function (it) { return letters(it) >= 3 && it._stroke > 0; });
+    if (sizable.length < 10) return;
+    // the usual stroke is taken among the words of the same font size (a heading and its body text share one size)
+    const bySize = sizable.slice().sort(function (x, y) { return x.fontSize - y.fontSize; });
+    const classes = [];
+    bySize.forEach(function (it) {
+      const c = classes[classes.length - 1];
+      if (c && it.fontSize - c.items[c.items.length - 1].fontSize <= 0.06 * it.fontSize) c.items.push(it); else classes.push({ items: [it] });
+    });
+    const median = function (arr) { const v = arr.slice().sort(function (x, y) { return x - y; }); return v[Math.floor((v.length - 1) / 2)]; };
+    const globalUsual = median(sizable.map(function (it) { return it._stroke; }));
+    classes.forEach(function (c) {
+      const u = c.items.length >= 8 ? median(c.items.map(function (it) { return it._stroke; })) : globalUsual;
+      c.items.forEach(function (it) { it._rel = it._stroke / u; });
+    });
+    // group the words into lines
+    const lines = [];
+    cand.slice().sort(function (a, b) { return a.yTop - b.yTop; }).forEach(function (it) {
+      const ln = lines.find(function (l) { return Math.abs(l.yTop - it.yTop) < 0.4 * it.fontSize; });
+      if (ln) ln.items.push(it); else lines.push({ yTop: it.yTop, items: [it] });
+    });
+    lines.forEach(function (ln) {
+      const its = ln.items.slice().sort(function (a, b) { return a.x - b.x; });
+      const sz = its.filter(function (it) { return it._rel > 0; }).map(function (it) { return it._rel; }).sort(function (a, b) { return a - b; });
+      const lineRef = sz.length <= 4 ? sz.reduce(function (x, y) { return x + y; }, 0) / Math.max(1, sz.length) : sz[Math.floor((sz.length - 1) / 2)];
+      const lineBold = sz.length >= 2 && lineRef >= (sz.length <= 4 ? 1.15 : 1.25) && sz.filter(function (v) { return v >= 1.05; }).length >= 0.8 * sz.length;   // nearly every word is thick, not just a bold phrase   // a short line (a heading) needs less proof
+      its.forEach(function (it) { it._isUl = it._ul >= 0.93; });
+      // a table border (the bottom edge of a short cell) crosses the underline zone too: it goes on past both ends of the line, an underline stops with the words
+      if (its.some(function (it) { return it._isUl; })) {
+        const lx0 = Math.floor(Math.min.apply(null, its.map(function (it) { return it.x; })) * ratio);
+        const lx1 = Math.ceil(Math.max.apply(null, its.map(function (it) { return it.x + it.width; })) * ratio);
+        const ulItem = its.find(function (it) { return it._isUl; });
+        const darkAround = function (xa, xb) {
+          let c = 0, n = 0;
+          for (let x = xa; x <= xb; x++) { if (x < 0 || x >= W) continue; n++; if (ulItem._ink(lum((ulItem._ulY * W + x) * 4))) c++; }
+          return n >= 2 && c >= 0.8 * n;
+        };
+        if (darkAround(lx0 - 6, lx0 - 2) && darkAround(lx1 + 2, lx1 + 6)) its.forEach(function (it) { it._isUl = false; });
+      }
+      if (lineBold) its.forEach(function (it) { it.bold = true; });
+      else {
+        // bold words inside a normal line: a run of clearly thick words (one tiny word between two of them joins the run, and a
+        // slightly thick word next to the run too); a single word needs to be much thicker
+        const strong = its.map(function (it) { return it._rel >= 1.3; });
+        const flag = strong.slice();
+        for (let i = 1; i < its.length - 1; i++) if (!strong[i] && strong[i - 1] && strong[i + 1] && (letters(its[i]) <= 3 || its[i]._rel >= 1.1)) flag[i] = true;
+        for (let i = 0; i < its.length;) {
+          if (!flag[i]) { i++; continue; }
+          let j = i; while (j + 1 < its.length && flag[j + 1]) j++;
+          if (j > i) {
+            if (i > 0 && its[i - 1]._rel >= 1.15) its[i - 1].bold = true;
+            if (j + 1 < its.length && its[j + 1]._rel >= 1.15) its[j + 1].bold = true;
+            for (let k = i; k <= j; k++) its[k].bold = true;
+          } else if (its[i]._rel >= 1.5) its[i].bold = true;
+          i = j + 1;
+        }
+      }
+      // a short word between two underlined words (a number, a dash) is underlined with them
+      for (let i = 1; i < its.length - 1; i++) if (!its[i]._isUl && its[i - 1]._isUl && its[i + 1]._isUl && letters(its[i]) <= 3) its[i]._isUl = true;
+      // an underline runs under several words in a row (a single word with a dark baseline stroke is not underlined),
+      // except on a very short line
+      // the line under the words goes on between them: the gap to the next word is dark at the same height
+      const gapDark = function (a, b) {
+        const lo = Math.min(a.x + a.width, b.x + b.width), hi = Math.max(a.x, b.x);   // the space between the two words
+        const gx0 = Math.floor(Math.min(lo, hi) * ratio), gx1 = Math.ceil(Math.max(lo, hi) * ratio);
+        if (gx1 - gx0 < 3) return true;
+        let c = 0;
+        for (let x = gx0; x <= gx1; x++) { const d = (a._ulY * W + Math.min(W - 1, x)) * 4; if (a._ink(lum(d))) c++; }
+        return c / (gx1 - gx0 + 1) >= 0.7;
+      };
+      for (let i = 0; i < its.length;) {
+        if (!its[i]._isUl) { i++; continue; }
+        let j = i; while (j + 1 < its.length && its[j + 1]._isUl && gapDark(its[j], its[j + 1])) j++;
+        if (j > i || its.length <= 2) {
+          // the first / last word of an underlined run is often cut short by its own end strokes: it joins when the line reaches it
+          while (j > i && j + 1 < its.length && its[j + 1]._ul >= 0.75 && !its[j + 1]._isUl && gapDark(its[j], its[j + 1])) { j++; }
+          let i0 = i; while (j > i0 && i0 > 0 && its[i0 - 1]._ul >= 0.75 && !its[i0 - 1]._isUl && gapDark(its[i0 - 1], its[i0])) i0--;
+          for (let k = i0; k <= j; k++) its[k].underline = true;
+        }
+        i = j + 1;
+      }
+    });
+  }
+
+  // Thin dark rules (table borders) in the picture of an image-only page. A rule is a long, thin run of dark pixels:
+  // horizontal runs are joined with the same run in the next rows, vertical runs the same way (a corner does not
+  // join a horizontal and a vertical rule, because each direction is searched on its own). Result: 1-unit thin rects,
+  // like the lines a digital PDF draws.
+  function rasterLinesForPage(img, W, H, ratio, textItems) {
+    let minLen = 14 * ratio; const maxThick = 4 * ratio + 1;
+    // a page that is mostly a colourful picture (a cover, a photo) has no table rules: its edges are not borders
+    (function () {
+      let colourful = 0, seen = 0;
+      for (let p = 0; p < W * H; p += 7) { const d = p * 4, mx = Math.max(img[d], img[d + 1], img[d + 2]), mn = Math.min(img[d], img[d + 1], img[d + 2]); seen++; if (mx - mn > 50) colourful++; }
+      if (colourful > 0.12 * seen) minLen = Infinity;
+    })();
+    const dark = new Uint8Array(W * H);
+    for (let p = 0; p < W * H; p++) { const d = p * 4; dark[p] = ((img[d] + img[d + 1] + img[d + 2]) / 3 < 228) ? 1 : 0; }
+    // the written words are not part of any rule: their pixels are taken out first (a letter stem is not a border)
+    (textItems || []).forEach(function (it) {
+      if (!(it.width > 0)) return;
+      const x0 = Math.max(0, Math.floor((it.x - 1) * ratio)), x1 = Math.min(W - 1, Math.ceil((it.x + it.width + 1) * ratio));
+      const y0 = Math.max(0, Math.floor((it.yTop - 0.1 * it.fontSize) * ratio)), y1 = Math.min(H - 1, Math.ceil((it.yTop + 1.15 * it.fontSize) * ratio));
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) dark[y * W + x] = 0;
+    });
+    // a pixel belongs to a horizontal rule only when the dark stretch across it (up/down) is thin, and to a vertical rule only
+    // when the dark stretch sideways is thin: this keeps a rule apart from the bands and from the rules crossing it
+    const darkH = new Uint8Array(W * H), darkV = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      let x = 0;
+      while (x < W) {
+        if (!dark[y * W + x]) { x++; continue; }
+        let e = x; while (e + 1 < W && dark[y * W + e + 1]) e++;
+        if (e - x + 1 <= maxThick) for (let k = x; k <= e; k++) darkV[y * W + k] = 1;
+        x = e + 1;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      let y = 0;
+      while (y < H) {
+        if (!dark[y * W + x]) { y++; continue; }
+        let e = y; while (e + 1 < H && dark[(e + 1) * W + x]) e++;
+        if (e - y + 1 <= maxThick) for (let k = y; k <= e; k++) darkH[k * W + x] = 1;
+        y = e + 1;
+      }
+    }
+    const out = [];
+    function colorAt(x, y) { const d = (y * W + x) * 4; return [img[d], img[d + 1], img[d + 2]].map(function (v) { return v.toString(16).padStart(2, '0'); }).join('').toUpperCase(); }
+    function scan(horizontal) {
+      const nMain = horizontal ? H : W, nAcross = horizontal ? W : H;
+      const mk = horizontal ? darkH : darkV;
+      const at = function (m, a) { return horizontal ? mk[m * W + a] : mk[a * W + m]; };
+      let open = [];                                   // runs continued from the previous row/column
+      const done = [];
+      for (let m = 0; m <= nMain; m++) {
+        const runs = [];
+        if (m < nMain) {
+          let a = 0;
+          while (a < nAcross) {
+            if (at(m, a)) { let e = a; while (e + 1 < nAcross && at(m, e + 1)) e++; if (e - a + 1 >= minLen) runs.push([a, e]); a = e + 1; } else a++;
+          }
+        }
+        const next = [];
+        runs.forEach(function (r) {
+          const prev = open.find(function (o) { const ov = Math.min(o.a1, r[1]) - Math.max(o.a0, r[0]); return ov >= 0.8 * Math.min(o.a1 - o.a0, r[1] - r[0]) ; });
+          if (prev) { prev.m1 = m; prev.a0 = Math.min(prev.a0, r[0]); prev.a1 = Math.max(prev.a1, r[1]); next.push(prev); }
+          else next.push({ m0: m, m1: m, a0: r[0], a1: r[1] });
+        });
+        open.forEach(function (o) { if (next.indexOf(o) < 0) done.push(o); });
+        open = next;
+      }
+      done.forEach(function (o) {
+        const thick = o.m1 - o.m0 + 1;
+        if (thick > maxThick) return;
+        const mid = Math.round((o.m0 + o.m1) / 2), len = o.a1 - o.a0 + 1;
+        // a rule has LIGHTER ground on both of its sides; the edge of a filled band, or a gap between two words inside a
+        // dark band, does not
+        const lumP = function (m, a) { const d = (horizontal ? m * W + a : a * W + m) * 4; return (img[d] + img[d + 1] + img[d + 2]) / 3; };
+        let lineLum = 0, cnt = 0, lightA = 0, lightB = 0, tot = 0;
+        const gapPx = Math.max(3, Math.round(1.5 * ratio));
+        let lineSq = 0;
+        for (let a = o.a0; a <= o.a1; a += 2) { const lv = lumP(mid, a); lineLum += lv; lineSq += lv * lv; cnt++; }
+        lineLum /= Math.max(1, cnt);
+        // a rule has one even colour along its length (the edges of an illustration or a photo do not)
+        if (Math.sqrt(Math.max(0, lineSq / Math.max(1, cnt) - lineLum * lineLum)) > 14) return;
+        for (let a = o.a0; a <= o.a1; a += 2) {
+          const m1 = o.m0 - gapPx, m2 = o.m1 + gapPx;
+          if (m1 < 0 || m2 >= nMain) continue;
+          tot++; if (lumP(m1, a) > Math.max(lineLum + 14, 215)) lightA++; if (lumP(m2, a) > Math.max(lineLum + 14, 215)) lightB++;
+        }
+        if (tot === 0 || lightA < 0.8 * tot || lightB < 0.8 * tot) return;
+        if (horizontal) out.push({ x: o.a0 / ratio, yTop: mid / ratio, w: len / ratio, h: 1, color: colorAt(Math.round((o.a0 + o.a1) / 2), mid) });
+        else out.push({ x: mid / ratio, yTop: o.a0 / ratio, w: 1, h: len / ratio, color: colorAt(mid, Math.round((o.a0 + o.a1) / 2)) });
+      });
+    }
+    scan(true); scan(false);
+    return out;
+  }
+
+  function rasterRectsForPage(img, W, H, ratio, textItems) {
+    // img = RGBA pixels of the page at (detection scale x ratio); result coordinates are in detection scale
+    const N = W * H, seen = new Uint8Array(N), queue = new Int32Array(N);
+    const out = [];
+    function near(i, r0, g0, b0) {
+      const d = i * 4, dr = img[d] - r0, dg = img[d + 1] - g0, db = img[d + 2] - b0;
+      return dr * dr + dg * dg + db * db <= 8 * 8;
+    }
+    for (let p0 = 0; p0 < N; p0++) {
+      if (seen[p0]) continue;
+      const d0 = p0 * 4, r0 = img[d0], g0 = img[d0 + 1], b0 = img[d0 + 2];
+      if (r0 > 238 && g0 > 238 && b0 > 238) { seen[p0] = 1; continue; }   // white-ish paper
+      // grow a region of (nearly) the seed colour
+      let qh = 0, qt = 0; queue[qt++] = p0; seen[p0] = 1;
+      let minx = W, maxx = 0, miny = H, maxy = 0, area = 0;
+      while (qh < qt) {
+        const p = queue[qh++], x = p % W, y = (p - x) / W;
+        area++; if (x < minx) minx = x; if (x > maxx) maxx = x; if (y < miny) miny = y; if (y > maxy) maxy = y;
+        if (x > 0 && !seen[p - 1] && near(p - 1, r0, g0, b0)) { seen[p - 1] = 1; queue[qt++] = p - 1; }
+        if (x < W - 1 && !seen[p + 1] && near(p + 1, r0, g0, b0)) { seen[p + 1] = 1; queue[qt++] = p + 1; }
+        if (y > 0 && !seen[p - W] && near(p - W, r0, g0, b0)) { seen[p - W] = 1; queue[qt++] = p - W; }
+        if (y < H - 1 && !seen[p + W] && near(p + W, r0, g0, b0)) { seen[p + W] = 1; queue[qt++] = p + W; }
+      }
+      // Thin lines of the next cell (the borders of a row below) can hang on to the region and stretch its box: edge rows and
+      // columns that are hardly filled with the region's colour are cut off again.
+      if ((maxx - minx + 1) > 12 * ratio && (maxy - miny + 1) > 12 * ratio) {
+        const rowN = new Int32Array(maxy - miny + 1), colN = new Int32Array(maxx - minx + 1);
+        for (let q = 0; q < qt; q++) { const p = queue[q], x = p % W, y = (p - x) / W; rowN[y - miny]++; colN[x - minx]++; }
+        const wFull = maxx - minx + 1, hFull = maxy - miny + 1;
+        let t0 = 0, t1 = hFull - 1, l0 = 0, l1 = wFull - 1;
+        while (t0 < t1 && rowN[t0] < 0.25 * wFull) t0++;
+        while (t1 > t0 && rowN[t1] < 0.25 * wFull) t1--;
+        while (l0 < l1 && colN[l0] < 0.25 * hFull) l0++;
+        while (l1 > l0 && colN[l1] < 0.25 * hFull) l1--;
+        miny += t0; maxy = miny - t0 + t1; minx += l0; maxx = minx - l0 + l1;
+      }
+      const bw = maxx - minx + 1, bh = maxy - miny + 1, fill = area / (bw * bh);
+      const w = bw / ratio, h = bh / ratio;                      // detection-scale size
+      const thin = Math.min(w, h) <= 5;
+      const ok = thin ? (Math.max(w, h) >= 90 && fill >= 0.6) : (w >= 12 && h >= 8 && fill >= 0.55);
+      if (!ok) continue;
+      if (bw * bh >= 0.9 * N) continue;                          // the page itself
+      out.push({ x: minx / ratio, yTop: miny / ratio, w: w, h: h, color: [r0, g0, b0].map(function (v) { return v.toString(16).padStart(2, '0'); }).join('').toUpperCase() });
+    }
+    // A row of neighbouring cells with the same fill is grown into ONE region when the gap between the cells is
+    // only a faint, blurred (JPEG) light line. Look inside every big region for a column / row whose typical
+    // (median) brightness is clearly lighter than the rest of the region and split the region there.
+    function lum(i) { const d = i * 4; return (img[d] + img[d + 1] + img[d + 2]) / 3; }
+    // pixels of written words are left out when a faint dividing line is searched for (a line of text is not a divider)
+    const textMask = new Uint8Array(W * H);
+    (textItems || []).forEach(function (it) {
+      if (!(it.width > 0)) return;
+      const x0 = Math.max(0, Math.floor((it.x - 1) * ratio)), x1 = Math.min(W - 1, Math.ceil((it.x + it.width + 1) * ratio));
+      const y0 = Math.max(0, Math.floor((it.yTop - 0.1 * it.fontSize) * ratio)), y1 = Math.min(H - 1, Math.ceil((it.yTop + 1.15 * it.fontSize) * ratio));
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) textMask[y * W + x] = 1;
+    });
+    function splitAt(r) {
+      const x0 = Math.round(r.x * ratio), y0 = Math.round(r.yTop * ratio), x1 = Math.min(W, Math.round((r.x + r.w) * ratio)), y1 = Math.min(H, Math.round((r.yTop + r.h) * ratio));
+      const med = function (a) { const t = a.slice().sort(function (p, q) { return p - q; }); return t[t.length >> 1]; };
+      const cuts = function (len, at) {
+        const prof = []; for (let k = 0; k < len; k++) prof.push(at(k));
+        const known = prof.filter(function (v) { return v !== null; });
+        if (known.length < 8) return [];
+        const base = med(known), lines = []; let k = 0;
+        for (let q = 0; q < len; q++) if (prof[q] === null) prof[q] = base;
+        while (k < len) {
+          if (Math.abs(prof[k] - base) >= 2) { let e = k; while (e + 1 < len && Math.abs(prof[e + 1] - base) >= 2) e++; if (e - k + 1 <= 6 && k >= 6 && e <= len - 7) lines.push([k, e]); k = e + 1; } else k++;
+        }
+        return lines;
+      };
+      const cols = cuts(x1 - x0, function (k) { const v = []; for (let y = y0; y < y1; y++) if (!textMask[y * W + x0 + k]) v.push(lum(y * W + x0 + k)); return v.length >= 3 ? med(v) : null; });
+      const rows = cuts(y1 - y0, function (k) { const v = []; for (let x = x0; x < x1; x++) if (!textMask[(y0 + k) * W + x]) v.push(lum((y0 + k) * W + x)); return v.length >= 3 ? med(v) : null; });
+      if (!cols.length && !rows.length) return [r];
+      const parts = [];
+      const xEdges = []; let cur = 0; cols.forEach(function (c) { xEdges.push([cur, c[0] - 1]); cur = c[1] + 1; }); xEdges.push([cur, x1 - x0 - 1]);
+      const yEdges = []; cur = 0; rows.forEach(function (c) { yEdges.push([cur, c[0] - 1]); cur = c[1] + 1; }); yEdges.push([cur, y1 - y0 - 1]);
+      yEdges.forEach(function (ye) { xEdges.forEach(function (xe) {
+        const w = (xe[1] - xe[0] + 1) / ratio, h = (ye[1] - ye[0] + 1) / ratio;
+        if (w >= 12 && h >= 8) parts.push({ x: (x0 + xe[0]) / ratio, yTop: (y0 + ye[0]) / ratio, w: w, h: h, color: r.color });
+      }); });
+      return parts.length ? parts : [r];
+    }
+    const split = [];
+    out.forEach(function (r) { if (Math.min(r.w, r.h) > 5) Array.prototype.push.apply(split, splitAt(r)); else split.push(r); });
+    out.length = 0; Array.prototype.push.apply(out, split);
+    // Thin lines hugging the edge of a bigger filled region are the anti-aliased edge of that region
+    // (a blend of the two colours), not real rules: drop them so they do not glue all regions together.
+    const big = out.filter(function (r) { return Math.min(r.w, r.h) > 5; });
+    return out.filter(function (t) {
+      if (Math.min(t.w, t.h) > 5) return true;
+      const horiz = t.w >= t.h;
+      return !big.some(function (b) {
+        if (horiz) {
+          const ov = Math.min(t.x + t.w, b.x + b.w) - Math.max(t.x, b.x);
+          return ov >= 0.7 * t.w && t.yTop >= b.yTop - 2.5 && t.yTop + t.h <= b.yTop + b.h + 2.5 &&
+            (Math.abs(t.yTop - b.yTop) <= 2.5 || Math.abs(t.yTop + t.h - (b.yTop + b.h)) <= 2.5);
+        }
+        const ov = Math.min(t.yTop + t.h, b.yTop + b.h) - Math.max(t.yTop, b.yTop);
+        return ov >= 0.7 * t.h && t.x >= b.x - 2.5 && t.x + t.w <= b.x + b.w + 2.5 &&
+          (Math.abs(t.x - b.x) <= 2.5 || Math.abs(t.x + t.w - (b.x + b.w)) <= 2.5);
+      });
+    });
+  }
+
+  // ---------------- page selection ("1-5", "1,2", "1-3,7") ----------------
+  function parsePageSelection(str, numPages) {
+    const out = [];
+    String(str || '').split(',').forEach(function (tok) {
+      tok = tok.trim(); if (!tok) return;
+      const m = tok.match(/^(\d+)\s*(?:-\s*(\d+))?$/);
+      if (!m) throw new Error('Page selection "' + tok + '" is not valid. Use e.g. 1-5 or 1,2 or 1-3,7.');
+      const a = parseInt(m[1], 10), b = m[2] ? parseInt(m[2], 10) : a;
+      if (a < 1 || b < a || b > numPages) throw new Error('Page selection "' + tok + '" is outside this file (it has ' + numPages + ' page(s)).');
+      for (let p = a; p <= b; p++) if (out.indexOf(p) === -1) out.push(p);
+    });
+    if (!out.length) throw new Error('Select at least one page.');
+    return out.sort(function (x, y) { return x - y; });
+  }
+  async function subsetPdf(buf, pages) {
+    const src = await PDFLib.PDFDocument.load(buf);
+    // a file that was saved with incremental updates can hold objects with generation number > 0 (e.g. the catalog as "7 1"):
+    // pdf-lib writes every generation as 0, which breaks the file, so such a file is always rebuilt (copied into a new document)
+    let oddGeneration = false;
+    src.context.enumerateIndirectObjects().forEach(function (e) { if (e[0].generationNumber) oddGeneration = true; });
+    if (!oddGeneration && pages.length === src.getPageCount() && pages.every(function (p, i) { return p === i + 1; })) return null;   // all pages: keep the file as is
+    const dst = await PDFLib.PDFDocument.create();
+    const copied = await dst.copyPages(src, pages.map(function (p) { return p - 1; }));
+    copied.forEach(function (p) { dst.addPage(p); });
+    const bytes = await dst.save();
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  }
+
+  // ---------------- rotated pages ----------------
+  // A page with /Rotate 90/180/270 is shown turned, but its content is stored upright. Everything after this step
+  // (detection, cover boxes, translated text) works on the page as it is SHOWN, so each such page is rebuilt with the
+  // turn baked into its content (matrix wrapped around the page content), the page size swapped for 90/270 and
+  // /Rotate set to 0. Annotation rectangles are turned the same way. Returns null when no page is rotated.
+  // A PDF that was edited and saved again by appending (an incremental update) can hold two versions of an object under the same
+  // number with different generation numbers (for example the catalog as 10 0 and 10 1). The file written from it then points at
+  // "10 1" while its cross-reference table only knows "10", and strict readers reject it or show one page. When a loaded document
+  // has such objects its pages are copied into a fresh document (all numbers start again at generation 0) before it is saved.
+  async function saveClean(doc) {
+    let hasGen = false;
+    doc.context.enumerateIndirectObjects().forEach(function (pair) { if (pair[0].generationNumber > 0) hasGen = true; });
+    if (!hasGen) return await doc.save({ useObjectStreams: false });
+    const fresh = await PDFLib.PDFDocument.create();
+    const copied = await fresh.copyPages(doc, doc.getPageIndices());
+    copied.forEach(function (pg) { fresh.addPage(pg); });
+    log('The PDF holds objects with generation numbers (an edited file) - pages were copied into a clean document before saving.');
+    return await fresh.save({ useObjectStreams: false });
+  }
+
+  async function normalizePageRotation(buf) {
+    const doc = await PDFLib.PDFDocument.load(buf);
+    const pages = doc.getPages();
+    // angle (clockwise, multiple of 90) at which most of the text is SHOWN on each page, measured with pdf.js
+    // (its viewport already includes /Rotate). Text shown turned by theta is turned back by theta.
+    const shown = [];
+    const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    for (let i = 1; i <= jsDoc.numPages; i++) {
+      const jp = await jsDoc.getPage(i);
+      const vp = jp.getViewport({ scale: 1 });
+      const tc = await jp.getTextContent();
+      const w = { 0: 0, 90: 0, 180: 0, 270: 0 };
+      tc.items.forEach(function (it) {
+        const n = String(it.str || '').trim().length; if (n < 2) return;
+        const m = pdfjsLib.Util.transform(vp.transform, it.transform);
+        if (m[0] * m[3] - m[1] * m[2] >= 0) return;   // (the viewport flips y, so real text has a negative determinant here) a mirrored matrix (e.g. an OCR layer writing right-to-left words with a negative x scale) is not a turned page
+        let a = Math.atan2(m[1], m[0]) * 180 / Math.PI; a = ((a % 360) + 360) % 360;
+        const q = Math.round(a / 90) * 90;
+        if (Math.abs(a - q) > 15) return;          // skewed / arbitrary angle: not counted
+        w[q % 360] += n;
+      });
+      let best = 0; [90, 180, 270].forEach(function (q) { if (w[q] > w[best]) best = q; });
+      shown.push(w[best] > 0 ? best : 0);
+    }
+    let changed = 0;
+    pages.forEach(function (page, pi) {
+      const ang = ((((page.getRotation().angle - shown[pi]) % 360) + 360) % 360);
+      if (!ang && !page.getRotation().angle) return;
+      if (!ang) { page.node.set(PDFLib.PDFName.of('Rotate'), PDFLib.PDFNumber.of(0)); changed++; return; }
+      const mb = page.getMediaBox();
+      const x0 = mb.x, y0 = mb.y, W = mb.width, H = mb.height;
+      let m, nw, nh;
+      if (ang === 90) { m = [0, -1, 1, 0, 0, W]; nw = H; nh = W; }
+      else if (ang === 180) { m = [-1, 0, 0, -1, W, H]; nw = W; nh = H; }
+      else if (ang === 270) { m = [0, 1, -1, 0, H, 0]; nw = H; nh = W; }
+      else return;
+      // move the media-box origin to (0,0) first, then turn
+      const e = m[4] - m[0] * x0 - m[2] * y0, f = m[5] - m[1] * x0 - m[3] * y0;
+      const cm = [m[0], m[1], m[2], m[3], e, f];
+      const ctx = doc.context;
+      const pre = ctx.register(ctx.stream('q ' + cm.map(function (v) { return Number(v.toFixed(6)); }).join(' ') + ' cm\n'));
+      const post = ctx.register(ctx.stream('\nQ'));
+      const contents = page.node.Contents();
+      const list = [pre];
+      if (contents instanceof PDFLib.PDFArray) { for (let i = 0; i < contents.size(); i++) list.push(contents.get(i)); }
+      else if (contents) { list.push(page.node.get(PDFLib.PDFName.of('Contents'))); }
+      list.push(post);
+      page.node.set(PDFLib.PDFName.of('Contents'), ctx.obj(list));
+      // annotations: turn the rectangle
+      const annots = page.node.lookup(PDFLib.PDFName.of('Annots'));
+      if (annots && annots.size) {
+        for (let i = 0; i < annots.size(); i++) {
+          const a = annots.lookup(i);
+          if (!a || !a.lookup) continue;
+          const r = a.lookup(PDFLib.PDFName.of('Rect'));
+          if (!r || r.size() < 4) continue;
+          const xs = [r.lookup(0).asNumber(), r.lookup(2).asNumber()], ys = [r.lookup(1).asNumber(), r.lookup(3).asNumber()];
+          const pts = [[xs[0], ys[0]], [xs[1], ys[1]]].map(function (p) { return [cm[0] * p[0] + cm[2] * p[1] + cm[4], cm[1] * p[0] + cm[3] * p[1] + cm[5]]; });
+          a.set(PDFLib.PDFName.of('Rect'), ctx.obj([Math.min(pts[0][0], pts[1][0]), Math.min(pts[0][1], pts[1][1]), Math.max(pts[0][0], pts[1][0]), Math.max(pts[0][1], pts[1][1])]));
+        }
+      }
+      page.node.set(PDFLib.PDFName.of('MediaBox'), ctx.obj([0, 0, nw, nh]));
+      page.node.delete(PDFLib.PDFName.of('CropBox')); page.node.delete(PDFLib.PDFName.of('TrimBox')); page.node.delete(PDFLib.PDFName.of('BleedBox')); page.node.delete(PDFLib.PDFName.of('ArtBox'));
+      page.node.set(PDFLib.PDFName.of('Rotate'), PDFLib.PDFNumber.of(0));
+      changed++;
+    });
+    if (!changed) return null;
+    const bytes = await saveClean(doc);
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  }
+
+  // ---------------- "convert every page to an image first" ----------------
+  async function rasterizePdf(buf, dpi) {
+    const doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    const out = await PDFLib.PDFDocument.create();
+    const scale = (dpi || 150) / 72;
+    for (let pn = 1; pn <= doc.numPages; pn++) {
+      checkStop();
+      const page = await doc.getPage(pn);
+      const base = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: scale });
+      const cv = document.createElement('canvas');
+      cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
+      const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      const jpg = cv.toDataURL('image/jpeg', 0.88).split(',')[1];
+      const bin = atob(jpg), bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const img = await out.embedJpg(bytes);
+      const p = out.addPage([base.width, base.height]);
+      p.drawImage(img, { x: 0, y: 0, width: base.width, height: base.height });
+    }
+    const bytes2 = await out.save();
+    return bytes2.buffer.slice(bytes2.byteOffset, bytes2.byteOffset + bytes2.byteLength);
+  }
+
+  // ---------------- STEP 1 (hybrid): per-page OCR router (Tesseract / Azure) ----------------
+  // digital page            -> no OCR
+  // scanned page            -> Tesseract first; page confidence >= threshold -> keep Tesseract result,
+  //                            below threshold -> that page goes to Azure (all such pages in ONE mini PDF)
+  function checkStop() { if (_abort && _abort.signal && _abort.signal.aborted) throw new Error('Stopped by user.'); }
+
+  async function tesseractOcrPages(buf, pagesList, cfg) {
+    const TS = (typeof Tesseract !== 'undefined') ? Tesseract : null;
+    if (!TS) throw new Error('Tesseract.js is not loaded (the script from the CDN could not be fetched).');
+    const langs = String(cfg.tessLangs || 'eng').trim() || 'eng';
+    log('Tesseract: loading language data (' + langs + ') - first time can take a while...');
+    const worker = await TS.createWorker(langs, 1, Object.assign({}, cfg.tessOptions || {}));
+    const doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    const out = [];
+    try {
+      for (const pn of pagesList) {
+        checkStop();
+        const page = await doc.getPage(pn);
+        const base = page.getViewport({ scale: 1 });
+        let scale = 3;
+        while (scale > 1 && base.width * scale * base.height * scale > 30e6) scale -= 0.5;
+        const vp = page.getViewport({ scale: scale });
+        const cv = document.createElement('canvas');
+        cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        const ret = await worker.recognize(cv.toDataURL('image/png'));
+        const words = [];
+        let sum = 0;
+        // Tesseract word boxes hug the ink (a word without tall letters is shorter, one with descenders reaches
+        // lower), which makes sizes and baselines jump from word to word. All words of one Tesseract line
+        // therefore share the line's top and bottom (the union of its words).
+        const lineOf = new Map();
+        ((ret && ret.data && ret.data.lines) || []).forEach(function (ln) {
+          const ws = (ln.words || []).filter(function (w) { return w && w.bbox && String(w.text || '').trim(); });
+          if (!ws.length) return;
+          const top = Math.min.apply(null, ws.map(function (w) { return w.bbox.y0; }));
+          const bot = Math.max.apply(null, ws.map(function (w) { return w.bbox.y1; }));
+          ws.forEach(function (w) { lineOf.set(w, { y0: top, y1: bot }); });
+        });
+        const allWords = (ret && ret.data && ret.data.words) || [];
+        allWords.forEach(function (w) {
+          const t = String(w.text || '').trim();
+          if (!t || !w.bbox) return;
+          const lv = lineOf.get(w);
+          const x0 = w.bbox.x0 / scale / 72, y0 = (lv ? lv.y0 : w.bbox.y0) / scale / 72, x1 = w.bbox.x1 / scale / 72, y1 = (lv ? lv.y1 : w.bbox.y1) / scale / 72;
+          words.push({ content: t, polygon: [x0, y0, x1, y0, x1, y1, x0, y1] });
+          sum += Number(w.confidence) || 0;
+        });
+        const conf = words.length ? sum / words.length : 0;
+        out.push({ pageNumber: pn, angle: 0, width: base.width / 72, height: base.height / 72, words: words, confidence: conf });
+      }
+    } finally { try { await worker.terminate(); } catch (e) {} }
+    return out;
+  }
+
+  // ---- language detection for Tesseract (asks OpenRouter which languages the scan contains) ----
+  const OCR_LANG_CODES = {
+    eng: 'English', ara: 'Arabic', hin: 'Hindi', urd: 'Urdu', tam: 'Tamil', fra: 'French', spa: 'Spanish', deu: 'German',
+    ita: 'Italian', por: 'Portuguese', rus: 'Russian', chi_sim: 'Chinese (Simplified)', chi_tra: 'Chinese (Traditional)',
+    jpn: 'Japanese', kor: 'Korean', ben: 'Bengali', guj: 'Gujarati', pan: 'Punjabi (Gurmukhi)', mar: 'Marathi', tel: 'Telugu',
+    kan: 'Kannada', mal: 'Malayalam', nep: 'Nepali', tur: 'Turkish', fas: 'Persian (Farsi)', heb: 'Hebrew', tha: 'Thai',
+    vie: 'Vietnamese', nld: 'Dutch', pol: 'Polish', ukr: 'Ukrainian', ell: 'Greek', ind: 'Indonesian'
+  };
+
+  async function detectOcrLanguages(buf, pagesList, cfg) {
+    const doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    // up to 3 scanned pages spread over the document (first, middle, last)
+    const pick = [];
+    [0, Math.floor((pagesList.length - 1) / 2), pagesList.length - 1].forEach(function (i) {
+      if (pagesList[i] != null && pick.indexOf(pagesList[i]) === -1) pick.push(pagesList[i]);
+    });
+    const content = [{ type: 'text', text: 'These are ' + pick.length + ' scanned page(s) of one document. Which languages is the printed or handwritten text written in?' }];
+    for (const pn of pick) {
+      const page = await doc.getPage(pn);
+      const base = page.getViewport({ scale: 1 });
+      const sc = Math.min(2, 1600 / Math.max(base.width, base.height));
+      const vp = page.getViewport({ scale: sc });
+      const cv = document.createElement('canvas');
+      cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
+      const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      content.push({ type: 'image_url', image_url: { url: cv.toDataURL('image/jpeg', 0.75) } });
+    }
+    const list = Object.keys(OCR_LANG_CODES).map(function (k) { return k + ' = ' + OCR_LANG_CODES[k]; }).join('; ');
+    const sys = 'You identify the languages of text in scanned document pages so an OCR engine can be configured. ' +
+      'Reply with ONLY a JSON object {"languages":["code1","code2"]}. Use ONLY codes from this list: ' + list + '. ' +
+      'Include every language that has a meaningful amount of text on the pages (also small text such as headers, footers, stamps), most text first, at most 4. ' +
+      'If a language is not in the list, use the closest listed language that uses the same script.';
+    const resp = await _visionFetch({ model: cfg.model, temperature: 0, max_tokens: 400,
+      reasoning: { effort: 'none' }, response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: sys }, { role: 'user', content: content }] });
+    if (!resp.ok) { let t = ''; try { t = (await resp.text()).slice(0, 200); } catch (e) {} throw new Error('OpenRouter HTTP ' + resp.status + ' ' + t); }
+    const j = await resp.json();
+    let txt = (j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+    if (Array.isArray(txt)) txt = txt.map(function (p) { return p && p.text ? p.text : ''; }).join('');
+    const m = String(txt).match(/\{[\s\S]*\}/);
+    const arr = m ? (JSON.parse(m[0]).languages || []) : [];
+    const codes = [];
+    arr.forEach(function (c) { c = String(c || '').trim().toLowerCase(); if (OCR_LANG_CODES[c] && codes.indexOf(c) === -1) codes.push(c); });
+    if (!codes.length) throw new Error('OpenRouter returned no usable language code: ' + String(txt).slice(0, 120));
+    return codes.slice(0, 4);
+  }
+
+  async function miniPdf(buf, pagesList) {
+    const src = await PDFLib.PDFDocument.load(buf);
+    const dst = await PDFLib.PDFDocument.create();
+    const copied = await dst.copyPages(src, pagesList.map(function (p) { return p - 1; }));
+    copied.forEach(function (p) { dst.addPage(p); });
+    return await dst.save();
+  }
+
+  async function ocrSearchablePdf(buf, cfg) {
+    const sc = await findScannedPages(buf);
+    if (sc.scanned.length === 0) {
+      log('All ' + sc.numPages + ' page(s) already have a text layer - no OCR needed.');
+      return { blob: null, pagesOcred: [], numPages: sc.numPages, engines: {} };
+    }
+    const digital = sc.numPages - sc.scanned.length;
+    log('Pages: ' + sc.numPages + ' total, ' + digital + ' digital (no OCR), ' + sc.scanned.length + ' scanned (' + pagesParam(sc.scanned) + ').');
+    const engines = {};
+    const ocrPages = [];
+    // Azure reads every scanned page (all in one file, nothing to measure beforehand). Tesseract only takes the pages Azure could
+    // not give: when Azure is not set up, or fails after its tries, or leaves a page out of its answer.
+    let missing = sc.scanned.slice();
+    if (cfg.azure) {
+      const azureTries = 3, azureWaits = (cfg.azureWaitsMs || [3000, 8000]);
+      for (let attempt = 1; attempt <= azureTries && missing.length; attempt++) {
+        checkStop();
+        try {
+          log('Sending ' + missing.length + ' page(s) (' + pagesParam(missing) + ') to Azure in one file' + (attempt > 1 ? ' (try ' + attempt + '/' + azureTries + ')' : '') + '...');
+          const mini = await miniPdf(buf, missing);
+          const result = await azureAnalyze(mini.buffer.slice(mini.byteOffset, mini.byteOffset + mini.byteLength), cfg, null);
+          const sent = missing.slice();
+          (result.pages || []).forEach(function (pg) {
+            const orig = sent[(pg.pageNumber || 1) - 1];
+            if (!orig || engines[orig]) return;
+            pg.pageNumber = orig; engines[orig] = 'azure'; ocrPages.push(pg);
+          });
+          missing = sc.scanned.filter(function (n) { return !engines[n]; });
+          if (missing.length) log('Azure gave no result for page(s) ' + pagesParam(missing) + '.', 'warn');
+          break;
+        } catch (e) {
+          if (_abort && _abort.signal && _abort.signal.aborted) throw e;
+          if (e && e.noRetry) { log('Azure OCR is not set up on the server (' + e.message + ') - the scanned pages go to Tesseract.', 'warn'); break; }
+          log('Azure failed: ' + e.message + (attempt < azureTries ? ' - trying again...' : ''), 'warn');
+          if (attempt < azureTries) await _sleep(azureWaits[attempt - 1] != null ? azureWaits[attempt - 1] : 8000);
+        }
+      }
+    } else {
+      log('Azure OCR is switched off - the scanned pages go to Tesseract.', 'warn');
+    }
+    if (missing.length) {
+      checkStop();
+      if (typeof Tesseract === 'undefined') throw new Error('Pages ' + pagesParam(missing) + ' could not be read by Azure and Tesseract.js is not available.');
+      log('Fallback: Tesseract reads page(s) ' + pagesParam(missing) + '.', 'warn');
+      let langs = null;
+      if (cfg.detectLanguages) {
+        try {
+          log('Asking OpenRouter which languages the pages contain...');
+          const codes = await detectOcrLanguages(buf, missing, cfg);
+          langs = codes.join('+');
+          log('Detected language(s): ' + codes.map(function (c) { return OCR_LANG_CODES[c] + ' (' + c + ')'; }).join(', ') + ' -> Tesseract will use "' + langs + '".');
+        } catch (e) {
+          if (_abort && _abort.signal && _abort.signal.aborted) throw e;
+          log('Language detection failed (' + e.message + ') - using the fallback language field instead.', 'warn');
+        }
+      } else {
+        log('Language detection is switched off - using the fallback language for Tesseract.', 'warn');
+      }
+      const tess = await tesseractOcrPages(buf, missing, Object.assign({}, cfg, { tessLangs: langs || cfg.tessLangs }));
+      tess.forEach(function (tp) {
+        log('Page ' + tp.pageNumber + ': Tesseract (fallback), confidence ' + tp.confidence.toFixed(1) + '% (' + tp.words.length + ' words)' + (tp.confidence < 50 ? ' - low, please check this page' : ''), tp.confidence < 50 ? 'warn' : undefined);
+        engines[tp.pageNumber] = 'tesseract (fallback)'; ocrPages.push(tp);
+      });
+    }
+    ocrPages.sort(function (a, b) { return a.pageNumber - b.pageNumber; });
+    log('Writing invisible text layer...');
+    const out = await buildSearchablePdf(buf, { pages: ocrPages });
+    log('Searchable PDF ready: ' + out.words + ' word(s) added. Engines: ' + Object.keys(engines).map(function (k) { return 'p' + k + '=' + engines[k]; }).join(', '));
+    return { blob: out.blob, pagesOcred: sc.scanned, numPages: sc.numPages, words: out.words, engines: engines };
+  }
+
+  // ---------------- STEP 2: detect images / tables / vectors / annotations ----------------
+  async function detectContent(buf) {
+    log('Detecting regions and layout...');
+    const base = await buildBasePdf(buf, { downloadBase: false, boxMode: 'with' });
+    const withBoxBlob = new Blob([await base.pdfDoc.save()], { type: 'application/pdf' });
+    const pageData = base.pageData;
+    const pageNumbers = Array.from(pageData.keys()).sort(function (a, b) { return a - b; });
+    // Marks that repeat on every page of a scanned document (a logo, a letterhead, a stamp seen through the paper) are part of the
+    // picture, not text to translate: a short text box (3 words or fewer) that sits at the same place with the same text on two or
+    // more pages, and a rotated text fragment at the same place on two or more pages, are left as they are.
+    (function dropRepeatedMarks() {
+      const norm = function (t) { return String(t || '').replace(/<[^>]*>/g, '').replace(/[\s\u200B-\u200F\u202A-\u202E]+/g, '').toLowerCase(); };
+      const words = function (t) { return String(t || '').replace(/<[^>]*>/g, '').trim().split(/\s+/).filter(Boolean).length; };
+      const close = function (a, b, tol) { return Math.abs(a - b) <= tol; };
+      const marks = [];   // { page, box, region }
+      pageNumbers.forEach(function (pn) {
+        pageData.get(pn).pageRegions.forEach(function (r) {
+          (r.blue_boxes || []).forEach(function (b) {
+            if (!(b.pic || (r.region_type === 'rotated' && pageData.get(pn).textItems.some(function (it) { return it.pic; })))) return;
+            if (r.region_type === 'rotated') marks.push({ page: pn, b: b, r: r, rot: true });
+            else if (r.region_type === 'green' && words(b.text) <= 4) marks.push({ page: pn, b: b, r: r, rot: false });
+          });
+        });
+      });
+      const drop = new Set();
+      const multiPage = pageNumbers.length >= 2;
+      // a picture box with only one or two letters and no digit (a cut-off stroke of a logo read as text) is noise
+      marks.forEach(function (m) { if (!m.rot && (String(m.b.text).match(/\p{L}/gu) || []).length <= 2 && !/\p{N}/u.test(m.b.text)) drop.add(m.b); });
+      // a small coloured fragment of text (a piece of a coloured logo or stamp) is not body text
+      (function () {
+        marks.forEach(function (m) {
+          if (m.rot) return;
+          const c = String(m.b.color || '000000'), v = [0, 2, 4].map(function (i) { return parseInt(c.substr(i, 2), 16) || 0; });
+          if (Math.max.apply(null, v) - Math.min.apply(null, v) > 30 && words(m.b.text) <= 2 && (String(m.b.text).match(/\p{L}/gu) || []).length <= 12) drop.add(m.b);
+        });
+      })();
+      marks.forEach(function (m) {
+        if (!multiPage) return;
+        const seenElsewhere = marks.some(function (o) {
+          if (o.page === m.page || o.rot !== m.rot) return false;
+          if (m.rot) {
+            const A = m.r.region_box, B = o.r.region_box;
+            return close(A.left, B.left, 8) && close(A.top, B.top, 8) && close(A.w, B.w, 6) && close(A.h, B.h, 6);
+          }
+          return norm(o.b.text) === norm(m.b.text) && norm(m.b.text).length > 0
+            && close(o.b.naturalLeft, m.b.naturalLeft, 6) && close(o.b.yTop, m.b.yTop, 6);
+        });
+        if (seenElsewhere) drop.add(m.b);
+      });
+      if (!drop.size) return;
+      pageNumbers.forEach(function (pn) {
+        const pd = pageData.get(pn);
+        pd.pageRegions.forEach(function (r) { if (r.blue_boxes) r.blue_boxes = r.blue_boxes.filter(function (b) { return !drop.has(b); }); });
+        pd.pageRegions = pd.pageRegions.filter(function (r) { return r.region_type === 'red' || (r.blue_boxes && r.blue_boxes.length > 0); });
+      });
+      log(drop.size + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
+    })();
+    const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    const pages = [];
+    for (const pageNum of pageNumbers) {
+      const pd = pageData.get(pageNum);
+      const page = await jsDoc.getPage(pageNum);
+      const vp = page.getViewport({ scale: 1 });
+      const ops = await page.getOperatorList();
+      const images = await extractPageImagesForDocx(page, 2, vp.height);
+      const vec = extractPageVectorsForDocx(ops, vp.height);
+      let annots = [];
+      try { annots = await page.getAnnotations(); } catch (e) {}
+      const annotTypes = {};
+      annots.forEach(function (a) { annotTypes[a.subtype] = (annotTypes[a.subtype] || 0) + 1; });
+      const red = pd.pageRegions.filter(function (r) { return r.region_type === 'red'; });
+      const green = pd.pageRegions.filter(function (r) { return r.region_type === 'green'; });
+      const annReg = pd.pageRegions.filter(function (r) { return r.region_type === 'annotation'; });
+      const rotReg = pd.pageRegions.filter(function (r) { return r.region_type === 'rotated'; });
+      const textBoxes = pd.pageRegions.reduce(function (n, r) { return n + (r.blue_boxes ? r.blue_boxes.length : 0); }, 0);
+      pages.push({
+        page: pageNum,
+        images: images.map(function (im) { return { x: +im.x.toFixed(1), yTop: +im.yTop.toFixed(1), w: +im.w.toFixed(1), h: +im.h.toFixed(1) }; }),
+        vectorRects: vec.simpleRects.length,
+        vectorComplexPaths: vec.complexPaths.length,
+        annotations: annotTypes,
+        rectTableCellRegions: red.length,
+        textRegions: green.length,
+        annotationTextRegions: annReg.length,
+        rotatedTextLines: rotReg.length,
+        textLines: textBoxes
+      });
+      log('Page ' + pageNum + ': ' + images.length + ' image(s), ' + vec.simpleRects.length + ' rect(s) + ' + vec.complexPaths.length +
+        ' complex path(s), ' + annots.length + ' annotation(s), ' + red.length + ' rect/table-cell region(s), ' + green.length +
+        ' text region(s), ' + (rotReg.length ? rotReg.length + ' rotated text line(s) (' + rotReg.map(function (r) { return r.rot.angle + ' deg'; }).join(', ') + '), ' : '') + textBoxes + ' text line(s).');
+    }
+    return { pageData: pageData, pageNumbers: pageNumbers, fontForChar: base.fontForChar, withBoxBlob: withBoxBlob, pages: pages };
+  }
+
+  // ---------------- STEP 3: translate (project's agent flow) + write translated PDF ----------------
+  function hexRgb(hex) {
+    const h = String(hex || '000000').replace('#', '').padStart(6, '0');
+    return PDFLib.rgb(parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255);
+  }
+
+  // Most common colour in a thin band just OUTSIDE the box (= the background
+  // the original text sat on). Rect is in points, top-left origin.
+  function sampleBackground(img, scale, x, yTop, w, h) {
+    const counts = new Map();
+    const W = img.width, H = img.height, d = img.data;
+    function add(px, py) {
+      if (px < 0 || py < 0 || px >= W || py >= H) return;
+      const i = (py * W + px) * 4;
+      const key = (d[i] >> 3) + ',' + (d[i + 1] >> 3) + ',' + (d[i + 2] >> 3);
+      const e = counts.get(key);
+      if (e) { e.n++; e.r += d[i]; e.g += d[i + 1]; e.b += d[i + 2]; } else counts.set(key, { n: 1, r: d[i], g: d[i + 1], b: d[i + 2] });
+    }
+    const x0 = Math.floor(x * scale) - 2, x1 = Math.ceil((x + w) * scale) + 2;
+    const y0 = Math.floor(yTop * scale) - 2, y1 = Math.ceil((yTop + h) * scale) + 2;
+    for (let px = x0; px <= x1; px++) { add(px, y0); add(px, y0 + 1); add(px, y1); add(px, y1 - 1); }
+    for (let py = y0; py <= y1; py++) { add(x0, py); add(x0 + 1, py); add(x1, py); add(x1 - 1, py); }
+    if (counts.size === 0) return PDFLib.rgb(1, 1, 1);
+    let best = null;
+    counts.forEach(function (e) { if (!best || e.n > best.n) best = e; });
+    // A box that sits tight in its cell has the cell's dark border lines on two sides of the sampled ring: if the commonest colour is dark
+    // but a light colour is nearly as common (the real cell background on the other two sides), the light one is the background.
+    const lumOf = function (e) { return (0.299 * e.r + 0.587 * e.g + 0.114 * e.b) / e.n; };
+    if (lumOf(best) < 110) {
+      let light = null;
+      counts.forEach(function (e) { if (lumOf(e) > 180 && (!light || e.n > light.n)) light = e; });
+      // the dark colour is counted as a whole (its shades fall in several bins): a dark band whose edge ring touches the white page on
+      // one side is still a dark band; only about as much light as dark means the dark is a pair of border lines
+      let darkAll = 0; counts.forEach(function (e) { if (lumOf(e) < 150) darkAll += e.n; });
+      if (light && light.n >= 0.7 * Math.max(best.n, darkAll)) best = light;
+    }
+    return PDFLib.rgb(best.r / best.n / 255, best.g / best.n / 255, best.b / best.n / 255);
+  }
+
+  const RTL_LETTER_RE = /[֐-׿؀-ۿݐ-ݿࢠ-ࣿיִ-﷿ﹰ-﻿]/;
+  const RTL_DIGIT_RE = /[٠-٩۰-۹]/;
+  const MIRROR_PAIRS = { '(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{', '<': '>', '>': '<', '«': '»', '»': '«' };
+
+  // One line of a right-to-left paragraph, in the order it is drawn from left to right: the runs of the line
+  // are reversed, text of the paragraph's own direction (Arabic / Hebrew letters and the spaces between them)
+  // is one run, numbers and Latin words are runs of their own that keep their order. (The font itself
+  // reverses and joins the letters inside one drawn run.)
+  function visualSegments(lineChars, fonts, isRtl, splitAtSpaces) {
+    const n = lineChars.length;
+    const cls = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const ch = lineChars[i].ch;
+      if (RTL_DIGIT_RE.test(ch) || /[0-9]/.test(ch)) cls[i] = 'N';
+      else if (RTL_LETTER_RE.test(ch)) cls[i] = 'R';
+      else if (/\p{M}/u.test(ch)) cls[i] = i > 0 ? cls[i - 1] : 'L';
+      else if (/\p{L}/u.test(ch)) cls[i] = 'L';
+      else cls[i] = 'W';
+    }
+    const dir = new Array(n);
+    for (let i = 0; i < n; i++) {
+      if (cls[i] === 'R') dir[i] = 'R';
+      else if (cls[i] === 'L' || cls[i] === 'N') dir[i] = 'L';
+    }
+    for (let i = 0; i < n;) {
+      if (cls[i] !== 'W') { i++; continue; }
+      let j = i; while (j < n && cls[j] === 'W') j++;
+      const prev = i > 0 ? cls[i - 1] : null, next = j < n ? cls[j] : null;
+      const between = prev && next && prev !== 'R' && next !== 'R';
+      for (let k = i; k < j; k++) dir[k] = (isRtl ? (between ? 'L' : 'R') : (prev === 'R' && next === 'R' ? 'R' : 'L'));
+      i = j;
+    }
+    // runs
+    const runs = [];
+    for (let i = 0; i < n; i++) {
+      const last = runs[runs.length - 1];
+      if (last && last.dir === dir[i]) last.idx.push(i); else runs.push({ dir: dir[i], idx: [i] });
+    }
+    const out = [];
+    runs.forEach(function (run) {
+      const items = run.idx.map(function (i) {
+        const rc = lineChars[i];
+        let f = fonts.fontFor(rc.ch, rc.bold, rc.italic), ch = rc.ch;
+        if (run.dir === 'R') {
+          if (cls[i] === 'W') {
+            // a space or punctuation mark inside right-to-left text is written with the font of its neighbour letter
+            let k = i - 1; while (k >= run.idx[0] && cls[k] !== 'R') k--;
+            if (k < run.idx[0]) { k = i + 1; while (k <= run.idx[run.idx.length - 1] && cls[k] !== 'R') k++; }
+            if (k >= run.idx[0] && k <= run.idx[run.idx.length - 1]) f = fonts.fontFor(lineChars[k].ch, rc.bold, rc.italic);
+            if (MIRROR_PAIRS[ch]) ch = MIRROR_PAIRS[ch];
+          }
+        }
+        return { ch: fonts.drawable(f, ch), font: f, color: rc.color, u: !!rc.underline, isSp: rc.ch === ' ' };
+      });
+      const segs = [];
+      items.forEach(function (it) {
+        const last = segs[segs.length - 1];
+        if (last && last.font === it.font && last.color === it.color && last.u === it.u && (!splitAtSpaces || last.sp === it.isSp)) last.text += it.ch;
+        else segs.push({ text: it.ch, font: it.font, color: it.color, u: it.u, sp: splitAtSpaces && it.isSp, dir: run.dir });
+      });
+      segs.forEach(function (s) {
+        // the font reverses any run of right-to-left script, digits of that script included: turn those back
+        if (s.dir === 'L' && fonts.isShaped(s.font) && (RTL_LETTER_RE.test(s.text) || RTL_DIGIT_RE.test(s.text))) s.text = Array.from(s.text).reverse().join('');
+      });
+      if (run.dir === 'R' && isRtl) segs.reverse();
+      out.push(segs);
+    });
+    if (isRtl) out.reverse();
+    return Array.prototype.concat.apply([], out);
+  }
+
+  // Draws one text run glyph by glyph with the positions the font's layout gives (mark and cursive attachment),
+  // which pdf-lib's drawText does not apply. Falls back to drawText when the font has no layout engine.
+  function drawRun(page, fonts, text, x, y, size, color, font) {
+    const fk = fonts.glyphFont(font);
+    if (fk) {
+      try {
+        const run = fk.layout(text);
+        const P = PDFLib, k = size / fk.unitsPerEm;
+        page.setFont(font);
+        const key = page.fontKey;
+        const ops = [P.pushGraphicsState(), P.setFillingColor(color)];
+        let cx = x;
+        for (let i = 0; i < run.glyphs.length; i++) {
+          const pos = run.positions[i];
+          ops.push(P.beginText(), P.setFontAndSize(key, size),
+            P.setTextMatrix(1, 0, 0, 1, cx + pos.xOffset * k, y + pos.yOffset * k),
+            P.showText(P.PDFHexString.of(run.glyphs[i].id.toString(16).padStart(4, '0'))), P.endText());
+          cx += pos.xAdvance * k;
+        }
+        ops.push(P.popGraphicsState());
+        page.pushOperators.apply(page, ops);
+        return;
+      } catch (e) { /* fall through */ }
+    }
+    page.drawText(text, { x: x, y: y, size: size, font: font, color: color });
+  }
+
+  function drawPlacement(page, ph, p, fonts) {
+    const fs = p.fontSize, lh = fs * 1.2;
+    const isRtl = p.direction === 'rtl';
+    const rich = richCharsFromTranslatedParagraphs([p.spans]);
+    function measureRc(rc) { const f = fonts.fontFor(rc.ch, rc.bold, rc.italic); return f.widthOfTextAtSize(fonts.drawable(f, rc.ch), fs); }
+    const ind = isRtl ? 0 : (p.indentLeftPt || 0);
+    const availW = Math.max(4, p.w - ind);
+    const lines = wrapLogicalStringRich(rich, measureRc, p.noWrap ? 1e9 : availW);
+    function segWidth(s) {
+      if (fonts.isShaped(s.font)) return s.font.widthOfTextAtSize(s.text, fs);
+      let w0 = 0; Array.from(s.text).forEach(function (ch) { w0 += s.font.widthOfTextAtSize(ch, fs); });
+      return w0;
+    }
+    lines.forEach(function (lineChars, li) {
+      if (!lineChars.length) return;
+      // lines in a shaped script, and every line of a right-to-left paragraph, are laid out run by run
+      const runWise = isRtl || lineChars.some(function (rc) { return fonts.isShaped(fonts.fontFor(rc.ch, rc.bold, rc.italic)); });
+      let segs = null, width = 0;
+      if (runWise) {
+        segs = visualSegments(lineChars, fonts, isRtl, false);
+        segs.forEach(function (s) { width += segWidth(s); });
+      } else {
+        lineChars.forEach(function (rc) { width += measureRc(rc); });
+      }
+      const firstOff = (!isRtl && li === 0) ? (p.firstLineOffsetPt || 0) : 0;
+      let x0, gap = 0;
+      if (p.align === 'right') x0 = p.x + p.w - width;
+      else if (p.align === 'center') x0 = p.x + (p.w - width) / 2;
+      else {
+        x0 = p.x + ind + firstOff;
+        if (p.align === 'both' && li < lines.length - 1) {
+          const spaces = lineChars.filter(function (rc) { return rc.ch === ' '; }).length;
+          const extra = (p.w - ind - firstOff) - width;
+          if (spaces > 0 && extra > 0 && (!runWise || extra / spaces <= fs)) gap = extra / spaces;
+          else if (isRtl) x0 = p.x + p.w - width;
+        } else if (p.align === 'both' && isRtl) {
+          x0 = p.x + p.w - width;   // last line of a justified right-to-left paragraph stands at the right edge
+        }
+      }
+      const yBase = ph - (p.yTop + fs * 0.85 + li * lh);
+      if (runWise) {
+        if (gap > 0) segs = visualSegments(lineChars, fonts, isRtl, true);
+        let x = x0;
+        segs.forEach(function (s) {
+          const w = segWidth(s) + (s.sp ? gap * s.text.length : 0);
+          if (!s.sp || s.u) {
+            if (!s.sp) drawRun(page, fonts, s.text, x, yBase, fs, hexRgb(s.color), s.font);
+            if (s.u) page.drawLine({ start: { x: x, y: yBase - fs * 0.12 }, end: { x: x + w, y: yBase - fs * 0.12 }, thickness: Math.max(0.4, fs * 0.05), color: hexRgb(s.color) });
+          }
+          x += w;
+        });
+        return;
+      }
+      // split into segments of same font/colour/underline (and at spaces so justify can add gap)
+      segs = [];
+      lineChars.forEach(function (rc) {
+        const f = fonts.fontFor(rc.ch, rc.bold, rc.italic);
+        const isSp = rc.ch === ' ';
+        const last = segs[segs.length - 1];
+        const ch = fonts.drawable(f, rc.ch);
+        const split = gap > 0; // only split at spaces when justifying (to widen each space)
+        if (last && last.font === f && last.color === rc.color && last.u === !!rc.underline && (!split || last.sp === isSp)) last.text += ch;
+        else segs.push({ text: ch, font: f, color: rc.color, u: !!rc.underline, sp: split && isSp });
+      });
+      let x = x0;
+      segs.forEach(function (s) {
+        // width = sum of the single characters (what the line layout used): the font's whole-string width includes
+        // kerning, but the text is drawn without it, so the next segment (e.g. a bold word) would start too early
+        const w0 = segWidth(s);
+        const w = w0 + (s.sp ? gap * s.text.length : 0);
+        if (!s.sp || s.u) {
+          if (!s.sp) page.drawText(s.text, { x: x, y: yBase, size: fs, font: s.font, color: hexRgb(s.color) });
+          if (s.u) page.drawLine({ start: { x: x, y: yBase - fs * 0.12 }, end: { x: x + w, y: yBase - fs * 0.12 }, thickness: Math.max(0.4, fs * 0.05), color: hexRgb(s.color) });
+        }
+        x += w;
+      });
+    });
+  }
+
+  async function writeTranslatedPdf(buf, pageData, pageNumbers, responseByRegionId, measureFontForChar, wopts) {
+    const P = PDFLib;
+    const doc = await P.PDFDocument.load(buf);
+    let needArabic = false;
+    responseByRegionId.forEach(function (groups) {
+      (groups || []).forEach(function (g) { if (ARABIC_SCRIPT_RE.test((g && g.translated_text) || '')) needArabic = true; });
+    });
+    // every character of the translation: the ones Helvetica cannot write get a script font
+    const outChars = new Set();
+    responseByRegionId.forEach(function (groups) {
+      (groups || []).forEach(function (g) {
+        Array.from(String((g && g.translated_text) || '').replace(/<\/?[a-zA-Z][^>]*>/g, '')).forEach(function (ch) { if (ch.codePointAt(0) > 0x7F) outChars.add(ch); });
+      });
+    });
+    const fonts = await embedFontSets(doc, needArabic, false, { chars: outChars, lang: (wopts && wopts.targetLang) || '' });
+    const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+    const SAMPLE_SCALE = 2;
+    let hiddenAnnots = 0, strippedAnnots = 0;
+    let keptAsIs = 0;
+    // Removes the text drawing (BT..ET blocks) from an annotation's normal appearance stream and from every form XObject
+    // nested in it, keeping images/graphics. Returns true when at least one text block was removed and nothing failed.
+    function stripAnnotationText(annot) {
+      const ap = annot.lookup(P.PDFName.of('AP'));
+      if (!ap || !ap.lookup) return false;
+      const n = ap.get(P.PDFName.of('N'));
+      if (!n) return false;
+      const seen = new Set(); let removed = 0;
+      const visit = function (ref) {
+        const key = (ref && ref.toString) ? ref.toString() : String(Math.random());
+        if (seen.has(key)) return; seen.add(key);
+        const stream = doc.context.lookup(ref);
+        if (!stream || !stream.dict || stream.contents === undefined) return;
+        // nested forms first
+        const res = stream.dict.lookup(P.PDFName.of('Resources'));
+        const xo = res && res.lookup ? res.lookup(P.PDFName.of('XObject')) : null;
+        if (xo && xo.entries) xo.entries().forEach(function (e) { if (e[1] instanceof P.PDFRef) visit(e[1]); });
+        const filter = stream.dict.lookup(P.PDFName.of('Filter'));
+        const sub = stream.dict.lookup(P.PDFName.of('Subtype'));
+        if (!sub || sub.toString() !== '/Form') return;
+        let bytes;
+        if (filter) { bytes = P.decodePDFRawStream(stream).decode(); } else { bytes = stream.contents; }
+        let txt = ''; for (let i = 0; i < bytes.length; i++) txt += String.fromCharCode(bytes[i]);
+        const out = txt.replace(/(^|[\s>\]])BT\b[\s\S]*?\bET\b/g, function (m, pre) { removed++; return pre; });
+        if (out === txt) return;
+        const nb = new Uint8Array(out.length); for (let i = 0; i < out.length; i++) nb[i] = out.charCodeAt(i) & 255;
+        const newDict = stream.dict.clone(doc.context);
+        newDict.delete(P.PDFName.of('Filter')); newDict.delete(P.PDFName.of('DecodeParms'));
+        newDict.set(P.PDFName.of('Length'), P.PDFNumber.of(nb.length));
+        doc.context.assign(ref, P.PDFRawStream.of(newDict, nb));
+      };
+      if (n instanceof P.PDFRef) visit(n); else return false;
+      return removed > 0;
+    }
+    function normForCompare(x) { return String(x || '').replace(/<\/?[a-zA-Z][^>]*>/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''); }   // ignores <b>/<i>/<u> markup, case, spacing, punctuation
+    for (const pageNum of pageNumbers) {
+      const pd = pageData.get(pageNum);
+      if (!pd) continue;
+      const page = doc.getPage(pageNum - 1);
+      if (page.getRotation().angle) log('Page ' + pageNum + ' has /Rotate ' + page.getRotation().angle + ' - translated text position may be off for rotated pages.', 'warn');
+      // keep only boxes whose group really got a (different) translation
+      const filtered = [];
+      const coverBoxes = [];
+      pd.pageRegions.forEach(function (region) {
+        if (!region.blue_boxes || !region.blue_boxes.length) return;
+        const groups = responseByRegionId.get(region.region_id) || [];
+        const ids = new Set();
+        const byId = new Map(region.blue_boxes.map(function (b) { return [b.id, b]; }));
+        groups.forEach(function (g) {
+          const t = String((g && g.translated_text) || '').trim();
+          if (!t) return;
+          // Status check first: a group the translator marked "skip" (already in the output
+          // language) is left exactly as it is - nothing is injected for its boxes.
+          if (g.status === 'skip' && region.region_type !== 'annotation') { keptAsIs++; return; }
+          // RULE (permanent): text already in the output language is never changed/replaced.
+          // Source = the group's original boxes; same text (ignoring case/spacing/punctuation) = untouched.
+          const srcTxt = (g.source_box_ids || []).map(function (id) { const bb = byId.get(id); return bb ? bb.text : ''; }).join(' ');
+          if (normForCompare(srcTxt) === normForCompare(t) && region.region_type !== 'annotation') { keptAsIs++; return; }
+          (g.source_box_ids || []).forEach(function (id) { ids.add(id); });
+        });
+        const kept = region.blue_boxes.filter(function (b) { return ids.has(b.id); });
+        if (!kept.length) return;
+        filtered.push(Object.assign({}, region, { blue_boxes: kept }));
+        kept.forEach(function (b) { coverBoxes.push({ b: b, annotation: region.region_type === 'annotation', region: region }); });
+      });
+      if (!filtered.length) continue;
+      // width measuring must never throw on a character the font cannot encode (it is drawn as '?')
+      const safeMeasure = function (ch, bold, italic) {
+        // with script fonts the lines are fitted with the fonts they are really written in
+        if (fonts.hasScript) { const sf = fonts.fontFor(ch, bold, italic); return { widthOfTextAtSize: function (c, size) { return sf.widthOfTextAtSize(fonts.drawable(sf, c), size); } }; }
+        const f = measureFontForChar(ch, bold, italic);
+        return { widthOfTextAtSize: function (c, size) { try { return f.widthOfTextAtSize(c, size); } catch (e) { return f.widthOfTextAtSize('?', size); } } };
+      };
+      const placements = buildDocxTextPlacements(filtered, responseByRegionId, pd, safeMeasure);
+
+      // background colour for the cover rectangles
+      const jsPage = await jsDoc.getPage(pageNum);
+      const vp = jsPage.getViewport({ scale: SAMPLE_SCALE });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(vp.width); canvas.height = Math.ceil(vp.height);
+      const ctx = canvas.getContext('2d');
+      await jsPage.render({ canvasContext: ctx, viewport: vp }).promise;
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+      // annotations that carry translated text: hide their appearance so the page-level text shows
+      const annRegions = filtered.filter(function (r) { return r.region_type === 'annotation'; });
+      if (annRegions.length) {
+        const annots = page.node.Annots();
+        if (annots) {
+          for (let i = 0; i < annots.size(); i++) {
+            const a = annots.lookup(i, P.PDFDict);
+            const rectArr = a.lookup(P.PDFName.of('Rect'), P.PDFArray);
+            if (!rectArr || !a.get(P.PDFName.of('AP'))) continue;
+            const rx0 = rectArr.lookup(0, P.PDFNumber).asNumber(), ry0 = rectArr.lookup(1, P.PDFNumber).asNumber();
+            const rx1 = rectArr.lookup(2, P.PDFNumber).asNumber(), ry1 = rectArr.lookup(3, P.PDFNumber).asNumber();
+            const hit = annRegions.some(function (r) {
+              const bx = r.region_box; if (!bx) return false;
+              const cx = (bx.left + bx.w / 2) * pd.sx, cy = pd.ph - (bx.top + bx.h / 2) * pd.sy;
+              return cx >= Math.min(rx0, rx1) && cx <= Math.max(rx0, rx1) && cy >= Math.min(ry0, ry1) && cy <= Math.max(ry0, ry1);
+            });
+            if (hit) {
+              // Keep the annotation's graphics (e.g. the signature pen image) and remove only its text: the
+              // translated text is drawn on the page instead. If the text cannot be removed, hide it as before.
+              let stripped = false;
+              try { stripped = stripAnnotationText(a); } catch (e) { stripped = false; }
+              if (stripped) { strippedAnnots++; } else {
+                const fl = a.get(P.PDFName.of('F'));
+                const cur = (fl && fl.asNumber) ? fl.asNumber() : 0;
+                a.set(P.PDFName.of('F'), P.PDFNumber.of(cur | 2));
+                hiddenAnnots++;
+              }
+            }
+          }
+        }
+      }
+
+      coverBoxes.forEach(function (c) {
+        const b = c.b;
+        // cover only the ORIGINAL text's own extent (naturalLeft/Right), not the widened box
+        const nl = (b.naturalLeft != null && b.naturalRight != null && b.naturalRight > b.naturalLeft) ? b.naturalLeft : b.left;
+        const nr = (b.naturalLeft != null && b.naturalRight != null && b.naturalRight > b.naturalLeft) ? b.naturalRight : b.right;
+        const picPad = (b.pic || b.direction === 'rtl') ? 0.2 * (b.fontSize || 10) * pd.sy : 0;   // picture OCR boxes sit tight on the letters: dots/marks above and below stick out
+        const x = nl * pd.sx - 1, w = (nr - nl) * pd.sx + 2, yTop = b.yTop * pd.sy - picPad, h = b.height * pd.sy + 2 * picPad;
+        const rot = c.region && c.region.rot;
+        // rotated text: the background is read around the real (turned) text; the cover is drawn turned back into place
+        const color = rot ? sampleBackground(img, SAMPLE_SCALE, rot.realBox.x * pd.sx, rot.realBox.yTop * pd.sy, rot.realBox.w * pd.sx, rot.realBox.h * pd.sy)
+          : sampleBackground(img, SAMPLE_SCALE, x, yTop, w, h);
+        if (rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, rot.matrix));
+        // turned text: a little extra on every side, because marks above/below the letters (Arabic hamza, dots) stand out of the line box
+        const pad = rot ? 0.3 * (b.fontSize || 10) * pd.sy : 0;
+        page.drawRectangle({ x: x - pad, y: pd.ph - (yTop + h) - 0.5 - pad, width: w + 2 * pad, height: h + 1 + 2 * pad, color: color, borderWidth: 0 });
+        if (rot) page.pushOperators(P.popGraphicsState());
+      });
+      placements.forEach(function (p) {
+        if (p._rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, p._rot.matrix));
+        drawPlacement(page, pd.ph, p, fonts);
+        if (p._rot) page.pushOperators(P.popGraphicsState());
+      });
+      log('Page ' + pageNum + ': ' + coverBoxes.length + ' original line(s) covered, ' + placements.length + ' translated block(s) written.');
+    }
+    if (keptAsIs) log(keptAsIs + ' group(s) were already in the output language - left untouched (not replaced).');
+    if (strippedAnnots) log(strippedAnnots + ' annotation(s): original text removed, graphics kept (translated text is on the page instead).');
+    if (hiddenAnnots) log(hiddenAnnots + ' annotation(s) carrying translated text were hidden (their translated text is on the page instead).');
+    const bytes = await saveClean(doc);
+    return new Blob([bytes], { type: 'application/pdf' });
+  }
+
+  // Targets whose text pdf-lib can draw correctly as-is (Latin script, left-to-right).
+  // Output languages the PDF can be written in: Latin-1 languages (Helvetica), Arabic-script languages (Amiri),
+  // and every other language whose font is listed in /fonts/manifest.json.
+  const HELVETICA_TARGETS = ['English', 'French', 'Spanish', 'German'];
+  const AMIRI_TARGETS = ['Arabic', 'Urdu', 'Persian (Farsi)', 'Pashto'];
+  const LATIN_EXT_TARGETS = ['Italian', 'Portuguese', 'Dutch', 'Polish', 'Turkish', 'Vietnamese', 'Indonesian', 'Malay', 'Swahili', 'Uzbek', 'Russian', 'Ukrainian', 'Greek', 'Mongolian', 'Kazakh'];
+  async function pdfWritable(lang) {
+    if (HELVETICA_TARGETS.indexOf(lang) !== -1 || AMIRI_TARGETS.indexOf(lang) !== -1 || LATIN_EXT_TARGETS.indexOf(lang) !== -1) return true;
+    try { const man = await loadFontManifest(); return !!(man.languages && man.languages[lang]); } catch (e) { return false; }
+  }
+
+  async function translateToPdf(buf, detection, opts) {
+    opts = opts || {};
+    const model = opts.model || '';   // empty: the server uses OPENROUTER_MODEL
+    const targetLang = opts.targetLang || 'English';
+    resetApiCalls();
+    const allRegions = [];
+    detection.pageNumbers.forEach(function (pageNum) {
+      const pd = detection.pageData.get(pageNum);
+      if (!pd) return;
+      pd.pageRegions.forEach(function (r) { if (r.blue_boxes.length > 0) { r._pageNum = pageNum; allRegions.push(r); } });
+    });
+    log('Total ' + allRegions.length + ' region(s) with text.');
+    if (!allRegions.length) throw new Error('No text found to translate. If this PDF is scanned, run Step 1 (OCR) first and use its output.');
+    log('Translating ' + allRegions.length + ' region(s) to ' + targetLang + ' (v18 rules R1-R17 + domain glossary + reviewer agent)...');
+    _newAbort();
+    const responseByRegionId = await translateRegionsV18(model, allRegions, targetLang);
+    const combinedResponse = { regions: Array.from(responseByRegionId.entries()).map(function (e) { return { region_id: e[0], translation_groups: e[1] }; }) };
+    if (!(await pdfWritable(targetLang))) {
+      log('PDF writing is not available for ' + targetLang + ' - only the translation JSON is produced.', 'warn');
+      return { blob: null, combinedResponse: combinedResponse, usage: getApiCalls() };
+    }
+    log('Writing translated PDF...');
+    const blob = await writeTranslatedPdf(buf, detection.pageData, detection.pageNumbers, responseByRegionId, detection.fontForChar, { targetLang: targetLang });
+    return { blob: blob, combinedResponse: combinedResponse, usage: getApiCalls() };
+  }
+
+  // One call for the whole job: straighten turned pages -> OCR the scanned pages -> detect -> translate -> write the PDF.
+  async function translateDocument(file, opts, onLog) {
+    opts = opts || {};
+    if (typeof onLog === 'function') setLogHandler(onLog);
+    if (typeof pdfjsLib === 'undefined') throw new Error('pdf.js failed to load');
+    if (typeof PDFLib === 'undefined') throw new Error('pdf-lib failed to load');
+    _newAbort();
+    resetApiCalls();
+    const targetLang = opts.targetLang || 'English';
+    const keepOriginal = !targetLang || String(targetLang).toLowerCase() === 'original';
+    const model = opts.model || (window.COMPANY_INFO && window.COMPANY_INFO.textExtractionModel) || '';   // empty: server default
+    setBackupModel('__server_backup__');   // the server swaps this for OPENROUTER_BACKUP_MODEL (if it is set)
+    let work = await file.arrayBuffer();
+    try {
+      const turned = await normalizePageRotation(work.slice(0));
+      if (turned) { work = turned; log('Turned page(s) were set upright first (page rotation / sideways text baked into the page).'); }
+    } catch (x) { log('Could not straighten rotated pages: ' + (x && x.message || x), 'warn'); }
+    const sc = await findScannedPages(work);
+    if (sc.scanned.length) {
+      log(sc.scanned.length + ' of ' + sc.numPages + ' page(s) are scanned (no text layer) - reading them with OCR first...');
+      const r = await ocrSearchablePdf(work.slice(0), { azure: true, detectLanguages: true, model: model, tessLangs: 'eng', threshold: 70 });
+      if (r.blob) work = await r.blob.arrayBuffer();
+    }
+    if (keepOriginal) return { blob: new Blob([work], { type: 'application/pdf' }), combinedResponse: null, withBoxPdfBlob: null, usage: getApiCalls() };
+    const detection = await detectContent(work.slice(0));
+    const r = await translateToPdf(work.slice(0), detection, { model: model, targetLang: targetLang });
+    return { blob: r.blob, combinedResponse: r.combinedResponse, withBoxPdfBlob: detection.withBoxBlob, usage: r.usage };
+  }
 
   window.__translationEngine = {
-    buildHybridDocxBlob: buildHybridDocxBlob,
-    buildOfflineDocxBlob: buildOfflineDocxBlob,
-    buildBoxBasedTranslatedDocxBlob: buildBoxBasedTranslatedDocxBlob,
-    buildPdfjsTranslatedDocxBlob: buildPdfjsTranslatedDocxBlob,
+    translateDocument: translateDocument,
     setVisionAuthToken: setVisionAuthToken,
-    setVisionStopCheck: setStopCheck,
-    setPipelineEventHandler: setPipelineEventHandler,
-    lexoraProxyJson: v14ProxyJson,
-    lexoraPdfToImages: v14PdfToImages,
+    abortVision: abortRun,
     resetPipelineApiCounters: resetApiCalls,
     getPipelineApiCounters: getApiCalls,
-    abortVision: abortVision
+    // lower-level steps (used by the tests)
+    _steps: { normalizePageRotation: normalizePageRotation, findScannedPages: findScannedPages, ocrSearchablePdf: ocrSearchablePdf, detectContent: detectContent, translateToPdf: translateToPdf, setLogHandler: setLogHandler, setBackupModel: setBackupModel, setRetryDelays: setRetryDelays, newAbort: _newAbort }
   };
+
 })();

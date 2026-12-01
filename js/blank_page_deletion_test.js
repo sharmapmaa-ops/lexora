@@ -22,7 +22,8 @@ const path = require('path');
 
 function assert(cond, label) { if (!cond) { console.log('FAIL:', label); process.exitCode = 1; } else console.log('PASS:', label); }
 
-const files = ['engine-ocr.js', 'engine-translation.js', 'engine-dataextraction.js', 'engine-bai2.js', 'engine-calculators.js'];
+// (engine-translation.js is the new PDF-in / PDF-out engine and no longer has this DOCX flow logic)
+const files = ['engine-ocr.js', 'engine-dataextraction.js', 'engine-bai2.js', 'engine-calculators.js'];
 const EXPECTED_LINE = 'if (pIdx > 0 && flow.length > 0 && _ocrShouldForceBreak()) {';
 
 files.forEach(function (f) {

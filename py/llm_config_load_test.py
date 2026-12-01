@@ -53,13 +53,7 @@ def run():
         resolved = le.load_llm_config()
     assert_(resolved is not None and isinstance(resolved, dict), "The exact fallback logic used inside translate_existing_docx resolves to a real config, not None")
 
-    print("\n=== Test 4: server.py's handler still doesn't pass an explicit llm_config - relies on the function's own internal fix, not a second fix at the call site ===")
-    server_src = open(os.path.join(os.path.dirname(__file__), "server.py")).read()
-    handler_start = server_src.find("def _handle_translation_inject_translation(")
-    next_handler = server_src.find("\n    def ", handler_start + 1)
-    handler_src = server_src[handler_start:next_handler]
-    assert_("translate_existing_docx(docx_path, target_language, output_path)" in handler_src,
-            "The handler calls translate_existing_docx with no explicit llm_config - correct, since the function itself now guarantees a real one is used")
+    # (the /api/translation/inject-translation handler was removed together with the old translation pipeline)
 
     print("\nALL TESTS PASSED")
 

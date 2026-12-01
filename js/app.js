@@ -1161,14 +1161,6 @@
                             </select>
 
                           </div>
-                          <div style="flex:1;">
-                            <label>Output Format</label>
-                            <select id="translationOutputFormat" onchange="setTranslationOutputFormat(this.value)" style="width:100%;" ${processState.running ? 'disabled' : ''}
-                                    title="DOCX: editable Word file (recommended). PDF: same layout as PDF.">
-                                <option value="docx" ${translationOutputFormat !== 'pdf' ? 'selected' : ''}>Word (.docx)</option>
-                                <option value="pdf" ${translationOutputFormat === 'pdf' ? 'selected' : ''}>PDF (.pdf)</option>
-                            </select>
-                          </div>
                         </div>
                     </div>
                     <div class="setup-group">
@@ -1538,16 +1530,6 @@
                 // some stale cached markup still references this function.
             };
 
-            // Translation output file format: 'docx' (default) or 'pdf'.
-            // When 'docx' is chosen, the workflow keeps the editable Word
-            // file as the deliverable and skips the final DOCX->PDF
-            // conversion step entirely.
-            let translationOutputFormat = 'docx';
-            window.setTranslationOutputFormat = function(fmt) {
-                translationOutputFormat = (fmt === 'pdf') ? 'pdf' : 'docx';
-                saveSetupPref('translation', 'outputFormat', translationOutputFormat);
-            };
-
             // ============================================================
             // 13. TEMPLATE FILE SELECTION
             // ============================================================
@@ -1747,23 +1729,6 @@
             // before it got the async-job treatment. onTick (optional) fires
             // on every poll so the caller can show a "still working..."
             // indicator even though there's no percentage to report mid-call.
-            // generate-pdf ka async-job wrapper — sync call multi-minute
-            // hybrid/ensemble pipeline par timeout ho jaata tha (permanent fix)
-            async function runGeneratePdfJob(payload, onTick) {
-                const startRes = await postJSON('/api/translation/generate-pdf-start', payload);
-                const jobId = startRes.jobId;
-                while (true) {
-                    await sleep(1500);
-                    const res = await authFetch('/api/translation/generate-pdf-status?jobId=' + encodeURIComponent(jobId));
-                    let status;
-                    try { status = await res.json(); } catch (e) { status = {}; }
-                    if (!res.ok) throw new Error(status.error || 'Could not check document generation status');
-                    if (status.status === 'done') return status.result || status;
-                    if (status.status === 'error') throw new Error(status.error || 'Document generation failed');
-                    if (typeof onTick === 'function') onTick();
-                }
-            }
-
             async function runAnalyzeJob(text, fallbackName, onTick) {
                 const startRes = await postJSON('/api/lease/analyze-start', { text, fallbackName });
                 const jobId = startRes.jobId;
@@ -1780,27 +1745,6 @@
                     }
                     if (status.status === 'error') {
                         throw new Error(status.error || 'Analysis failed');
-                    }
-                    if (typeof onTick === 'function') onTick();
-                }
-            }
-
-            async function runTranslateJob(text, targetLanguage, onTick) {
-                const startRes = await postJSON('/api/translation/translate-start', { text, targetLanguage });
-                const jobId = startRes.jobId;
-
-                while (true) {
-                    await sleep(500);
-                    const res = await authFetch('/api/translation/translate-status?jobId=' + encodeURIComponent(jobId));
-                    let status;
-                    try { status = await res.json(); } catch (e) { status = {}; }
-                    if (!res.ok) throw new Error(status.error || 'Could not check translation status');
-
-                    if (status.status === 'done') {
-                        return status;
-                    }
-                    if (status.status === 'error') {
-                        throw new Error(status.error || 'Translation failed');
                     }
                     if (typeof onTick === 'function') onTick();
                 }
@@ -2816,7 +2760,6 @@
                             let totalCharged = 0, pagesCharged = 0;
 
                             let offlineBlob;
-                            let actualStrategyUsed = 'client_text_layer';
                             let lastLoggedMsg = '';
                             try {
                                 // PER-PAGE / UPDATE-DATA events from the pipeline.
@@ -2878,21 +2821,15 @@
 
                                 let reviewIssues = [];
 
-                                // NEW, per explicit direction: Aspose is no longer used
-                                // for Document Translation at all. Every upload runs
-                                // through the SAME pdf.js text-layer pipeline
-                                // (buildPdfjsTranslatedDocxBlob, js/engine-translation.js)
-                                // - it extracts text, vectors, and images directly from
-                                // a real PDF's own content stream (no OCR/vision model -
-                                // Lexora's separate OCR service already covers scanned
-                                // documents) and translates via v14TranslateAllPages, so
-                                // it gets the same domain-expert glossary and
-                                // reviewer-agent pass every other engine call already
-                                // has. A Word (.docx) upload is converted to a real PDF
-                                // first (server-side, LibreOffice, via the existing
-                                // /api/translation/docx-to-pdf endpoint - the same
-                                // conversion already used elsewhere in this file), then
-                                // fed into the pipeline exactly like a native PDF upload.
+                                // Every upload runs through the PDF-in / PDF-out engine
+                                // (translateDocument, js/engine-translation.js): scanned
+                                // pages are read with Azure OCR (server proxy) or Tesseract,
+                                // the page content is detected, translated through the
+                                // OpenRouter proxy and written into a new PDF with the
+                                // original layout. A Word (.docx) upload is converted to a
+                                // real PDF first (server-side, LibreOffice, via the
+                                // /api/translation/docx-to-pdf endpoint) and then fed
+                                // into the engine exactly like a native PDF upload.
                                 let pdfFileForPipeline = blob;
                                 if (file.isDocxUpload) {
                                     addActivity('translation', `${fl}System > Converting Word document to PDF`, 'Info');
@@ -2913,12 +2850,13 @@
                                     refreshServicePage('translation');
                                 }
 
-                                const pdfjsResult = await window.__translationEngine.buildPdfjsTranslatedDocxBlob(pdfFileForPipeline, {
+                                window.__translationEngine.setVisionAuthToken(AUTH_TOKEN || '');
+                                const pdfjsResult = await window.__translationEngine.translateDocument(pdfFileForPipeline, {
                                     targetLang: targetLanguage
                                 }, onLog);
                                 offlineBlob = pdfjsResult.blob;
 
-                                _downloadBlobImmediately(offlineBlob, baseName + ' Final Output.docx');
+                                _downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf');
                                 addActivity('translation', `${fl}System > Final Output file downloaded`, 'Info');
                                 // Final combined translation JSON (v18's
                                 // translate_response_ALL) downloads WITH the
@@ -2980,26 +2918,9 @@
                             }
                             file.progress = '85';   // extraction/translation done -> building output
 
-                            // OUTPUT FILENAME (three possible modes now, not two):
-                            //  Text-based + Original:  "<name> Text-based - Without Translation - Translation"
-                            //  Text-based + <language>: "<name> Text-based - <language> - Translation"
-                            //  Aspose + Original:      "<name> Aspose - Without Translation - Translation"
-                            //  Aspose + <language>:     "<name> Aspose - <language> - Translation"
-                            //  With OCR + Original:    "<name> With OCR - Without Translation - Translation"
-                            //  With OCR + <language>:   "<name> With OCR - <language> - Translation"
-                            const modeName = actualStrategyUsed === 'aspose' ? 'Aspose'
-                                : actualStrategyUsed === 'vision_ocr_fallback' ? 'With OCR'
-                                : 'Text-based';
-                            const docName = baseName + ' ' + modeName + ' - ' + (isTranslate ? targetLanguage : 'Without Translation') + ' - Translation';
-                            const modeLabel = modeName +
-                                (actualStrategyUsed === 'vision_ocr_fallback' ? ' (Vision)' : actualStrategyUsed === 'aspose' ? ' (Aspose structure-aware)' : ' (local extraction)') +
-                                (isTranslate ? (' + Translate -> ' + targetLanguage) : ' only');
-                            // Hybrid (vision fallback) output is MHT-format Word ->
-                            // .doc (docx zip nahi hai; .docx extension se Word file
-                            // reject karega). Aspose and text-based are both real
-                            // .docx (Aspose.Words Cloud's own conversion, and
-                            // buildOfflineDocxBlob's JSZip-built docx, respectively).
-                            const outExt = actualStrategyUsed === 'vision_ocr_fallback' ? '.doc' : '.docx';
+                            // OUTPUT FILENAME: "<name> - <language> - Translation" (or "Without Translation")
+                            const docName = baseName + ' - ' + (isTranslate ? targetLanguage : 'Without Translation') + ' - Translation';
+                            const outExt = '.pdf';
                             refreshServicePage('translation');
 
                             // Bug 4: translation output ab SERVER PE SAVE NAHI hota.
@@ -3052,7 +2973,7 @@
                                 (perDocument ? ` (flat per-document rate, ${pagesCharged} page(s))` : ` (${pagesCharged} page(s) @ ${currencySymbol()}${perPageRate.toFixed(2)}/page)`), 'Info');
 
                             file.docName = docName;
-                            file.outputFormat = 'docx';
+                            file.outputFormat = 'pdf';
                             file.sessionDownload = true;   // browser-only download
                             file.progress = '100';
                             addActivity('translation', `${fl}Generate Output > ${finalOutputName}`, 'Success');
@@ -3062,7 +2983,7 @@
                             // Desktop: Final Output + JSON were already
                             // downloaded above, so no second (Text-based)
                             // download. Any other System Configuration
-                            // (Email, Google Drive, ...) gets Final Output.docx.
+                            // (Email, Google Drive, ...) gets Final Output.pdf.
                             const tcHasSysCfg = SERVICES_CATALOG['translation'] && SERVICES_CATALOG['translation'].systemConfig === 'Yes';
                             const tcSelected = tcHasSysCfg ? currentSystemConfig.trim().toLowerCase() : 'desktop';
                             if (tcSelected === 'desktop') {
@@ -3087,208 +3008,6 @@
                             await sleep(120);
                             continue;
                         }
-
-                        // ---- Extracting Text Content (async job + polling, same
-                        // OCR-capable pipeline as lease abstraction) ----
-                        await blinkAgentThenDone('translation', processAgents[0] ? processAgents[0].id : null);
-                        // Reset the stale '100' left by the upload step
-                        // above, so Scan Result doesn't show 100% while
-                        // OCR itself has barely started.
-                        file.scanResult = '0';
-                        let stepId = addActivity('translation', `${fl}File Scanning > 0%`, 'Pending');
-                        refreshServicePage('translation');
-                        let lastRealPct = 0;
-                        const extractRes = await runExtractJob(stagingPath, (pagesDone, pagesTotal) => {
-                            if (pagesTotal) {
-                                const pct = Math.round((pagesDone / pagesTotal) * 100);
-                                lastRealPct = pct;
-                                file.pageCount = pagesTotal;
-                                file.scanResult = String(pct);
-                                file.progress = String(Math.min(20, Math.round((pagesDone / pagesTotal) * 20)));
-                                updateActivity('translation', stepId, 'Pending', `${fl}File Scanning > ${pct}%`);
-                                refreshServicePage('translation');
-                            }
-                        });
-                        await animateActivityNumber('translation', stepId, (v) => { file.scanResult = String(v); return `${fl}File Scanning > ${v}%`; }, lastRealPct, 100, 5);
-                        file.scanResult = '100';
-                        file.progress = '20';
-                        updateActivity('translation', stepId, 'Success', `${fl}File Scanning > 100%`);
-                        markAgentDone(processAgents[0] ? processAgents[0].id : null);
-                        refreshServicePage('translation');
-
-                        await waitIfPausedAsync('translation');
-                        if (processState.stopped) return;
-
-                        // ---- Translating Content - real LLM call, runs as a
-                        // background job (runTranslateJob) for the same
-                        // reason analysis does above - a long document can
-                        // take well over a minute to translate and shouldn't
-                        // leave the progress bar frozen the whole time. ----
-                        await blinkAgentThenDone('translation', processAgents[1] ? processAgents[1].id : null);
-                        stepId = addActivity('translation', `${fl}API Request > Translation to ${targetLanguage}`, 'Pending');
-                        refreshServicePage('translation');
-                        let translateTicks = 0;
-                        // "Original (No Translation)" ya offline (Hybrid off):
-                        // koi translate API call NAHI — extracted text hi output hai
-                        const translateRes = (targetLanguage === 'original' || !hybridMode)
-                            ? { translated: extractRes.text, translatedText: extractRes.text, text: extractRes.text, method: 'none' }
-                            : await runTranslateJob(extractRes.text, targetLanguage, () => {
-                                translateTicks++;
-                                file.progress = String(Math.min(49, 20 + translateTicks));
-                                refreshServicePage('translation');
-                            });
-                        file.progress = '50';
-                        const methodLabel = translateRes.method === 'none' ? 'no translation (original preserved)' :
-                            translateRes.method === 'llm-openai' ? 'OpenAI' :
-                            translateRes.method === 'llm-openrouter' ? 'OpenRouter' : 'heuristic (no LLM configured)';
-                        updateActivity('translation', stepId, 'Success', `${fl}API Request > Translated to ${targetLanguage} via ${methodLabel}`);
-                        refreshServicePage('translation');
-
-                        // ---- Item 5: charge right after the real LLM cost
-                        // was actually incurred, same principle as Lease
-                        // Abstraction. ----
-                        const chargeAmount = getServicePrice('translation', file.pageCount);
-                        const now = new Date();
-                        const txnId = 'TXN' + String(nextTransactionId++).padStart(3, '0');
-                        paymentHistory.push({
-                            id: txnId,
-                            date: localDateStr(now),
-                            time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }),
-                            userId: CURRENT_USER_ID,
-                            paymentType: 'Service Fee',
-                            paymentMode: 'Wallet Balance',
-                            description: buildServiceChargeDescription('translation', 'Translation', file.pageCount),
-                            credit: 0,
-                            debit: chargeAmount
-                        });
-                        persistPaymentHistory();
-                        addActivity('translation', `${fl}System > Process Charged > ${currencySymbol()}${chargeAmount.toFixed(2)} deducted (${txnId})`, 'Success');
-
-                        addActivity('translation', `${fl}Agents > ${agentName(processAgents, 0)} > Source text extracted`, 'Success');
-                        addActivity('translation', `${fl}Agents > ${agentName(processAgents, 1)} > Translation complete`, 'Success');
-                        markAgentDone(processAgents[1] ? processAgents[1].id : null);
-                        refreshServicePage('translation');
-
-                        await waitIfPausedAsync('translation');
-                        if (processState.stopped) return;
-
-                        // ---- Applying Formatting Rules (cosmetic checkpoint -
-                        // the real auto-formatting happens in generate_translation_pdf) ----
-                        await blinkAgentThenDone('translation', processAgents[2] ? processAgents[2].id : null);
-                        stepId = addActivity('translation', `${fl}Agents > ${agentName(processAgents, 2)} > Applying document formatting`, 'Pending');
-                        file.progress = '65';
-                        refreshServicePage('translation');
-                        await sleep(120);
-                        updateActivity('translation', stepId, 'Success', `${fl}Agents > ${agentName(processAgents, 2)} > Formatting applied`);
-                        markAgentDone(processAgents[2] ? processAgents[2].id : null);
-                        refreshServicePage('translation');
-
-                        await waitIfPausedAsync('translation');
-                        if (processState.stopped) return;
-
-                        // ---- Prepare Output File - real save ----
-                        await blinkAgentThenDone('translation', processAgents[3] ? processAgents[3].id : null);
-                        stepId = addActivity('translation', `${fl}System > Creating Output.json`, 'Pending');
-                        refreshServicePage('translation');
-                        const docName = originalFileName.replace(/\.[^.]+$/, '');
-                        const saveRes = await postJSON('/api/translation/save-output', {
-                            userId: CURRENT_USER_ID,
-                            docName: docName,
-                            originalText: extractRes.text,
-                            translatedText: translateRes.translatedText,
-                            targetLanguage: targetLanguage,
-                            translationMethod: translateRes.method,
-                            stagingPath: stagingPath,
-                            originalFileName: originalFileName
-                        });
-                        file.progress = '85';
-                        file.docName = docName;
-                        updateActivity('translation', stepId, 'Success', `${fl}System > Creating Output.json > Saved to ${_shortPath(saveRes.docFolder, 1)}`);
-                        markAgentDone(processAgents[3] ? processAgents[3].id : null);
-                        refreshServicePage('translation');
-
-                        await waitIfPausedAsync('translation');
-                        if (processState.stopped) return;
-
-                        // ---- Create Download Link - real PDF ----
-                        await blinkAgentThenDone('translation', processAgents[4] ? processAgents[4].id : null);
-                        stepId = addActivity('translation', `${fl}System > Generate Output`, 'Pending');
-                        refreshServicePage('translation');
-                        const outputFormatNow = document.getElementById('translationOutputFormat');
-                        const outFmt = outputFormatNow ? outputFormatNow.value : translationOutputFormat;
-                        const pdfRes = await runGeneratePdfJob({
-                            userId: CURRENT_USER_ID,
-                            docName: docName,
-                            hybrid: hybridMode,
-                            withImage: withImageOpt,
-                            outputFormat: outFmt
-                        });
-                        addActivity('translation', `${fl}System > Output Mode > ${pdfRes.mode || (hybridMode ? 'hybrid' : 'simple')}`, 'Success');
-                        file.progress = '100';
-                        file.outputFormat = pdfRes.outputFormat || outFmt;
-                        updateActivity('translation', stepId, 'Success', `${fl}System > Generate Output > ${_shortPath(pdfRes.outputPdf, 2)} generated successfully`);
-                        markAgentDone(processAgents[4] ? processAgents[4].id : null);
-
-                        // Item - surface exactly what the layout-preserving
-                        // translator actually did on THIS server (which
-                        // rendering path, how many text regions it found
-                        // per page, any errors) into the Activity Log -
-                        // since a production server's own console isn't
-                        // something that's normally visible, this makes it
-                        // possible to diagnose a "nothing got translated"
-                        // report just from what's already on screen.
-                        if (pdfRes.diagnostics) {
-                            const d = pdfRes.diagnostics;
-                            // Per-step progress the engine reported while
-                            // working (region detection, vision read,
-                            // reviewer rounds) - so the long 85% wait now
-                            // shows what's happening instead of looking stuck.
-                            (d.progressLog || []).forEach(msg => {
-                                addActivity('translation', `${fl}Progress > ${msg}`, 'Success');
-                            });
-                            addActivity('translation', `${fl}Diagnostics > Path: ${d.pathUsed || 'unknown'}, OCR lang: ${d.ocrLangUsed || 'n/a'}, Tesseract: ${d.tesseractVersion || 'n/a'}, pdfium: ${d.pypdfium2Version || 'n/a'}`, 'Success');
-                            (d.pages || []).forEach(p => {
-                                const revInfo = Object.keys(p).filter(k => k.startsWith('review')).map(k => `${k}=${p[k]}`).join(', ');
-                                addActivity('translation', `${fl}Diagnostics > Page ${p.page}: ${p.cvRegionsDetected ?? p.regionsDetected ?? 'n/a'} block(s), text=${p.cvTranslatable ?? 'n/a'}, elements=${p.cvNonTranslatable ?? 'n/a'}, skippedTooSmall=${p.skippedTooSmall ?? 0}${revInfo ? ', ' + revInfo : ''}${p.error ? ' - ERROR: ' + p.error : ''}`, p.error ? 'Failed' : 'Success');
-                            });
-                            // Debug artifacts (original page images, the exact
-                            // prompt sent to the model, the raw model response,
-                            // the parsed JSON layout, and the reconstructed
-                            // clean background) - each as a downloadable link so
-                            // every step can be inspected.
-                            (d.artifacts || []).forEach(a => {
-                                const url = a.url || (a.path ? ('/' + String(a.path).replace(/^\/+/, '')) : '');
-                                const label = a.name + (a.kind ? ` [${a.kind}]` : '');
-                                if (url) {
-                                    addActivity('translation', `${fl}Artifact > <a href="${url}" target="_blank" rel="noopener">${label}</a>`, 'Success');
-                                } else {
-                                    addActivity('translation', `${fl}Artifact > ${label}`, 'Success');
-                                }
-                            });
-                            if (d.fatalError) {
-                                addActivity('translation', `${fl}Diagnostics > Fell back to plain reflow - fatal error: ${d.fatalError}`, 'Failed');
-                            }
-                        }
-
-                        addActivity('translation', `${fl}File Processing > ${file.name}`, 'Finished');
-                        notifyProcessCompletion('Translation', file.name, chargeAmount, txnId);
-
-                        await autoDeliverBySystemConfig('translation', file, async () => {
-                            const dlFormat = file.outputFormat === 'pdf' ? 'pdf' : 'docx';
-                            const dlFile = dlFormat === 'docx' ? 'Output.docx' : 'Output.pdf';
-                            const url = '/api/translation/download?userId=' + encodeURIComponent(CURRENT_USER_ID) +
-                                '&docName=' + encodeURIComponent(file.docName) + '&fileName=' + encodeURIComponent(dlFile);
-                            const res = await authFetch(url);
-                            if (!res.ok) throw new Error('Could not fetch output file for emailing.');
-                            return { blob: await res.blob(), name: dlFile };
-                        });
-
-                        file.status = 'completed';
-                        activeAgentId = null;
-                        delete translationFileBlobs[file.id];
-                        refreshServicePage('translation');
-                        persistPaymentHistory();
-                        persistServiceFiles('translation');
 
                     } catch (err) {
                         console.error('Translation processing error:', err);
@@ -12945,7 +12664,6 @@
                 // System Configuration default comes from the user's own
                 // sysConfig field (users.json), not a separate json file.
                 currentSystemConfig = (profileData && profileData.sysConfig) || 'Desktop';
-                translationOutputFormat = getSetupPref('translation', 'outputFormat', 'docx');
 
                 nextLeaseFileId = leaseFiles.length ? Math.max(...leaseFiles.map(f => Number(f.id) || 0)) + 1 : 1;
                 nextTranslationFileId = translationFiles.length ? Math.max(...translationFiles.map(f => Number(f.id) || 0)) + 1 : 1;

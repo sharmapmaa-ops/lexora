@@ -45,6 +45,14 @@ services:
         sync: false
       - key: OPENROUTER_MODEL
         value: openai/gpt-4o
+      # Translation engine: fallback model (used when the main model fails)
+      # and the Azure Document Intelligence OCR for scanned pages.
+      - key: OPENROUTER_BACKUP_MODEL
+        sync: false
+      - key: AZURE_DI_ENDPOINT
+        sync: false
+      - key: AZURE_DI_KEY
+        sync: false
       - key: SMTP_HOST
         value: smtp.gmail.com
       - key: SMTP_PORT

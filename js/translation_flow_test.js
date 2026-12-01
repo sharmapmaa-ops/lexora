@@ -1,13 +1,7 @@
-// Test for the Translation service's CURRENT real flow, per explicit
-// direction: Aspose is no longer used for Document Translation AT ALL.
-// Every upload now runs through the SAME pdf.js text-layer pipeline
-// (window.__translationEngine.buildPdfjsTranslatedDocxBlob, defined in
-// js/engine-translation.js) - it extracts text, vectors, and images
-// directly from a real PDF's own content stream (no OCR/vision model;
-// Lexora's separate OCR service already covers scanned documents) and
-// translates via v14TranslateAllPages, so it gets the same domain-expert
-// glossary and reviewer-agent pass every other engine call in this file
-// already has.
+// Test for the Translation service's CURRENT real flow: every upload
+// runs through the PDF-in / PDF-out engine
+// (window.__translationEngine.translateDocument, defined in
+// js/engine-translation.js) and the result is a translated PDF.
 //
 // A Word (.docx) upload is converted to a real PDF FIRST (server-side,
 // LibreOffice, via the existing /api/translation/docx-to-pdf endpoint -
@@ -37,7 +31,7 @@ assert(!src.includes('buildBoxBasedTranslatedDocxBlob('), 'The old, dead box-bas
 assert(!src.includes('buildHybridDocxBlob('), 'The old vision/OCR-based hybrid pipeline is never called');
 
 // The new flow: a docx upload converts to PDF first, then EVERY upload
-// (docx-converted or native PDF) goes through buildPdfjsTranslatedDocxBlob.
+// (docx-converted or native PDF) goes through translateDocument.
 const anchorIdx = src.indexOf('let reviewIssues = [];');
 assert(anchorIdx !== -1, 'The new flow block exists (anchored on the reviewIssues declaration)');
 const block = src.slice(anchorIdx, src.indexOf('pagesCharged = 1;', anchorIdx) + 50);
@@ -45,13 +39,18 @@ const block = src.slice(anchorIdx, src.indexOf('pagesCharged = 1;', anchorIdx) +
 assert(block.includes('if (file.isDocxUpload) {'), 'A Word upload is detected before deciding how to obtain a PDF');
 assert(block.includes("fetch('/api/translation/docx-to-pdf'"), 'A Word upload calls the docx-to-pdf conversion endpoint');
 assert(block.includes('pdfFileForPipeline = new Blob(['), 'The converted PDF bytes are wrapped into a real Blob for the pipeline');
-assert(block.includes('window.__translationEngine.buildPdfjsTranslatedDocxBlob(pdfFileForPipeline'), 'The new pdf.js text-layer pipeline is called with the (possibly converted) PDF');
+assert(block.includes('window.__translationEngine.translateDocument(pdfFileForPipeline'), 'The PDF-in / PDF-out engine is called with the (possibly converted) PDF');
+assert(block.includes('setVisionAuthToken(AUTH_TOKEN'), 'The session token is handed to the engine before it calls the server');
 assert(block.includes("targetLang: targetLanguage"), 'The target language is passed through to the pipeline');
-assert(block.includes("_downloadBlobImmediately(offlineBlob, baseName + ' Final Output.docx')"), 'The Final Output document downloads immediately once the pipeline finishes');
+assert(block.includes("_downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf')"), 'The Final Output PDF downloads immediately once the pipeline finishes');
 
 // A native PDF upload skips the docx-to-pdf conversion entirely (it
 // already IS a PDF) - pdfFileForPipeline defaults to the original blob.
 assert(block.includes('let pdfFileForPipeline = blob;'), 'A native PDF upload defaults to using its own blob directly, without conversion');
 
-console.log('\nNote: js/engine-translation.js (and its 4 per-service duplicates) are');
-console.log('exercised by a separate, dedicated test - this file only covers app.js own routing/wiring logic.');
+// The old output-format (Word / PDF) selector and the dead server-side legacy branch are gone.
+assert(!src.includes('translationOutputFormat'), 'The Word/PDF output-format selector is removed (the engine always writes a PDF)');
+assert(!src.includes("'/api/translation/translate-start'"), 'The old server-side translate job is no longer called');
+assert(!src.includes("'/api/translation/generate-pdf-start'"), 'The old server-side PDF generation job is no longer called');
+
+console.log('\nNote: this file only covers app.js own routing/wiring logic.');

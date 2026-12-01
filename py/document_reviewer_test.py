@@ -109,9 +109,7 @@ def run():
     assert_(any("paragraph" in i["issue"].lower() and ("2" in i["issue"] or "1" in i["issue"]) for i in issues4),
             "A paragraph-count mismatch is flagged as an issue, not silently ignored")
 
-    print("\n=== Test 5: server.py wiring for the new reviewer endpoint ===")
-    server_src = open(os.path.join(os.path.dirname(__file__), "server.py")).read()
-    assert_('"/api/translation/review"' in server_src, "A new /api/translation/review route is registered")
+    # (the /api/translation/review route was removed together with the old translation pipeline)
 
     print("\nALL TESTS PASSED")
 

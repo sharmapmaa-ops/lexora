@@ -41,9 +41,12 @@ function loadEngine(filename) {
 
 function assert(cond, label) { if (!cond) { console.log('FAIL:', label); process.exitCode = 1; } else console.log('PASS:', label); }
 
+// Translation has its own, new PDF-in / PDF-out engine (not a copy of the shared one).
+const translationKeys = ['translateDocument', 'setVisionAuthToken', 'abortVision', 'resetPipelineApiCounters', 'getPipelineApiCounters'];
+
 const services = [
   { file: 'engine-ocr.js', ns: '__ocrEngine' },
-  { file: 'engine-translation.js', ns: '__translationEngine' },
+  { file: 'engine-translation.js', ns: '__translationEngine', keys: translationKeys },
   { file: 'engine-dataextraction.js', ns: '__dataExtractionEngine' },
   { file: 'engine-bai2.js', ns: '__bai2Engine' },
   { file: 'engine-calculators.js', ns: '__calculatorsEngine' },
@@ -58,7 +61,7 @@ services.forEach(function (svc) {
   const ns = win[svc.ns];
   assert(typeof ns === 'object' && ns !== null, svc.file + ' assigns window.' + svc.ns + ' as an object');
   if (ns) {
-    requiredKeys.forEach(function (key) {
+    (svc.keys || requiredKeys).forEach(function (key) {
       assert(typeof ns[key] === 'function', svc.file + '\'s ' + svc.ns + '.' + key + ' is a function');
     });
   }

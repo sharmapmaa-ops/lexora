@@ -33,16 +33,7 @@ def run():
             "Does NOT re-run Aspose conversion - takes an ALREADY-converted docx, doesn't convert from PDF again")
     assert_("Document(docx_path)" in fn_body, "Loads the existing docx directly by path, not by converting a PDF")
 
-    print("\n=== Test 2: server.py wiring ===")
-    server_src = open(os.path.join(os.path.dirname(__file__), "server.py")).read()
-    assert_('"/api/translation/inject-translation": self._handle_translation_inject_translation' in server_src,
-            "/api/translation/inject-translation is registered in the URL routing table")
-    handler_start = server_src.find("def _handle_translation_inject_translation(")
-    next_def = server_src.find("\n    def ", handler_start + 1)
-    handler_src = server_src[handler_start:next_def]
-    assert_("translate_existing_docx(" in handler_src, "Handler calls translate_existing_docx")
-    assert_("docxBase64" in handler_src, "Handler expects a DOCX as input (not a PDF) - matches taking step 1's real output as input")
-    assert_("_require_role" not in handler_src, "No role restriction - real users can call this")
+    # (Test 2, the server.py wiring of /api/translation/inject-translation, was removed together with that route)
 
     print("\n=== Test 3: real end-to-end mechanics on the actual reported document (no real LLM call - verifies structure/save, not translation quality) ===")
     real_docx = "/home/claude/work/aspose_debug2/input3.docx"

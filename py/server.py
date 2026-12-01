@@ -870,52 +870,6 @@ def _cleanup_stale_analyze_jobs():
             _analyze_jobs.pop(jid, None)
 
 
-# Background job store for /api/translation/translate-start + -status -
-# same reasoning and shape as _analyze_jobs above: translating a full
-# document in one shot is another single potentially-long LLM call that
-# was previously blocking a single HTTP request.
-_translate_jobs = {}
-_translate_jobs_lock = threading.Lock()
-
-
-def _set_translate_job(job_id, **fields):
-    with _translate_jobs_lock:
-        job = _translate_jobs.setdefault(job_id, {})
-        job.update(fields)
-        job["updatedAt"] = datetime.datetime.now()
-
-
-def _get_translate_job(job_id):
-    with _translate_jobs_lock:
-        return dict(_translate_jobs.get(job_id) or {})
-
-
-def _cleanup_stale_translate_jobs():
-    cutoff = datetime.datetime.now() - datetime.timedelta(seconds=_EXTRACT_JOB_MAX_AGE_SECONDS)
-    with _translate_jobs_lock:
-        stale = [jid for jid, job in _translate_jobs.items() if job.get("updatedAt", cutoff) < cutoff]
-        for jid in stale:
-            _translate_jobs.pop(jid, None)
-
-
-def _run_translate_job(job_id, text, target_language):
-    llm_config = lease_engine.load_llm_config()
-    try:
-        translated, used_provider = lease_engine.translate_text(text, target_language, llm_config=llm_config)
-    except lease_engine.LeaseEngineError as err:
-        print(f"Translation LLM call failed on every configured provider, falling back: {err}")
-        translated, used_provider = None, None
-
-    if translated is not None:
-        method = f"llm-{used_provider}"
-    else:
-        method = "heuristic"
-        translated = (
-            f"[No LLM is configured, so this is the original text unchanged - "
-            f"set OPENAI_API_KEY/OPENROUTER_API_KEY in .env for a real translation "
-            f"into {target_language}.]\n\n{text[:4000]}"
-        )
-    _set_translate_job(job_id, status="done", translatedText=translated[:100000], method=method)
 
 
 def _run_analyze_job(job_id, text, fallback_name):
@@ -3299,8 +3253,6 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/auth/email-status": self._handle_auth_email_status,
             "/api/lease/extract-status": self._handle_lease_extract_status,
             "/api/lease/analyze-status": self._handle_lease_analyze_status,
-            "/api/translation/translate-status": self._handle_translation_translate_status,
-            "/api/translation/generate-pdf-status": self._handle_translation_generate_pdf_status,
             "/api/lease/list": self._handle_lease_list,
             "/api/translation/list": self._handle_translation_list,
             "/api/lease/review-data": self._handle_lease_review_get,
@@ -3836,21 +3788,12 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/rules/update-approved": self._handle_rules_update_approved,
             "/api/lease/generate-pdf": self._handle_lease_generate_pdf,
             "/api/translation/upload": self._handle_translation_upload,
-            "/api/translation/translate-start": self._handle_translation_translate_start,
-            "/api/translation/generate-pdf-start": self._handle_translation_generate_pdf_start,
-            "/api/translation/save-output": self._handle_translation_save_output,
-            "/api/translation/save-offline-docx": self._handle_translation_save_offline_docx,
             "/api/translation/vision-proxy": self._handle_translation_vision_proxy,
+            "/api/translation/azure-start": self._handle_translation_azure_start,
+            "/api/translation/azure-result": self._handle_translation_azure_result,
             "/api/translation/inpaint-proxy": self._handle_translation_inpaint_proxy,
-            "/api/translation/generate-pdf": self._handle_translation_generate_pdf,
-            "/api/translation/analyze-strategy": self._handle_translation_analyze_strategy,
-            "/api/translation/process-aspose": self._handle_translation_process_aspose,
-            "/api/translation/aspose-convert": self._handle_translation_aspose_convert,
-            "/api/translation/detect-pdf-content": self._handle_translation_detect_pdf_content,
             "/api/admin/solution-lab/list": self._handle_admin_solution_lab_list,
             "/api/admin/solution-lab/apply": self._handle_admin_solution_lab_apply,
-            "/api/translation/inject-translation": self._handle_translation_inject_translation,
-            "/api/translation/review": self._handle_translation_review,
             "/api/translation/docx-to-pdf": self._handle_translation_docx_to_pdf,
             "/api/test/aspose-translate": self._handle_aspose_test_translate,
             "/api/ocr/process-router": self._handle_ocr_process_router,
@@ -4714,98 +4657,6 @@ class Handler(SimpleHTTPRequestHandler):
 
         return 200, {"ok": True, "stagingPath": _rel_to_root(out_path), "originalFileName": original_name}
 
-    def _handle_translation_translate_start(self, body):
-        text = body.get("text") or ""
-        target_language = body.get("targetLanguage") or "English"
-
-        _cleanup_stale_translate_jobs()
-        job_id = uuid.uuid4().hex
-        _set_translate_job(job_id, status="running")
-        thread = threading.Thread(target=_run_translate_job, args=(job_id, text, target_language), daemon=True)
-        thread.start()
-
-        return 200, {"ok": True, "jobId": job_id}
-
-    def _handle_translation_translate_status(self, query):
-        job_id = (query.get("jobId", [""])[0])
-        job = _get_translate_job(job_id)
-        if not job:
-            return self._send_json(404, {"error": "Unknown or expired job"})
-        payload = {"ok": True, "status": job.get("status", "running")}
-        if job.get("status") == "done":
-            payload["translatedText"] = job.get("translatedText", "")
-            payload["method"] = job.get("method", "heuristic")
-        elif job.get("status") == "error":
-            payload["error"] = job.get("error", "Translation failed")
-        return self._send_json(200, payload)
-
-    def _handle_translation_save_output(self, body):
-        user_id = _safe_id(self._resolve_user_id(body))
-        doc_name = lease_engine.sanitize_lease_name(body.get("docName"))
-        original_text = body.get("originalText") or ""
-        translated_text = body.get("translatedText") or ""
-        target_language = body.get("targetLanguage") or ""
-        translation_method = body.get("translationMethod") or "heuristic"
-        staging_path = body.get("stagingPath")
-        original_file_name = _safe_filename(body.get("originalFileName"), "document.pdf")
-
-        staged_abs = self._resolve_staging_path(staging_path)
-        folder = _user_dir(user_id, "Translation", doc_name)
-        os.makedirs(folder, exist_ok=True)
-
-        final_name = original_file_name
-        final_path = os.path.join(folder, final_name)
-        if os.path.exists(final_path):
-            stem, ext = os.path.splitext(final_name)
-            final_name = f"{stem}_{uuid.uuid4().hex[:6]}{ext}"
-            final_path = os.path.join(folder, final_name)
-        shutil.move(staged_abs, final_path)
-
-        translated_txt_path = os.path.join(folder, "Translated.txt")
-        with open(translated_txt_path, "w", encoding="utf-8") as f:
-            f.write(translated_text)
-
-        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
-        output_json_path = os.path.join(folder, "Output.json")
-        with open(output_json_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "docName": doc_name,
-                "userId": user_id,
-                "targetLanguage": target_language,
-                "translationMethod": translation_method,
-                "originalText": original_text[:20000],
-                "translatedText": translated_text[:20000],
-                "sourceDocument": _rel_to_root(final_path),
-                "createdAt": now_iso,
-            }, f, indent=2, ensure_ascii=False)
-
-        return 200, {"ok": True, "docFolder": _rel_to_root(folder)}
-
-    def _handle_translation_save_offline_docx(self, body):
-        """OFFLINE (Hybrid-off): docx BROWSER me bana (Test.html ka exact
-        pdf.js logic), yahan sirf base64 blob ko Output.docx me save karte
-        hain. Koi server extraction/vision NAHI. File Manager + download
-        link flow automatically use hota hai."""
-        user_id = _safe_id(self._resolve_user_id(body))
-        doc_name = lease_engine.sanitize_lease_name(body.get("docName"))
-        b64 = body.get("docxBase64") or ""
-        if "," in b64[:64]:
-            b64 = b64.split(",", 1)[1]
-        try:
-            raw = base64.b64decode(b64)
-        except Exception as err:
-            return 400, {"error": f"Invalid docx data: {err}"}
-        if len(raw) < 200:
-            return 400, {"error": "Empty/invalid document generated offline"}
-        folder = _user_dir(user_id, "Translation", doc_name)
-        os.makedirs(folder, exist_ok=True)
-        docx_path = os.path.join(folder, "Output.docx")
-        with open(docx_path, "wb") as f:
-            f.write(raw)
-        print(f"[translation:{doc_name}] offline docx saved ({len(raw)} bytes) - no API used")
-        return 200, {"ok": True, "outputDocx": _rel_to_root(docx_path),
-                     "outputFormat": "docx", "mode": "offline-browser"}
-
     def _handle_translation_vision_proxy(self, body):
         """OPTION A — browser-side Hybrid vision OCR ka secure proxy. Browser
         {model, messages} bhejta hai; server .env ki OPENROUTER_API_KEY laga
@@ -4821,6 +4672,11 @@ class Handler(SimpleHTTPRequestHandler):
         if not isinstance(messages, list) or not messages:
             return 400, {"error": "messages[] required"}
         model = body.get("model") or orc.get("model") or "openai/gpt-4o"
+        # The translation engine asks for its fallback model with this word; the
+        # real model name is the server's OPENROUTER_BACKUP_MODEL (if it is not
+        # set, the main model is simply tried again).
+        if model == "__server_backup__":
+            model = (os.environ.get("OPENROUTER_BACKUP_MODEL") or "").strip() or orc.get("model") or "openai/gpt-4o"
         payload = {
             "model": model,
             "temperature": body.get("temperature", 0),
@@ -4862,6 +4718,94 @@ class Handler(SimpleHTTPRequestHandler):
             return e.code, {"error": f"OpenRouter HTTP {e.code}: {detail}"}
         except Exception as e:
             return 502, {"error": f"Vision proxy failed: {e}"}
+
+    def _azure_di_config(self):
+        endpoint = (os.environ.get("AZURE_DI_ENDPOINT") or "").strip().rstrip("/")
+        key = (os.environ.get("AZURE_DI_KEY") or "").strip()
+        return endpoint, key
+
+    def _handle_translation_azure_start(self, body):
+        """Azure Document Intelligence (prebuilt-read) for scanned pages of a
+        translation PDF. The browser sends {pdfBase64, pages}; the endpoint and
+        key stay in the server environment (AZURE_DI_ENDPOINT / AZURE_DI_KEY)
+        and never reach the browser. Returns {opId}; the result is fetched with
+        /api/translation/azure-result."""
+        import urllib.request, urllib.error, urllib.parse
+        self._authenticated_user_id()   # logged-in users only (this spends the Azure quota)
+        endpoint, key = self._azure_di_config()
+        if not endpoint or not key:
+            return 503, {"error": "Azure OCR is not configured on the server (AZURE_DI_ENDPOINT / AZURE_DI_KEY)."}
+        b64 = body.get("pdfBase64")
+        if not b64 or not isinstance(b64, str):
+            return 400, {"error": "pdfBase64 is required"}
+        try:
+            pdf = base64.b64decode(b64)
+        except Exception:
+            return 400, {"error": "pdfBase64 is not valid base64"}
+        pages = str(body.get("pages") or "").strip()
+        if pages and not re.fullmatch(r"[0-9,\-]{1,200}", pages):
+            return 400, {"error": "pages is not valid"}
+        api_version = (os.environ.get("AZURE_DI_API_VERSION") or "2024-11-30").strip()
+        attempts = [
+            ("documentintelligence", api_version),
+            ("formrecognizer", "2023-07-31"),
+        ]
+        last_err = ""
+        for family, ver in attempts:
+            url = f"{endpoint}/{family}/documentModels/prebuilt-read:analyze?api-version={urllib.parse.quote(ver)}"
+            if pages:
+                url += "&pages=" + urllib.parse.quote(pages)
+            req = urllib.request.Request(url, data=pdf, method="POST", headers={
+                "Ocp-Apim-Subscription-Key": key, "Content-Type": "application/pdf"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    op = resp.headers.get("Operation-Location") or ""
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                last_err = f"Azure HTTP {e.code}: {detail}"
+                if e.code == 404:
+                    continue
+                return 502, {"error": last_err}
+            except Exception as e:
+                return 502, {"error": f"Azure request failed: {e}"}
+            m = re.search(r"/analyzeResults/([0-9A-Za-z-]{8,80})", op)
+            if not m:
+                return 502, {"error": "Azure accepted the file but returned no operation id."}
+            return 200, {"opId": f"{family}|{ver}|{m.group(1)}"}
+        return 502, {"error": last_err or "Azure did not accept the request."}
+
+    def _handle_translation_azure_result(self, body):
+        """Poll an Azure OCR operation started by azure-start. The Azure URL is
+        rebuilt here from the operation id (family|api-version|id), never taken
+        from the browser."""
+        import urllib.request, urllib.error, urllib.parse
+        self._authenticated_user_id()   # logged-in users only (this spends the Azure quota)
+        endpoint, key = self._azure_di_config()
+        if not endpoint or not key:
+            return 503, {"error": "Azure OCR is not configured on the server (AZURE_DI_ENDPOINT / AZURE_DI_KEY)."}
+        m = re.fullmatch(r"(documentintelligence|formrecognizer)\|([0-9A-Za-z.\-]{4,30})\|([0-9A-Za-z-]{8,80})", str(body.get("opId") or ""))
+        if not m:
+            return 400, {"error": "opId is not valid"}
+        family, ver, op_id = m.groups()
+        url = f"{endpoint}/{family}/documentModels/prebuilt-read/analyzeResults/{op_id}?api-version={urllib.parse.quote(ver)}"
+        req = urllib.request.Request(url, headers={"Ocp-Apim-Subscription-Key": key})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return 502, {"error": f"Azure HTTP {e.code}"}
+        except Exception as e:
+            return 502, {"error": f"Azure request failed: {e}"}
+        status = data.get("status")
+        if status == "succeeded":
+            return 200, {"status": "succeeded", "analyzeResult": data.get("analyzeResult")}
+        if status == "failed":
+            return 200, {"status": "failed", "error": json.dumps(data.get("error") or {})[:400]}
+        return 200, {"status": status or "running"}
 
     def _handle_translation_inpaint_proxy(self, body):
         """WITH IMAGE — Gemini 2.5 Flash Image (nano-banana) se text removal.
@@ -5048,220 +4992,6 @@ class Handler(SimpleHTTPRequestHandler):
         out_b64 = _b64.b64encode(enc.tobytes()).decode("ascii")
         print(f"[translation] with-image: cv2 fallback cleaned {painted} region(s)")
         return 200, {"ok": True, "imageBase64": out_b64, "method": "cv2", "painted": painted}
-
-    # ------------------------------------------------------------------
-    # PERMANENT FIX for "Request to /api/translation/generate-pdf failed":
-    # root cause = poora hybrid pipeline (ensemble = 4x vision calls/page)
-    # EK synchronous HTTP request me chal raha tha — multi-minute job par
-    # gateway/browser timeout guaranteed hai. Fix = wahi background-job +
-    # polling pattern jo translate-start/-status pehle se use karta hai.
-    # Purana sync endpoint backward-compat ke liye intact hai.
-    # ------------------------------------------------------------------
-    def _handle_translation_generate_pdf_start(self, body):
-        _cleanup_stale_translate_jobs()
-        job_id = "pdfjob-" + secrets.token_hex(8)
-        _set_translate_job(job_id, status="running")
-
-        def _worker():
-            try:
-                result = self._handle_translation_generate_pdf(body)
-                # sync handler _send_json(...) return karta ho ya dict —
-                # dono shape handle karo
-                if isinstance(result, dict):
-                    _set_translate_job(job_id, status="done", result=result)
-                else:
-                    _set_translate_job(job_id, status="done", result={"ok": True})
-            except Exception as err:
-                import traceback; traceback.print_exc()
-                _set_translate_job(job_id, status="error", error=str(err) or "Document generation failed")
-
-        threading.Thread(target=_worker, daemon=True).start()
-        return self._send_json(200, {"ok": True, "jobId": job_id})
-
-    def _handle_translation_generate_pdf_status(self, query):
-        job_id = (query.get("jobId", [""])[0])
-        job = _get_translate_job(job_id)
-        if not job:
-            return self._send_json(404, {"error": "Unknown or expired job"})
-        payload = {"ok": True, "status": job.get("status", "running")}
-        if job.get("status") == "done":
-            payload["result"] = job.get("result") or {"ok": True}
-        elif job.get("status") == "error":
-            payload["error"] = job.get("error", "Document generation failed")
-        return self._send_json(200, payload)
-
-    def _handle_translation_generate_pdf(self, body):
-        user_id = _safe_id(self._resolve_user_id(body))
-        doc_name = lease_engine.sanitize_lease_name(body.get("docName"))
-
-        folder = _user_dir(user_id, "Translation", doc_name)
-        output_json_path = os.path.join(folder, "Output.json")
-        if not os.path.isfile(output_json_path):
-            raise ValueError("Output.json not found - run save-output first")
-
-        with open(output_json_path, "r", encoding="utf-8") as f:
-            output_data = json.load(f)
-
-        pdf_path = os.path.join(folder, "Output.pdf")
-        # Item 6 - prefer the layout-preserving renderer (surgically edits
-        # the ORIGINAL PDF, keeping images/logos/signatures/tables exactly
-        # as they were) whenever the original source file is still there
-        # and has a real text layer to work from; falls back to the plain
-        # reflowed report otherwise (scanned/image-only source, or the
-        # original file is missing for some reason) rather than failing
-        # outright.
-        source_rel = output_data.get("sourceDocument")
-        source_abs = os.path.join(ROOT_DIR, source_rel) if source_rel else None
-        target_language = output_data.get("targetLanguage", "")
-        hybrid_mode = bool(body.get("hybrid"))
-        # Workflow spec: Hybrid ON = full API pipeline, Vision + High
-        # Accuracy + Ensemble sab INTERNALLY default ON (UI me checkbox
-        # nahi). Admin ek jagah se ensemble off kar sake, iske liye const.
-        ENSEMBLE_DEFAULT_ON = True
-        pipeline_options = {
-            "withImage": bool(body.get("withImage", True)),
-            "highAccuracy": True,
-            "ensemble": bool(body.get("ensemble", ENSEMBLE_DEFAULT_ON)),
-            "withVision": True,
-        }
-        if not hybrid_mode:
-            # OFFLINE spec: koi API call nahi — scanned PDF par vision
-            # fallback bhi NAHI. Text-based PDF ka extracted (original)
-            # text hi reflow deliverable banta hai.
-            target_language = "original"
-            output_data["targetLanguage"] = "original"
-        # Output file format the user picked in the UI: "docx" (default,
-        # keep the editable Word file as the deliverable) or "pdf". When
-        # docx is requested we do NOT run the final DOCX->PDF conversion.
-        output_format = str(body.get("outputFormat", "docx")).lower()
-        if output_format not in ("docx", "pdf"):
-            output_format = "docx"
-        source_is_pdf = bool(source_abs and os.path.isfile(source_abs) and source_abs.lower().endswith(".pdf"))
-        used_layout_preserving = False
-        mode_used = "reflow"
-        translation_diagnostics = {"requestedMode": "hybrid" if hybrid_mode else "simple"}
-
-        if hybrid_mode and source_is_pdf:
-            # HYBRID (checkbox checked): layout-preserving - surgically
-            # edit the original PDF. On scanned/photo sources the OCR
-            # bounding boxes are kept but recognition+translation runs
-            # through the vision LLM (page image = ground truth), which
-            # is what makes this path usable on photographs at all.
-            try:
-                progress_msgs = []
-                def _prog(msg):
-                    progress_msgs.append(msg)
-                    print(f"[translation:{doc_name}] {msg}")
-                # New layout-preserving pipeline (12-step flow). It writes
-                # the editable DOCX itself and, for pdf output, converts.
-                import translate_pipeline
-                out_path = translate_pipeline.translate_document(
-                    source_abs, pdf_path, target_language,
-                    output_format=output_format,
-                    diagnostics=translation_diagnostics, progress=_prog,
-                    options=pipeline_options)
-                translation_diagnostics["progressLog"] = progress_msgs
-                # The pipeline may return a .docx even if pdf_path was a
-                # .pdf name; record what was actually produced.
-                if out_path.lower().endswith(".docx"):
-                    translation_diagnostics["editableDocx"] = out_path
-                used_layout_preserving = True
-                mode_used = "hybrid-layout-preserving"
-            except Exception as err:
-                import traceback; traceback.print_exc()
-                print(f"Hybrid layout-preserving translation not possible for {doc_name}, falling back to reflow: {err}")
-                translation_diagnostics["fatalError"] = str(err)
-        elif (not hybrid_mode) and source_is_pdf and not lease_engine.pdf_has_text_layer(source_abs):
-            # OFFLINE spec violation: scanned/image PDF without API — process
-            # possible nahi. User ko clear message, koi vision call nahi.
-            translation_diagnostics["fatalError"] = (
-                "This PDF is scanned/image-based — offline (Hybrid off) mode "
-                "only processes text-based PDFs. Enable Hybrid and retry.")
-            print(f"[translation:{doc_name}] offline mode: scanned PDF rejected (no API calls allowed)")
-        elif (not hybrid_mode) and source_is_pdf:
-            # OFFLINE spec: No_Hybrid.html (Test.html offline mode) jaisa
-            # output — pdfplumber text layer se positioned textboxes,
-            # original text, ZERO API calls.
-            try:
-                import translate_pipeline
-                offline_docx = os.path.join(folder, "Output.docx")
-                translate_pipeline.build_offline_original_docx(
-                    source_abs, offline_docx,
-                    lambda m: print(f"[translation:{doc_name}] {m}"))
-                used_layout_preserving = True
-                mode_used = "offline-layout-original"
-                translation_diagnostics["editableDocx"] = offline_docx
-                try:
-                    translate_pipeline._docx_to_pdf(offline_docx, pdf_path)
-                except Exception as e2:
-                    print(f"[translation:{doc_name}] offline docx->pdf preview skipped: {e2}")
-            except Exception as err:
-                import traceback; traceback.print_exc()
-                translation_diagnostics["offlineLayoutError"] = str(err)
-                # fallback: neeche wala purana reflow path chal jayega
-        elif False and lease_engine.llm_is_configured():
-            # SIMPLE (checkbox unchecked) on a scanned/photo PDF: bypass
-            # Tesseract entirely - the vision model reads each page image
-            # directly (like Google Lens) and the output is a clean
-            # reflowed document. Accurate text, original layout not kept.
-            try:
-                lease_engine.generate_vision_translation_pdf(
-                    source_abs, pdf_path, target_language, doc_name=doc_name,
-                    diagnostics=translation_diagnostics)
-                mode_used = "simple-vision"
-            except Exception as err:
-                print(f"Vision translation not possible for {doc_name}, falling back to reflow: {err}")
-                translation_diagnostics["fatalError"] = str(err)
-        # SIMPLE on a digital PDF (real text layer): the extracted text is
-        # already accurate, so the existing reflow of Output.json's
-        # translatedText is the right answer - no vision call needed.
-        if mode_used == "reflow" and not used_layout_preserving:
-            lease_engine.generate_translation_pdf(output_json_path, pdf_path)
-
-        # The hybrid layout-preserving path also writes an editable
-        # Output.docx next to Output.pdf. When the user asked for docx,
-        # that Word file IS the deliverable and no DOCX->PDF conversion
-        # is needed (the PDF is still generated as a preview/fallback but
-        # the download defaults to the docx).
-        docx_path = os.path.join(folder, "Output.docx")
-        has_docx = os.path.isfile(docx_path)
-        # NON-hybrid paths (reflow / simple-vision) don't produce a
-        # layout docx. If the user asked for docx there, build a clean
-        # reflowed Word file directly from the translated text - so a
-        # Simple-mode job also honours the docx choice instead of always
-        # returning a PDF.
-        if output_format == "docx" and not has_docx:
-            try:
-                lease_engine.generate_translation_docx(output_json_path, docx_path)
-                has_docx = os.path.isfile(docx_path)
-            except Exception as err:
-                print(f"Could not build reflow DOCX for {doc_name}: {err}")
-                translation_diagnostics["docxError"] = str(err)
-        deliver_format = output_format if (output_format == "pdf" or has_docx) else "pdf"
-        primary_path = docx_path if (deliver_format == "docx" and has_docx) else pdf_path
-
-        threading.Thread(
-            target=_push_file_to_connected_storage,
-            args=(user_id, primary_path, f"{doc_name} - Translation.{deliver_format}"),
-            daemon=True,
-        ).start()
-
-        # Turn each debug artifact's disk path into a web-relative URL so
-        # the activity log can link to it (original page images, the exact
-        # prompt sent to the model, the raw model response, the parsed JSON
-        # layout, and the reconstructed clean background).
-        for art in translation_diagnostics.get("artifacts", []):
-            try:
-                if art.get("path"):
-                    art["url"] = "/" + _rel_to_root(art["path"]).lstrip("/")
-            except Exception:
-                pass
-
-        return 200, {"ok": True, "outputPdf": _rel_to_root(pdf_path),
-                     "outputDocx": _rel_to_root(docx_path) if has_docx else None,
-                     "outputFormat": deliver_format,
-                     "layoutPreserving": used_layout_preserving, "mode": mode_used,
-                     "diagnostics": translation_diagnostics}
 
     def _handle_translation_download(self, query):
         user_id = _safe_id(self._resolve_user_id_query(query))
@@ -6707,54 +6437,6 @@ class Handler(SimpleHTTPRequestHandler):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def _handle_translation_analyze_strategy(self, body):
-        """REAL Translation service entry point (not the admin test
-        route) implementing the requested routing rule: PDFs with
-        tables or background colors get Aspose.Words Cloud's
-        structure-aware conversion + real translation; everything else
-        gets the existing client-side pdf.js pipeline. Reuses
-        ocr_router.analyze_pdf_for_ocr_strategy directly rather than a
-        second copy of the same table/background-detection logic - that
-        function's own docstring already states its decision is
-        document-generic, not OCR-specific, so there's nothing
-        OCR-specific to duplicate or diverge from here.
-
-        Same 2-endpoint shape as /api/ocr/analyze-strategy +
-        /api/ocr/process-router:
-          - "aspose"      -> call /api/translation/process-aspose
-                             (server-side, Aspose.Words Cloud +
-                             real LLM translation - see
-                             aspose_test_pipeline.run_full_test,
-                             already tested via the admin Aspose test
-                             route before being wired here for real use)
-          - "lightweight" -> use the EXISTING client-side
-                             window.__translationEngine.buildOfflineDocxBlob
-                             (js/engine-translation.js, pdf.js-based)
-                             directly, no server round trip - falling
-                             back automatically to buildHybridDocxBlob
-                             (vision-based OCR) if that throws the
-                             existing "scanned/image-based" signal,
-                             exactly mirroring how ocr-service.js
-                             already handles that fallback."""
-        pdf_b64 = body.get("pdfBase64")
-        file_name = _safe_filename(body.get("fileName"), "document.pdf")
-        if not pdf_b64:
-            raise ValueError("pdfBase64 is required")
-
-        import ocr_router
-
-        tmp_dir = tempfile.mkdtemp(prefix="translation_analyze_")
-        try:
-            pdf_path = os.path.join(tmp_dir, _safe_filename(file_name))
-            with open(pdf_path, "wb") as f:
-                f.write(base64.b64decode(pdf_b64))
-            analysis = ocr_router.analyze_pdf_for_ocr_strategy(pdf_path)
-            return 200, {"ok": True, "analysis": analysis, "strategy": analysis["strategy"]}
-        except Exception as err:
-            return 200, {"ok": False, "error": str(err)}
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
     def _handle_admin_solution_lab_list(self, body):
         """NEW, per explicit direction: "admin panel-claude me mujhe har
         issue ke label aur select box add karo solution ke liye, mujhe
@@ -6831,221 +6513,6 @@ class Handler(SimpleHTTPRequestHandler):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def _handle_translation_detect_pdf_content(self, body):
-        """NEW, per explicit direction: replaces the manual "Use
-        Aspose?" confirmation dialog for PDF uploads with an automatic,
-        content-based decision. Checks every page of the uploaded PDF
-        for a real table or a background/embedded image (via
-        pdfplumber, already used elsewhere in this codebase for real
-        PDF structure analysis - not a guess or a new dependency) - if
-        ANY page has either, Aspose is the right choice (it handles
-        tables and images properly); if no page has either, the
-        document is plain text and the lighter pdf.js/vision pipeline
-        is sufficient. Returns per-page detail too, so the client can
-        log which page triggered the decision, not just the final
-        boolean."""
-        pdf_b64 = body.get("pdfBase64")
-        if not pdf_b64:
-            raise ValueError("pdfBase64 is required")
-
-        tmp_dir = tempfile.mkdtemp(prefix="translation_detect_pdf_")
-        try:
-            pdf_path = os.path.join(tmp_dir, "input.pdf")
-            with open(pdf_path, "wb") as f:
-                f.write(base64.b64decode(pdf_b64))
-
-            import pdfplumber
-
-            pages_with_tables = []
-            pages_with_images = []
-            with pdfplumber.open(pdf_path) as pdf:
-                for i, page in enumerate(pdf.pages):
-                    if page.find_tables():
-                        pages_with_tables.append(i + 1)
-                    if page.images:
-                        pages_with_images.append(i + 1)
-
-            has_table_or_image = bool(pages_with_tables or pages_with_images)
-            return 200, {
-                "ok": True,
-                "recommendAspose": has_table_or_image,
-                "pagesWithTables": pages_with_tables,
-                "pagesWithImages": pages_with_images,
-            }
-        except Exception as err:
-            return 200, {"ok": False, "error": str(err)}
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def _handle_translation_aspose_convert(self, body):
-        """FIRST STEP ONLY of the real Translation service's pipeline,
-        per explicit direction: on start, Translation now unconditionally
-        sends the source PDF to Aspose.Words Cloud and gets back the
-        converted Word document - nothing else yet (no translation, no
-        further processing). Reuses aspose_test_pipeline.
-        run_structure_only_test (pure PDF->DOCX conversion + the already
-        -fixed structural cleanup passes - header bars, headings, table
-        indent/duplicate rows - but zero LLM/translation calls), the SAME
-        function already exercised via the admin Aspose test route's
-        "structure" mode, rather than a second copy of the conversion
-        call. Later steps (JSON extraction, translation, RTL/LTR margin
-        mirroring, injection, review) are deliberately NOT implemented
-        here yet - to be wired in only per further explicit instruction,
-        not assumed or built ahead of that direction."""
-        file_name = _safe_filename(body.get("fileName"), "document.pdf")
-        pdf_b64 = body.get("pdfBase64")
-        if not pdf_b64:
-            raise ValueError("pdfBase64 is required")
-
-        import aspose_test_pipeline as asp_test
-
-        tmp_dir = tempfile.mkdtemp(prefix="translation_aspose_convert_")
-        try:
-            pdf_path = os.path.join(tmp_dir, _safe_filename(file_name))
-            with open(pdf_path, "wb") as f:
-                f.write(base64.b64decode(pdf_b64))
-            output_path = os.path.join(tmp_dir, "output.docx")
-
-            try:
-                result = asp_test.run_structure_only_test(pdf_path, output_path)
-            except asp_test.AsposeNotConfiguredError as err:
-                return 200, {"ok": False, "asposeNotConfigured": True, "error": str(err)}
-
-            with open(result["output_path"], "rb") as f:
-                output_b64 = base64.b64encode(f.read()).decode()
-
-            return 200, {
-                "ok": True,
-                "outputBase64": output_b64,
-                "outputFileName": os.path.splitext(file_name)[0] + ".docx",
-                "appendixTablesMerged": result.get("appendix_tables_merged"),
-                "ambiguousTableWidthFixed": result.get("ambiguous_table_width_fixed"),
-                "rowLevelIndentOverridesFixed": result.get("row_level_indent_overrides_fixed"),
-                "cellWidthMismatchesFixed": result.get("cell_width_mismatches_fixed"),
-            }
-        except Exception as err:
-            return 200, {"ok": False, "error": str(err)}
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def _handle_translation_inject_translation(self, body):
-        """STEP 2 ONLY, per explicit direction: takes a docx that has
-        ALREADY been through step 1 (see _handle_translation_aspose_
-        convert - Aspose conversion, already deployed and tested) and
-        injects the actual translation into it - reuses
-        aspose_test_pipeline.translate_existing_docx, which itself
-        reuses _translate_docx_segments_in_place (the same, already-
-        tested translation-injection logic rebuild_docx_with_
-        translated_text uses), just starting from an existing DOCX
-        instead of converting from a PDF itself. Deliberately does NOT
-        run the RTL/LTR direction-fixing step (table column order,
-        margin mirroring) - explicitly excluded per direction, to be
-        wired in only later as its own separate step."""
-        file_name = _safe_filename(body.get("fileName"), "document.docx")
-        docx_b64 = body.get("docxBase64")
-        target_language = body.get("targetLanguage") or "English"
-        if not docx_b64:
-            raise ValueError("docxBase64 is required")
-
-        import aspose_test_pipeline as asp_test
-
-        tmp_dir = tempfile.mkdtemp(prefix="translation_inject_")
-        try:
-            docx_path = os.path.join(tmp_dir, _safe_filename(file_name))
-            with open(docx_path, "wb") as f:
-                f.write(base64.b64decode(docx_b64))
-            output_path = os.path.join(tmp_dir, "output.docx")
-
-            result = asp_test.translate_existing_docx(docx_path, target_language, output_path)
-
-            with open(result["output_path"], "rb") as f:
-                output_b64 = base64.b64encode(f.read()).decode()
-
-            return 200, {
-                "ok": True,
-                "outputBase64": output_b64,
-                "outputFileName": os.path.splitext(file_name)[0] + "-translated.docx",
-                "segmentsTranslated": result.get("segments_translated"),
-                "segmentsSkipped": result.get("segments_skipped"),
-                "translationProviders": result.get("translation_providers"),
-                "translationRequestResponseLog": result.get("translation_request_response_log"),
-                "rightIndentFixed": result.get("right_indent_fixed"),
-                "shadingPromoted": result.get("shading_promoted"),
-                "centerAlignmentFixed": result.get("center_alignment_fixed"),
-                "continuationParagraphsMerged": result.get("continuation_paragraphs_merged"),
-                "clauseSpacingFixed": result.get("clause_spacing_fixed"),
-                "negativeUsableWidthFixed": result.get("negative_usable_width_fixed"),
-                "narrowColumnsFixed": result.get("narrow_columns_fixed"),
-                "tableColumnsReversed": result.get("table_columns_reversed"),
-                "articleNumbersConverted": result.get("article_numbers_converted"),
-                "headerLabelsFixed": result.get("header_labels_fixed"),
-                "duplicateFieldLabelsRemoved": result.get("duplicate_field_labels_removed"),
-                "numberedListStartsSplit": result.get("numbered_list_starts_split"),
-                "labelValuePairsSplit": result.get("label_value_pairs_split"),
-                "articleSpacingFixed": result.get("article_spacing_fixed"),
-                "rowHeightAutofitFixed": result.get("row_height_autofit_fixed"),
-                "anomalousHeaderShadingFixed": result.get("anomalous_header_shading_fixed"),
-                "cellVerticalAlignmentFixed": result.get("cell_vertical_alignment_fixed"),
-                "headerAlignmentFixed": result.get("header_alignment_fixed"),
-                "cellAlignmentByLengthFixed": result.get("cell_alignment_by_length_fixed"),
-                "cellPaddingAsymmetryFixed": result.get("cell_padding_asymmetry_fixed"),
-                "withinCellDuplicateLabelFixed": result.get("within_cell_duplicate_label_fixed"),
-                "paragraphShadingMismatchFixed": result.get("paragraph_shading_mismatch_fixed"),
-            }
-        except Exception as err:
-            return 200, {"ok": False, "error": str(err)}
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def _handle_translation_review(self, body):
-        """STEP 3 (document reviewer), per explicit direction: takes
-        BOTH the original (step 1's Aspose-converted, untranslated)
-        document AND the translated (step 2's output) document, and
-        runs aspose_test_pipeline.review_and_fix_translation - which
-        identifies every line/object in the original, stores their
-        structural fingerprints, finds every real issue (formatting,
-        style, background, ordering, LTR/RTL direction) versus the
-        translated output, builds a full issue+solution list, and
-        applies every fix - returning both the itemized review list and
-        the corrected document."""
-        file_name = _safe_filename(body.get("fileName"), "document.docx")
-        original_b64 = body.get("originalDocxBase64")
-        translated_b64 = body.get("translatedDocxBase64")
-        target_language = body.get("targetLanguage") or "English"
-        if not original_b64:
-            raise ValueError("originalDocxBase64 is required")
-        if not translated_b64:
-            raise ValueError("translatedDocxBase64 is required")
-
-        import aspose_test_pipeline as asp_test
-
-        tmp_dir = tempfile.mkdtemp(prefix="translation_review_")
-        try:
-            original_path = os.path.join(tmp_dir, "original.docx")
-            with open(original_path, "wb") as f:
-                f.write(base64.b64decode(original_b64))
-            translated_path = os.path.join(tmp_dir, "translated.docx")
-            with open(translated_path, "wb") as f:
-                f.write(base64.b64decode(translated_b64))
-            output_path = os.path.join(tmp_dir, "reviewed.docx")
-
-            issues, _ = asp_test.review_and_fix_translation(original_path, translated_path, target_language, output_path)
-
-            with open(output_path, "rb") as f:
-                output_b64 = base64.b64encode(f.read()).decode()
-
-            return 200, {
-                "ok": True,
-                "outputBase64": output_b64,
-                "outputFileName": os.path.splitext(file_name)[0] + "-reviewed.docx",
-                "issues": issues,
-                "issueCount": len(issues),
-            }
-        except Exception as err:
-            return 200, {"ok": False, "error": str(err)}
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
     def _handle_translation_docx_to_pdf(self, body):
         """NEW, per explicit direction: supports the "No Aspose" branch
         when the user uploaded a Word document instead of a PDF for
@@ -7087,55 +6554,6 @@ class Handler(SimpleHTTPRequestHandler):
                 "ok": True,
                 "pdfBase64": pdf_b64,
                 "pdfFileName": os.path.splitext(file_name)[0] + ".pdf",
-            }
-        except Exception as err:
-            return 200, {"ok": False, "error": str(err)}
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def _handle_translation_process_aspose(self, body):
-        """REAL Translation service's Aspose path - reuses
-        aspose_test_pipeline.run_full_test (Aspose structure conversion
-        + real in-place LLM translation), the SAME function already
-        exercised via the admin-only /api/test/aspose-translate route,
-        now wired here for actual user-facing Translation requests
-        rather than duplicating that pipeline a second time. Never fails
-        outright just because Aspose credentials aren't configured -
-        reports that clearly via asposeNotConfigured so the caller can
-        fall back to the client-side pdf.js path instead of the request
-        simply erroring out."""
-        file_name = _safe_filename(body.get("fileName"), "document.pdf")
-        pdf_b64 = body.get("pdfBase64")
-        target_language = body.get("targetLanguage") or "English"
-        if not pdf_b64:
-            raise ValueError("pdfBase64 is required")
-
-        import aspose_test_pipeline as asp_test
-
-        tmp_dir = tempfile.mkdtemp(prefix="translation_aspose_")
-        try:
-            pdf_path = os.path.join(tmp_dir, _safe_filename(file_name))
-            with open(pdf_path, "wb") as f:
-                f.write(base64.b64decode(pdf_b64))
-            output_path = os.path.join(tmp_dir, "output.docx")
-
-            try:
-                result = asp_test.run_full_test(pdf_path, target_language, output_path)
-            except asp_test.AsposeNotConfiguredError as err:
-                return 200, {"ok": False, "asposeNotConfigured": True, "error": str(err)}
-
-            with open(result["output_path"], "rb") as f:
-                output_b64 = base64.b64encode(f.read()).decode()
-
-            return 200, {
-                "ok": True,
-                "outputBase64": output_b64,
-                "outputFileName": "translation-" + os.path.splitext(file_name)[0] + ".docx",
-                "segmentsTranslated": result.get("segments_translated"),
-                "segmentsSkipped": result.get("segments_skipped"),
-                "translationProviders": result.get("translation_providers"),
-                "totalSeconds": result.get("total_seconds"),
-                "log": result.get("log"),
             }
         except Exception as err:
             return 200, {"ok": False, "error": str(err)}

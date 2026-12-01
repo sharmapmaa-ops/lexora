@@ -111,6 +111,10 @@
          the Free Services tools need no server round-trip and cost nothing. -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js"></script>
+    <!-- Translation engine: Tesseract.js (OCR fallback for scanned pages) and a regenerator runtime
+         (fontkit's Indic / Khmer / Myanmar shapers need it). Both must load before js/engine-translation.js. -->
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+    <script src="js/regenerator-runtime.js?v=regenerator-2026-12-01"></script>
     <!-- SheetJS: writes real .xlsx workbooks for Data Extraction output. -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
@@ -131,7 +135,7 @@
          confused with another's. Each has its OWN version query string -
          bump ONLY the one(s) actually changed, not all five, so it stays
          possible to tell exactly which service's engine was last updated. -->
-    <script src="js/engine-translation.js?v=engine-translation-2026-09-30f"></script>
+    <script src="js/engine-translation.js?v=engine-translation-2026-12-01"></script>
     <script src="js/engine-ocr.js?v=engine-ocr-2026-08-20b"></script>
     <script src="js/engine-dataextraction.js?v=engine-dataextraction-2026-08-20b"></script>
     <script src="js/engine-bai2.js?v=engine-bai2-2026-08-20b"></script>
@@ -146,7 +150,7 @@
     <script src="js/bai2.js?v=20260809d"></script>
     <script src="js/storage-destinations.js?v=20260809d"></script>
     <script src="js/paid-calculators.js?v=20260809d"></script>
-    <script src="js/app.js?v=20260809j"></script>
+    <script src="js/app.js?v=20261201a"></script>
 
 </body>
 </html>
