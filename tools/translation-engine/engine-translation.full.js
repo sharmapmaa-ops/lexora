@@ -5241,7 +5241,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
       'R19. STATUS: every entry in your output must carry a "status". If the entry\'s text is ALREADY entirely in ' + targetLanguage + ' (so nothing needs translating), set "status": "skip" and return its text unchanged in translated_text. Otherwise set "status": "translate". Never skip an entry that is only partly in ' + targetLanguage + '; mixed text is "translate" (R13).',
       'R20. GROUPSTATUS: each entry carries a "group_id". After the entries you also get a GROUPS list: for every group_id, the texts of ALL boxes of that group (including boxes that are not among the entries). Judge each group from those texts, counting only letters (digits, punctuation and spaces are NOT counted): "RTL letters" = Arabic-script (Arabic, Persian, Urdu) letters, "LTR letters" = Latin letters. If the group has MORE THAN 3 RTL letters AND MORE THAN 3 LTR letters, its groupstatus is "multi". If it has only RTL letters (3 or fewer LTR), its groupstatus is "RTL". If it has only LTR letters (3 or fewer RTL), its groupstatus is "LTR". If it has no letters at all, its groupstatus is "none". Every entry of the same group_id gets the same groupstatus.',
       'R21. LEGAL REGISTER (only when the entry is part of a contract or other legal text): write it the way a lawyer drafts in ' + targetLanguage + ', not word for word. In English: "shall" for an obligation, "may" for a permission, "may not" / "shall not" for a prohibition, "entered into by and between", "represented by", "hereinafter referred to as". A long chain of conditions is written as clear, parallel conditions, but who must do what, who may do what, every exception ("except", "unless"), every condition ("if", "provided that") and every reservation ("without prejudice to") stays exactly as in the source: never add, drop, soften or strengthen one. Not legal text: ignore this rule.',
-      'R16. Do NOT repeat the source text in your output — we already have it. Return only id, status, groupstatus and translated_text per entry, nothing else.',
+      'R22. LEGAL FORCE FLAG (only for legal text): if, in ' + targetLanguage + ', you could NOT keep the exact legal force of the source in an entry — an obligation, a permission, a prohibition, an exception, a condition, a reservation, or a "must be in writing" requirement was weakened, strengthened, merged or lost because the language has no equivalent or the sentence had to be restructured — add to that entry "legal_force_issue": "<one short sentence saying what>". If every one of these was kept exactly, do NOT add the field at all.',
+      'R16. Do NOT repeat the source text in your output — we already have it. Return only id, status, groupstatus and translated_text per entry (plus legal_force_issue only when R22 applies), nothing else.',
       'R17. FORMATTING MARKUP: source text may contain <b></b> (bold), <i></i> (italic), <u></u> (underline) tags around specific words/phrases. In translated_text, wrap the CORRESPONDING translated words with the SAME tags — same meaning, not necessarily the same word order or word count. Do not add tags where the source had none, and do not drop tags that were present.',
       'R18. NUMBER FORMAT RULE. Scope: convert a spelled-out number word (one, two, three, four, ...) to its digit form (1, 2, 3, 4, ...) ONLY when it is part of a reference label, i.e. when it follows a structural keyword: Article, Section, Clause, Chapter, Part, Schedule, Annexure, Appendix, Exhibit, Option, Step, Point, Rule, Item, Line, Column, Row, Figure, Table, Question, Answer. Pattern: keyword + spelled-out number. Arabic equivalents follow the same rule: the labels (المادة، البند، الفقرة، الجزء، الفصل، الباب، الملحق، الجدول، الشكل، الخيار، الخطوة، النقطة، القاعدة، العنصر، السطر، العمود، الصف، السؤال، الإجابة) followed by an Arabic cardinal number word (واحد، اثنان، ثلاثة، أربعة، خمسة، ستة، سبعة، ثمانية، تسعة، عشرة) become digits. Arabic ordinals used as the number of a reference label (المادة الثانية، المادة الثالثة، المادة الرابعة، البند الأول) ARE reference labels: convert to digits (Article 2, Article 3, Article 4, Clause 1), never Article Two / Article Three. Arabic ordinals in ordinary prose (الطرف الأول = the first party) stay unchanged. DO convert: Article one -> Article 1; Option two -> Option 2; Section three -> Section 3; Step four -> Step 4. DO NOT convert (keep the original word form) in all other cases: prose and narrative (There are three reasons); counts and quantities (two apples, five members); ordinals (first, second, third); dates, times, years and measurements; idioms and natural usage; any number word that is not part of a reference label. Examples that stay unchanged: There are three options available. / The first chapter was interesting. / Two people agreed. / We discussed five points in the meeting. Ambiguity rule: if it is unclear whether a number word is a reference label or ordinary text, keep the original word form. Golden rule: convert word-numbers to digits only when they function as a document-structure reference label; everywhere else keep the words exactly as written. Digits already present in the source stay as they are.',
       '',
@@ -5317,7 +5318,9 @@ The translated document must preserve the legal/practical meaning, effect, struc
     (list || []).forEach(function (t) {
       const key = t && keyByShort[String(t.id)];
       if (!key || typeof t.translated_text !== 'string') return;
-      regions.push({ region_id: key, translation_groups: [{ group_order: 1, translated_text: t.translated_text, groupstatus: normGroupStatus(t.groupstatus), status: (String(t.status || '').toLowerCase() === 'skip' ? 'skip' : 'translate') }] });
+      const grp = { group_order: 1, translated_text: t.translated_text, groupstatus: normGroupStatus(t.groupstatus), status: (String(t.status || '').toLowerCase() === 'skip' ? 'skip' : 'translate') };
+      if (typeof t.legal_force_issue === 'string' && t.legal_force_issue.trim()) grp.legal_force_issue = t.legal_force_issue.trim().substring(0, 300);
+      regions.push({ region_id: key, translation_groups: [grp] });
     });
     return { regions: regions, truncated: finishReason === 'length' || !list };
   }
@@ -5702,6 +5705,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     // ---- Call 2: translation of the groups, page-wise, 4 pages at a time ----
     const textByUnit = new Map();
     const groupStatusByUnit = new Map();   // unit key -> "multi" | "RTL" | "LTR" (as returned by the translator)
+    const legalFlagByUnit = new Map();     // unit key -> short note when the translator itself said it could not keep the legal force (R22)
     const skipUnits = new Set();   // groups the model marked status "skip" (already in the target language)
     const callOnce = function (batch, maxTokens) { return callGroupTranslationOnce(model, targetLanguage, maxTokens, batch); };
     const pageOrder = [];
@@ -5734,6 +5738,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
           textByUnit.set(key, t);
           if (groups[0].status === 'skip') skipUnits.add(key); else skipUnits.delete(key);
           if (groups[0].groupstatus) groupStatusByUnit.set(key, groups[0].groupstatus);
+          if (groups[0].legal_force_issue) legalFlagByUnit.set(key, groups[0].legal_force_issue); else legalFlagByUnit.delete(key);
         }
       });
     }
@@ -5777,6 +5782,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         const t = groups && groups[0] && groups[0].translated_text;
         if (typeof t === 'string' && !looksLikelyUntranslated(t, targetLanguage)) { textByUnit.set(key, t); if (groups[0].status === 'skip') skipUnits.add(key); }
         if (typeof t === 'string' && groups[0].groupstatus) groupStatusByUnit.set(key, groups[0].groupstatus);
+        if (typeof t === 'string' && groups[0].legal_force_issue) legalFlagByUnit.set(key, groups[0].legal_force_issue);
       });
       stillBad = units.filter(unitLooksUntranslated);
     }
@@ -5825,11 +5831,15 @@ The translated document must preserve the legal/practical meaning, effect, struc
 
     // ---- Meaning check (local test, then the reviewer ONLY on the groups at risk) ----
     await (async function semanticPass() {
-      if (targetCode !== 'en') { onLog('Meaning check skipped - it covers Arabic source text translated into English.'); return; }
+      // Two sources of "at risk": (1) the local word test - Arabic source into English only; (2) the translator's own
+      // flag (R22 "legal_force_issue"), which works for every source and target language. Only flagged groups reach
+      // the reviewer, so a clean document costs no extra call.
+      function localRisks(u) { return targetCode === 'en' ? semanticRisks(u.blue_boxes[0].markupText || u.blue_boxes[0].text, textByUnit.get(u.region_id)) : []; }
       const risky = [];
       units.forEach(function (u) {
         if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return;
-        const r = semanticRisks(u.blue_boxes[0].markupText || u.blue_boxes[0].text, textByUnit.get(u.region_id));
+        const r = localRisks(u).slice();
+        if (legalFlagByUnit.has(u.region_id)) r.push('the translator reports: ' + legalFlagByUnit.get(u.region_id));
         if (r.length) risky.push({ u: u, risks: r });
       });
       if (!risky.length) { onLog('Meaning check: no group at risk (obligation / prohibition / exception / condition / reservation / written form kept in every group).'); return; }
@@ -5860,7 +5870,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
           onLog('Meaning check could not complete (' + e.message + ') - the groups are kept as they are.', 'warn');
         }
       }
-      const still = risky.filter(function (x) { return semanticRisks(x.u.blue_boxes[0].markupText || x.u.blue_boxes[0].text, textByUnit.get(x.u.region_id)).length; });
+      const still = risky.filter(function (x) { return localRisks(x.u).length; });   // only the local word test can re-check a result; flags from the translator are settled by the reviewer
       onLog('Meaning check: ' + fixed + ' translation(s) corrected' + (kept ? ', ' + kept + ' correction(s) refused by the number/tag test' : '') + '; ' + still.length + ' group(s) still flagged' +
         (still.length ? ' for a human check (page ' + Array.from(new Set(still.map(function (x) { return x.u._pageNum; }))).sort(function (a, b) { return a - b; }).join(', ') + ')' : '') + '.', still.length ? 'warn' : 'info');
     })();
@@ -6105,16 +6115,16 @@ The translated document must preserve the legal/practical meaning, effect, struc
     if (_abort) init.signal = _abort.signal;
     const r = await fetch(url, init);
     let j = {}; try { j = await r.json(); } catch (e) {}
-    if (!r.ok) { const err = new Error((j && j.error) || ('HTTP ' + r.status)); err.status = r.status; throw err; }
+    if (!r.ok) { const err = new Error((j && j.error) || ('HTTP ' + r.status)); err.status = r.status; if (j && j.code) err.code = j.code; throw err; }
     return j;
   }
-  async function azureAnalyze(buf, cfg, pagesList) {
+  async function azureAnalyze(buf, cfg, pagesList, tier) {
     const pg = pagesList && pagesList.length ? pagesParam(pagesList) : '';
     let bin = '';
     const u8 = new Uint8Array(buf);
     for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
     let start;
-    try { start = await _serverJson('/api/translation/azure-start', { pdfBase64: btoa(bin), pages: pg }); }
+    try { start = await _serverJson('/api/translation/azure-start', { pdfBase64: btoa(bin), pages: pg, tier: tier === 'free' ? 'free' : 'paid' }); }
     catch (e) { if (e.status === 503) e.noRetry = true; throw e; }
     log('Azure OCR started - waiting for result...');
     const t0 = Date.now();
@@ -6903,6 +6913,43 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return await dst.save();
   }
 
+  // Reads the given pages with Azure. The free resource (if the server has one) takes them two pages at a time - that is all
+  // its tier gives per file; when it refuses (monthly pages used up, too many calls, not set up) the rest goes in ONE file to the
+  // paid resource. Every page that comes back is handed to onPages at once, so a failure later does not lose the earlier pages.
+  async function azureReadPages(buf, pagesList, cfg, onPages) {
+    const FREE_CHUNK = 2;
+    let remaining = pagesList.slice();
+    let freeOn = cfg.azureFree !== false;
+    while (remaining.length) {
+      checkStop();
+      const chunk = freeOn ? remaining.slice(0, FREE_CHUNK) : remaining.slice();
+      const tier = freeOn ? 'free' : 'paid';
+      log('Sending page(s) ' + pagesParam(chunk) + ' to Azure (' + (tier === 'free' ? 'free tier, 2 pages at a time' : 'paid tier, one file') + ')...');
+      const mini = await miniPdf(buf, chunk);
+      let result;
+      try {
+        result = await azureAnalyze(mini.buffer.slice(mini.byteOffset, mini.byteOffset + mini.byteLength), cfg, null, tier);
+      } catch (e) {
+        if (_abort && _abort.signal && _abort.signal.aborted) throw e;
+        if (tier === 'free') {
+          freeOn = false;
+          log('Azure free tier did not take page(s) ' + pagesParam(chunk) + ' (' + e.message + ') - the paid tier reads the remaining page(s).', 'warn');
+          continue;
+        }
+        throw e;
+      }
+      const got = [];
+      (result.pages || []).forEach(function (pg) {
+        const orig = chunk[(pg.pageNumber || 1) - 1];
+        if (!orig) return;
+        pg.pageNumber = orig; got.push(pg);
+      });
+      onPages(got);
+      remaining = remaining.filter(function (n) { return chunk.indexOf(n) < 0; });   // a page Azure left out of its answer is not asked again: Tesseract takes it
+      if (tier === 'paid') break;   // the paid call carried every remaining page: whatever it did not return goes to Tesseract
+    }
+  }
+
   async function ocrSearchablePdf(buf, cfg) {
     const sc = await findScannedPages(buf);
     if (sc.scanned.length === 0) {
@@ -6921,14 +6968,9 @@ The translated document must preserve the legal/practical meaning, effect, struc
       for (let attempt = 1; attempt <= azureTries && missing.length; attempt++) {
         checkStop();
         try {
-          log('Sending ' + missing.length + ' page(s) (' + pagesParam(missing) + ') to Azure in one file' + (attempt > 1 ? ' (try ' + attempt + '/' + azureTries + ')' : '') + '...');
-          const mini = await miniPdf(buf, missing);
-          const result = await azureAnalyze(mini.buffer.slice(mini.byteOffset, mini.byteOffset + mini.byteLength), cfg, null);
-          const sent = missing.slice();
-          (result.pages || []).forEach(function (pg) {
-            const orig = sent[(pg.pageNumber || 1) - 1];
-            if (!orig || engines[orig]) return;
-            pg.pageNumber = orig; engines[orig] = 'azure'; ocrPages.push(pg);
+          log('Azure OCR for ' + missing.length + ' page(s) (' + pagesParam(missing) + ')' + (attempt > 1 ? ' (try ' + attempt + '/' + azureTries + ')' : '') + '...');
+          await azureReadPages(buf, missing, cfg, function (got) {
+            got.forEach(function (pg) { if (!engines[pg.pageNumber]) { engines[pg.pageNumber] = 'azure'; ocrPages.push(pg); } });
           });
           missing = sc.scanned.filter(function (n) { return !engines[n]; });
           if (missing.length) log('Azure gave no result for page(s) ' + pagesParam(missing) + '.', 'warn');

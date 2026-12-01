@@ -846,6 +846,7 @@ def _static_path_allowed(path):
 
 # Translation / OCR limits.
 TRANSLATION_MAX_BYTES = 10 * 1024 * 1024   # source file a user uploads for translation
+_azure_free_blocked_until = [0.0]          # unix time until which the free Azure resource is not tried again
 AZURE_MAX_PDF_BYTES = 20 * 1024 * 1024     # PDF sent to Azure OCR (must fit MAX_BODY_BYTES as base64)
 
 # Private engines + prompt text (py/private is never served as a static file).
@@ -4843,9 +4844,16 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as e:
             return 502, {"error": f"Vision proxy failed: {e}"}
 
-    def _azure_di_config(self):
-        endpoint = (os.environ.get("AZURE_DI_ENDPOINT") or "").strip().rstrip("/")
-        key = (os.environ.get("AZURE_DI_KEY") or "").strip()
+    def _azure_di_config(self, tier="paid"):
+        """tier "paid": AZURE_DI_ENDPOINT / AZURE_DI_KEY (e.g. a Standard S0 resource).
+        tier "free": AZURE_DI_FREE_ENDPOINT / AZURE_DI_FREE_KEY (an F0 resource: the browser sends it
+        two pages at a time, and the paid resource takes over when it is used up)."""
+        if tier == "free":
+            endpoint = (os.environ.get("AZURE_DI_FREE_ENDPOINT") or "").strip().rstrip("/")
+            key = (os.environ.get("AZURE_DI_FREE_KEY") or "").strip()
+        else:
+            endpoint = (os.environ.get("AZURE_DI_ENDPOINT") or "").strip().rstrip("/")
+            key = (os.environ.get("AZURE_DI_KEY") or "").strip()
         return endpoint, key
 
     def _handle_translation_azure_start(self, body):
@@ -4856,8 +4864,16 @@ class Handler(SimpleHTTPRequestHandler):
         /api/translation/azure-result."""
         import urllib.request, urllib.error, urllib.parse
         self._authenticated_user_id()   # logged-in users only (this spends the Azure quota)
-        endpoint, key = self._azure_di_config()
+        tier = "free" if str(body.get("tier") or "") == "free" else "paid"
+        if tier == "free":
+            # the free resource is optional; when it is missing, used up or rate-limited the browser asks again with tier "paid"
+            now = time.time()
+            if now < _azure_free_blocked_until[0]:
+                return 409, {"error": "The free Azure OCR resource is used up for now.", "code": "free_unavailable"}
+        endpoint, key = self._azure_di_config(tier)
         if not endpoint or not key:
+            if tier == "free":
+                return 409, {"error": "No free Azure OCR resource is configured.", "code": "free_unavailable"}
             return 503, {"error": "Azure OCR is not configured on the server (AZURE_DI_ENDPOINT / AZURE_DI_KEY)."}
         b64 = body.get("pdfBase64")
         if not b64 or not isinstance(b64, str):
@@ -4895,13 +4911,24 @@ class Handler(SimpleHTTPRequestHandler):
                 last_err = f"Azure HTTP {e.code}: {detail}"
                 if e.code == 404:
                     continue
+                if tier == "free":
+                    # 403 / 429 on the free tier = monthly pages used up or too many calls per minute
+                    if e.code == 403:
+                        _azure_free_blocked_until[0] = time.time() + 6 * 3600
+                    elif e.code == 429:
+                        _azure_free_blocked_until[0] = time.time() + 90
+                    return 409, {"error": last_err, "code": "free_unavailable"}
                 return 502, {"error": last_err}
             except Exception as e:
+                if tier == "free":
+                    return 409, {"error": f"Azure request failed: {e}", "code": "free_unavailable"}
                 return 502, {"error": f"Azure request failed: {e}"}
             m = re.search(r"/analyzeResults/([0-9A-Za-z-]{8,80})", op)
             if not m:
                 return 502, {"error": "Azure accepted the file but returned no operation id."}
-            return 200, {"opId": f"{family}|{ver}|{m.group(1)}"}
+            return 200, {"opId": f"{tier}|{family}|{ver}|{m.group(1)}"}
+        if tier == "free":
+            return 409, {"error": last_err or "Azure did not accept the request.", "code": "free_unavailable"}
         return 502, {"error": last_err or "Azure did not accept the request."}
 
     def _handle_translation_azure_result(self, body):
@@ -4910,13 +4937,13 @@ class Handler(SimpleHTTPRequestHandler):
         from the browser."""
         import urllib.request, urllib.error, urllib.parse
         self._authenticated_user_id()   # logged-in users only (this spends the Azure quota)
-        endpoint, key = self._azure_di_config()
-        if not endpoint or not key:
-            return 503, {"error": "Azure OCR is not configured on the server (AZURE_DI_ENDPOINT / AZURE_DI_KEY)."}
-        m = re.fullmatch(r"(documentintelligence|formrecognizer)\|([0-9A-Za-z.\-]{4,30})\|([0-9A-Za-z-]{8,80})", str(body.get("opId") or ""))
+        m = re.fullmatch(r"(free|paid)\|(documentintelligence|formrecognizer)\|([0-9A-Za-z.\-]{4,30})\|([0-9A-Za-z-]{8,80})", str(body.get("opId") or ""))
         if not m:
             return 400, {"error": "opId is not valid"}
-        family, ver, op_id = m.groups()
+        tier, family, ver, op_id = m.groups()
+        endpoint, key = self._azure_di_config(tier)
+        if not endpoint or not key:
+            return 503, {"error": "Azure OCR is not configured on the server (AZURE_DI_ENDPOINT / AZURE_DI_KEY)."}
         url = f"{endpoint}/{family}/documentModels/prebuilt-read/analyzeResults/{op_id}?api-version={urllib.parse.quote(ver)}"
         req = urllib.request.Request(url, headers={"Ocp-Apim-Subscription-Key": key})
         try:

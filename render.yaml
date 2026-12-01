@@ -53,6 +53,10 @@ services:
         sync: false
       - key: AZURE_DI_KEY
         sync: false
+      - key: AZURE_DI_FREE_ENDPOINT
+        sync: false
+      - key: AZURE_DI_FREE_KEY
+        sync: false
       - key: SMTP_HOST
         value: smtp.gmail.com
       - key: SMTP_PORT

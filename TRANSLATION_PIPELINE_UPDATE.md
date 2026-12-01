@@ -6,6 +6,7 @@ This zip is COMPLETE (every changed/new file compared with your original project
 ADD (same as before)
 - `AZURE_DI_ENDPOINT` - Azure Document Intelligence endpoint, e.g. `https://<name>.cognitiveservices.azure.com`
 - `AZURE_DI_KEY` - its key
+- optional `AZURE_DI_FREE_ENDPOINT` / `AZURE_DI_FREE_KEY` - a second, FREE (F0) Azure resource. When set, scanned pages are sent to it two at a time (the F0 limit per file); when it refuses (monthly pages used up, too many calls) the remaining pages go in one file to the paid resource above (`AZURE_DI_ENDPOINT` / `AZURE_DI_KEY`, e.g. Standard S0). Pages neither can read go to Tesseract. If the free variables are not set, everything goes to the paid resource.
 - optional `AZURE_DI_API_VERSION` (default `2024-11-30`)
 
 NO new variable in this update. Keep `OPENROUTER_API_KEY`, `OPENROUTER_MODEL=anthropic/claude-sonnet-5.5`, `OPENROUTER_BACKUP_MODEL=anthropic/claude-sonnet-4`, SMTP, ASPOSE_* and the rest.
@@ -52,5 +53,8 @@ to regenerate py/private/*. Never publish engine-translation.full.js or py/priva
 - Obfuscation makes copying hard, not impossible: the engine JS runs in the user's browser.
 - Real Azure, OpenRouter and Render were NOT tested here (mock Azure/OpenRouter were used; Tesseract.js was real). Test once with your real keys.
 - Word files were checked with LibreOffice, not MS Word.
-- Bold works for Latin, Arabic and the Indic/Thai/Khmer etc. script fonts; italic and bold for Chinese/Japanese/Korean and Cyrillic/Greek are not available (regular weight). Urdu uses the Amiri font.
+- Bold works for Latin, Arabic and the Indic/Thai/Khmer/Hebrew etc. script fonts; italic works for Latin and Arabic only. Bold for Chinese/Japanese/Korean and Cyrillic/Greek, and italic for every other script, are not available (regular weight is drawn). Urdu uses the Amiri font.
+- Tested on the Osool layout in 44 output languages (all that can write a PDF): inline bold/italic tags, paragraph margins and wrapping. Hungarian, Romanian, Bulgarian, Finnish, Swedish, Norwegian, Danish, Somali, Hausa, Yoruba, Zulu, Afrikaans and Filipino are in the language list but the engine only returns the translation JSON for them (no PDF font list entry).
+- Meaning check now works for every source/target language: the translator marks a group with "legal_force_issue" (prompt rule R22) when it could not keep an obligation / prohibition / exception / condition / reservation; only those groups (plus the Arabic->English word test) go to the reviewer, so a clean document costs no extra API call. The flag is the model's own opinion, not a proof.
+- Fixed after that test: Hebrew full stops/commas were drawn as empty boxes; Chinese/Japanese text without spaces did not wrap and ran off the page.
 - Word->PDF for Chinese/Japanese/Korean documents needs fonts-noto-cjk in the Dockerfile (not added: large).
