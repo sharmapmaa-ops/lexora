@@ -1238,7 +1238,7 @@
                                         <div class="drop-sub">or click to browse (${isTranslation ? 'PDF or Word' : 'PDF only'})</div>
 
                                     </div>
-                                    <div class="drop-meta">Maximum file size: <b>50MB</b> &nbsp;\u2022&nbsp; Supported: <b>${isTranslation ? 'PDF, DOCX' : 'PDF'}</b></div>
+                                    <div class="drop-meta">Maximum file size: <b>${isTranslation ? '10MB' : '50MB'}</b> &nbsp;\u2022&nbsp; Supported: <b>${isTranslation ? 'PDF, DOCX' : 'PDF'}</b></div>
                                     <input type="file" id="fileInput" multiple style="display:none;" accept="${isTranslation ? '.pdf,.docx' : '.pdf'}" onchange="handleFileUpload(event, '${serviceId}')" />
                                 </div>
                             </div>

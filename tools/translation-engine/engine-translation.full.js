@@ -58,7 +58,7 @@
       let txt = ''; try { txt = await resp.clone().text(); } catch (e) {}
       if (/reasoning is mandatory/i.test(txt)) {
         _reasoningRequired.add(modelKey);
-        log('This model does not allow reasoning "none" - using reasoning effort "low" for it.', 'warn');
+        log('This model does not allow reasoning "none" - using reasoning effort "low" for it.');
         payload.reasoning = { effort: 'low' };
         resp = await send(payload);
       }
@@ -189,7 +189,7 @@
     }
     const seq = ++_apiCallSeq;
     const what = label || 'Request';
-    log('API Call #' + seq + ' > Sent > ' + what + ' (model ' + (reqBody && reqBody.model || '-') + ', max_tokens ' + (reqBody && reqBody.max_tokens != null ? reqBody.max_tokens : '-') + ')');
+    log('API Call #' + seq + ' > Sent > ' + what + ' (model ' + (reqBody && reqBody.model || 'server default') + ', max_tokens ' + (reqBody && reqBody.max_tokens != null ? reqBody.max_tokens : '-') + ')');
     let resp;
     try {
       resp = await _fetchWithRetry(reqBody, seq, what);
@@ -216,7 +216,7 @@
     if (typeof u.completion_tokens === 'number') _apiUsage.output += u.completion_tokens;
     if (typeof reasoningTokens === 'number') _apiUsage.reasoning += reasoningTokens;
     if (typeof u.cost === 'number') { _apiUsage.cost += u.cost; _apiUsage.costKnown = true; }
-    log('API Call #' + seq + ' > Received > ' + what + ' (finish ' + (finish || '-') +
+    log('API Call #' + seq + ' > Received > ' + what + ' (model ' + (data.model || '-') + ', finish ' + (finish || '-') +
       ', input ' + (u.prompt_tokens != null ? u.prompt_tokens : '?') + ' tokens, output ' + (u.completion_tokens != null ? u.completion_tokens : '?') + ' tokens' +
       (reasoningTokens ? (', of which reasoning ' + reasoningTokens) : '') +
       (typeof u.cost === 'number' ? (', cost $' + u.cost.toFixed(6)) : '') + ')');
@@ -2458,7 +2458,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
         // text is anchored to (left-aligned -> to the right, right-aligned
         // -> to the left, centered -> both sides).
         const plainText = styledSpans.map(function (sp) { return sp.text || ''; }).join('').trim();
-        const singleToken = !!plainText && !/\s/.test(plainText);
+        const singleToken = !!plainText && !/\s/.test(plainText) && !NO_SPACE_SCRIPT_RE.test(plainText);   // Chinese/Japanese/Thai text has no spaces but must still wrap
         let tokenFontPt = fontSizePt;
         if (fontForChar && singleToken) {
           let tokenW = 0;
@@ -6069,7 +6069,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       cache.set(key, out);
       return out;
     }
-    return { fontFor: fontFor, drawable: drawable, isShaped: function (f) { return shaped.has(f); }, hasScript: scriptFont.size > 0, glyphFont: function (f) { return glyphSrc.get(f) || null; } };
+    return { fontFor: fontFor, drawable: drawable, hasGlyph: function (f, ch) { const fk = glyphSrc.get(f); if (!fk) return true; try { return !!fk.hasGlyphForCodePoint(ch.codePointAt(0)); } catch (e) { return true; } }, isShaped: function (f) { return shaped.has(f); }, hasScript: scriptFont.size > 0, glyphFont: function (f) { return glyphSrc.get(f) || null; } };
   }
 
   // ---------------- STEP 1: Azure OCR -> searchable PDF ----------------
@@ -7157,8 +7157,11 @@ The translated document must preserve the legal/practical meaning, effect, struc
             // a space or punctuation mark inside right-to-left text is written with the font of its neighbour letter
             let k = i - 1; while (k >= run.idx[0] && cls[k] !== 'R') k--;
             if (k < run.idx[0]) { k = i + 1; while (k <= run.idx[run.idx.length - 1] && cls[k] !== 'R') k++; }
-            if (k >= run.idx[0] && k <= run.idx[run.idx.length - 1]) f = fonts.fontFor(lineChars[k].ch, rc.bold, rc.italic);
             if (MIRROR_PAIRS[ch]) ch = MIRROR_PAIRS[ch];
+            if (k >= run.idx[0] && k <= run.idx[run.idx.length - 1]) {
+              const nf = fonts.fontFor(lineChars[k].ch, rc.bold, rc.italic);
+              if (fonts.hasGlyph(nf, ch)) f = nf;   // only when the neighbour's font really has this mark (Noto Hebrew has no "." -> would be a box)
+            }
           }
         }
         return { ch: fonts.drawable(f, ch), font: f, color: rc.color, u: !!rc.underline, isSp: rc.ch === ' ' };
