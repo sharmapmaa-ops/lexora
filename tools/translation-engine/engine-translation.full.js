@@ -6000,6 +6000,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     const shaped = new Set();
     if (amiri) Object.keys(amiri).forEach(function (k) { if (amiri[k]) shaped.add(amiri[k]); });
     const scriptFont = new Map();   // code point -> pdf-lib font
+    const scriptBold = new Map();   // code point -> bold pdf-lib font (script fonts that come with a bold file)
     if (scriptOpts && scriptOpts.chars) {
       const todo = [];
       scriptOpts.chars.forEach(function (ch) {
@@ -6020,14 +6021,19 @@ The translated document must preserve the legal/practical meaning, effect, struc
           wanted.get(e).push(cp);
         });
         const entries = Array.from(wanted.keys());
-        const bytes = await Promise.all(entries.map(async function (e) {
-          const url = e.file.charAt(0) === '/' ? e.file : '/fonts/' + e.file;
+        // regular file of every entry, then the bold file of the entries that have one
+        const jobs = [];
+        entries.forEach(function (e) { jobs.push({ e: e, file: e.file, bold: false }); });
+        if (!regularOnly) entries.forEach(function (e) { if (e.bold) jobs.push({ e: e, file: e.bold, bold: true }); });
+        const bytes = await Promise.all(jobs.map(async function (j) {
+          const url = j.file.charAt(0) === '/' ? j.file : '/fonts/' + j.file;
           const r = await fetch(url);
-          if (!r.ok) throw new Error('font ' + e.file + ' HTTP ' + r.status);
+          if (!r.ok) throw new Error('font ' + j.file + ' HTTP ' + r.status);
           return r.arrayBuffer();
         }));
-        for (let i = 0; i < entries.length; i++) {
-          const f = await doc.embedFont(bytes[i], { subset: !entries[i].full });   // CJK slices are WOFF (subset only); the other fonts are whole TTF files
+        for (let i = 0; i < jobs.length; i++) {
+          const ent = jobs[i].e;
+          const f = await doc.embedFont(bytes[i], { subset: !ent.full });   // CJK slices are WOFF (subset only); the other fonts are whole TTF files
           try {
             const fkf = f.embedder && f.embedder.font;
             if (fkf && !fkf.__safeLayout) {
@@ -6038,20 +6044,20 @@ The translated document must preserve the legal/practical meaning, effect, struc
               };
               fkf.__safeLayout = true;
             }
-            if (fkf && entries[i].full && entries[i].shape) glyphSrc.set(f, fkf);
+            if (fkf && ent.full && ent.shape) glyphSrc.set(f, fkf);
           } catch (e3) { /* keep the font's own layout */ }
-          if (entries[i].shape) shaped.add(f);
-          wanted.get(entries[i]).forEach(function (cp) { scriptFont.set(cp, f); });
+          if (ent.shape) shaped.add(f);
+          wanted.get(ent).forEach(function (cp) { (jobs[i].bold ? scriptBold : scriptFont).set(cp, f); });
         }
         if (missing.length) log(missing.length + ' character(s) have no font and are written as "?": ' + missing.slice(0, 12).join(' '), 'warn');
-        log('Fonts for ' + (scriptOpts.lang || 'the output') + ': ' + entries.length + ' font file(s) loaded.');
+        log('Fonts for ' + (scriptOpts.lang || 'the output') + ': ' + jobs.length + ' font file(s) loaded.');
       }
     }
     const cache = new Map();
     function variant(set, bold, italic) { return set[(bold ? 'b' : '') + (italic ? 'i' : '') || 'r']; }
     function fontFor(ch, bold, italic) {
       if (amiri && ARABIC_SCRIPT_RE.test(ch)) return variant(amiri, bold, italic) || variant(helv, bold, italic);
-      if (scriptFont.size) { const sf = scriptFont.get(ch.codePointAt(0)); if (sf) return sf; }
+      if (scriptFont.size) { const cpf = ch.codePointAt(0); const sf = (bold && scriptBold.get(cpf)) || scriptFont.get(cpf); if (sf) return sf; }
       return variant(helv, bold, italic);
     }
     // Helvetica (WinAnsi) throws on characters it cannot encode -> '?'.

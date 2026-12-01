@@ -52,5 +52,5 @@ to regenerate py/private/*. Never publish engine-translation.full.js or py/priva
 - Obfuscation makes copying hard, not impossible: the engine JS runs in the user's browser.
 - Real Azure, OpenRouter and Render were NOT tested here (mock Azure/OpenRouter were used; Tesseract.js was real). Test once with your real keys.
 - Word files were checked with LibreOffice, not MS Word.
-- Bold/italic is lost for non-Latin scripts; Urdu uses the Amiri font.
+- Bold works for Latin, Arabic and the Indic/Thai/Khmer etc. script fonts; italic and bold for Chinese/Japanese/Korean and Cyrillic/Greek are not available (regular weight). Urdu uses the Amiri font.
 - Word->PDF for Chinese/Japanese/Korean documents needs fonts-noto-cjk in the Dockerfile (not added: large).
