@@ -888,6 +888,29 @@
             // same instant, so the translation outputs are saved one after another.
             const _downloadGap = () => new Promise(r => setTimeout(r, 1200));
 
+            // Only the Final Output downloads by itself. Every other file of a
+            // translation run (response JSON, With Box PDF, detection report,
+            // searchable PDF) is kept here and shown as a button next to
+            // "Download Log" in the Activity Log; a click downloads it.
+            let _translationExtraFiles = [];
+            function _addTranslationExtraFile(kind, blob, filename) {
+                _translationExtraFiles.push({ kind: kind, blob: blob, name: filename });
+            }
+            function _buildExtraFilesButtons() {
+                if (!_translationExtraFiles.length) return '';
+                const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+                const many = new Set(_translationExtraFiles.map(f => f.name.split(' ')[0])).size > 1;
+                return _translationExtraFiles.map((f, i) => {
+                    const label = many ? `${f.kind} (${f.name.length > 18 ? f.name.slice(0, 18) + '...' : f.name})` : f.kind;
+                    return `<button onclick="downloadTranslationExtraFile(${i})" title="${esc(f.name)}">⬇️ ${esc(label)}</button>`;
+                }).join('');
+            }
+            window.downloadTranslationExtraFile = function(i) {
+                const f = _translationExtraFiles[i];
+                if (!f) { showWarning('This file is no longer available. Please run the translation again.'); return; }
+                _downloadBlobImmediately(f.blob, f.name);
+            };
+
             window.standaloneSmartDownload = async function(serviceId, blob, filename) {
                 const runCtx = await createStandaloneRunCtx(serviceId);
                 await runCtx.download(blob, filename);
@@ -1330,6 +1353,7 @@
                                     <h3>📋 Activity Log</h3>
                                     <div class="log-actions">
                                         <button onclick="downloadActivityLog()">⬇️ Download Log</button>
+                                        <span id="logExtraFiles" style="display:contents;">${isTranslation ? _buildExtraFilesButtons() : ''}</span>
                                     </div>
                                 </div>
                                 <div class="card-body">
@@ -1822,6 +1846,7 @@
                     showWarning('Processing is already running for this batch.');
                     return;
                 }
+                if (serviceId === 'translation') _translationExtraFiles = [];
                 let files = serviceId === 'translation' ? getMyTranslationFiles() : getMyLeaseFiles();
                 if (files.length === 0) {
                     showWarning('No files to process. Please upload files first.');
@@ -2862,24 +2887,27 @@
 
                                 _downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf');
                                 addActivity('translation', `${fl}System > Final Output file downloaded`, 'Info');
-                                await _downloadGap();
-                                // Final combined translation JSON (v18's
-                                // translate_response_ALL) downloads WITH the
-                                // Final Output, in place of the old
-                                // "Text-based" docx download.
+                                // Everything else is offered as a button in the
+                                // Activity Log (next to "Download Log").
                                 if (pdfjsResult.combinedResponse) {
                                     const jsonName = baseName + ' translate_response_ALL.json';
-                                    _downloadBlobImmediately(new Blob([JSON.stringify(pdfjsResult.combinedResponse, null, 2)], { type: 'application/json' }), jsonName);
-                                    addActivity('translation', `${fl}System > ${jsonName} downloaded`, 'Info');
-                                    await _downloadGap();
+                                    _addTranslationExtraFile('Response JSON', new Blob([JSON.stringify(pdfjsResult.combinedResponse, null, 2)], { type: 'application/json' }), jsonName);
                                 }
                                 // "With Box" PDF: the original PDF with the
                                 // detected region/blue boxes drawn on it.
                                 if (pdfjsResult.withBoxPdfBlob) {
-                                    const boxName = baseName + ' With Box.pdf';
-                                    _downloadBlobImmediately(pdfjsResult.withBoxPdfBlob, boxName);
-                                    addActivity('translation', `${fl}System > ${boxName} downloaded`, 'Info');
+                                    _addTranslationExtraFile('With Box PDF', pdfjsResult.withBoxPdfBlob, baseName + ' With Box.pdf');
                                 }
+                                // Detection report (JSON) of the detected regions per page.
+                                if (pdfjsResult.detectionReport) {
+                                    _addTranslationExtraFile('Detection Report', new Blob([JSON.stringify(pdfjsResult.detectionReport, null, 2)], { type: 'application/json' }), baseName + ' detection_report.json');
+                                }
+                                // Searchable PDF made by the OCR step (scanned uploads only).
+                                if (pdfjsResult.searchableBlob) {
+                                    _addTranslationExtraFile('Searchable PDF', pdfjsResult.searchableBlob, baseName + ' Searchable.pdf');
+                                }
+                                addActivity('translation', `${fl}System > Other files are ready - use the buttons next to Download Log`, 'Info');
+                                refreshServicePage('translation');
                                 // Every OpenRouter call this file made
                                 // (grouping, translation, retries, agent...).
                                 // Guarded: a stale cached engine file without
@@ -3273,6 +3301,7 @@
                             translationFiles = translationFiles.filter(f => f.userId !== CURRENT_USER_ID);
                             translationActivityLog = translationActivityLog.filter(a => a.userId !== CURRENT_USER_ID);
                             translationFileBlobs = {};
+                            _translationExtraFiles = [];
                         } else {
                             leaseFiles = leaseFiles.filter(f => f.userId !== CURRENT_USER_ID);
                             leaseActivityLog = leaseActivityLog.filter(a => a.userId !== CURRENT_USER_ID);
@@ -3358,6 +3387,11 @@
                 if (activityListEl) {
                     activityListEl.innerHTML = buildActivityLogRows(activityLog) ||
                         '<tr><td colspan="3" style="text-align:center;padding:15px;color:rgba(0,0,0,0.3);">No activities recorded.</td></tr>';
+                }
+
+                const extraFilesEl = document.getElementById('logExtraFiles');
+                if (extraFilesEl) {
+                    extraFilesEl.innerHTML = isTranslation ? _buildExtraFilesButtons() : '';
                 }
 
                 const agentsRow = document.getElementById('agentsTopRow');

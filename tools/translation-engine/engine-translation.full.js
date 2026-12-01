@@ -7565,15 +7565,16 @@ The translated document must preserve the legal/practical meaning, effect, struc
       if (turned) { work = turned; log('Turned page(s) were set upright first (page rotation / sideways text baked into the page).'); }
     } catch (x) { log('Could not straighten rotated pages: ' + (x && x.message || x), 'warn'); }
     const sc = await findScannedPages(work);
+    let searchableBlob = null;   // the OCR result (only when the file had scanned pages)
     if (sc.scanned.length) {
       log(sc.scanned.length + ' of ' + sc.numPages + ' page(s) are scanned (no text layer) - reading them with OCR first...');
       const r = await ocrSearchablePdf(work.slice(0), { azure: true, detectLanguages: true, model: model, tessLangs: 'eng', threshold: 70 });
-      if (r.blob) work = await r.blob.arrayBuffer();
+      if (r.blob) { searchableBlob = r.blob; work = await r.blob.arrayBuffer(); }
     }
-    if (keepOriginal) return { blob: new Blob([work], { type: 'application/pdf' }), combinedResponse: null, withBoxPdfBlob: null, usage: getApiCalls() };
+    if (keepOriginal) return { blob: new Blob([work], { type: 'application/pdf' }), combinedResponse: null, withBoxPdfBlob: null, searchableBlob: searchableBlob, detectionReport: null, usage: getApiCalls() };
     const detection = await detectContent(work.slice(0));
     const r = await translateToPdf(work.slice(0), detection, { model: model, targetLang: targetLang });
-    return { blob: r.blob, combinedResponse: r.combinedResponse, withBoxPdfBlob: detection.withBoxBlob, usage: r.usage };
+    return { blob: r.blob, combinedResponse: r.combinedResponse, withBoxPdfBlob: detection.withBoxBlob, searchableBlob: searchableBlob, detectionReport: detection.pages, usage: r.usage };
   }
 
   // OCR service entry point: scanned pages -> Azure (server) -> Tesseract for the pages Azure did not give.
