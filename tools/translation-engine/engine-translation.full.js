@@ -1612,6 +1612,21 @@ Return ONLY this JSON shape, nothing else, no commentary:
       line.maxFs = Math.max(line.maxFs, item.fontSize);
       line.yTop = Math.min(line.yTop, item.yTop);
     });
+    // A lone combining mark (an Arabic shadda / fatha drawn as its own item at a slightly different height) is not a line: it belongs to
+    // the line it sits over, so it no longer stands between two lines of one paragraph.
+    const MARK_ONLY = /^[\s\u064B-\u065F\u0670\u06D6-\u06ED\u0300-\u036F]*$/;
+    for (let li = lines.length - 1; li >= 0; li--) {
+      const ln = lines[li];
+      if (!ln.items.every(function (it) { return MARK_ONLY.test(String(it.str || '')) && String(it.str || '').trim().length > 0; })) continue;
+      let best = null, bestD = Infinity;
+      lines.forEach(function (o) {
+        if (o === ln) return;
+        const d = Math.abs(o.yTop - ln.yTop);
+        const ox = o.items.some(function (it) { return ln.items.some(function (m) { return m.x >= it.x - 1 && m.x <= it.x + it.width + 1; }); });
+        if (ox && d < bestD && d <= 2 * (o.maxFs || 10)) { best = o; bestD = d; }
+      });
+      if (best) { ln.items.forEach(function (it) { best.items.push(it); }); lines.splice(li, 1); }
+    }
     lines.forEach(function(ln) {
       ln.left = Math.min.apply(null, ln.items.map(function(it) { return it.x; }));
       ln.right = Math.max.apply(null, ln.items.map(function(it) { return it.x + it.width; }));
@@ -2436,7 +2451,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
         }
         // Picture page, a free-text paragraph: the translation may use the empty space under it (up to the next text below),
         // so a longer English text is not shrunk to the height of the Arabic lines it replaces.
-        if (picMedian && boxes.every(function (b) { return b.pic; }) && region.region_type === 'green') {
+        if (region.region_type === 'green') {
           const gx0 = Math.min.apply(null, boxes.map(function (b) { return b.naturalLeft != null ? b.naturalLeft : b.left; })), gx1 = Math.max.apply(null, boxes.map(function (b) { return b.naturalRight != null ? b.naturalRight : b.right; }));
           const gBottom = bottom;
           let nextTop = Infinity;
@@ -3590,6 +3605,18 @@ Return ONLY this JSON shape, nothing else, no commentary:
       const lineL = function (bl) { return Math.min.apply(null, textItems(bl).map(function (it) { return it.x; })); };
       const lineR = function (bl) { return Math.max.apply(null, bl.items.map(function (it) { return it.x + it.width; })); };
       const cut = bls.map(function (bl) { return bl.items.length >= 2 && splitLineAtBigGaps(bl).length > 1; });
+      // RTL paragraph lines (variant V1): an Arabic line cut only at a stretched word space (largest gap at most 2 font sizes) that sits
+      // next to a line with the same right edge which is not cut is one line of a justified paragraph, not two columns.
+      const rtlMaxGap = function (bl) { let g = 0; for (let k = 1; k < bl.items.length; k++) g = Math.max(g, bl.items[k].x - (bl.items[k - 1].x + bl.items[k - 1].width)); return g; };
+      const lineLm = function (bl) { return Math.min.apply(null, bl.items.map(function (it) { return it.x; })); };
+      const nearRtl = function (bl, i, j) {
+        const nb = bls[j], fs = bl.maxFontSize || 10;
+        if (!hasRtlItems(nb) || Math.abs(nb.yTop - bl.yTop) > 1.8 * fs) return false;
+        if (Math.abs(lineR(nb) - lineR(bl)) > 0.6 * fs) return false;
+        if (j < i && lineLm(nb) > lineLm(bl) + 0.6 * fs) return false;
+        if (j > i && lineLm(nb) < lineLm(bl) - 0.6 * fs) return false;
+        return true;
+      };
       const verdict = bls.map(function () { return false; });
       const near = function (bl, i, j) {
         const nb = bls[j], fs = bl.maxFontSize || 10;
@@ -3605,10 +3632,12 @@ Return ONLY this JSON shape, nothing else, no commentary:
       while (changed && guard++ < 50) {
         changed = false;
         bls.forEach(function (bl, i) {
-          if (verdict[i] || !cut[i] || hasRtlItems(bl)) return;
+          if (verdict[i] || !cut[i]) return;
+          const rtlLine = hasRtlItems(bl);
+          if (rtlLine && rtlMaxGap(bl) > 2 * (bl.maxFontSize || 10)) return;
           [i - 1, i + 1].forEach(function (j) {
             if (verdict[i] || j < 0 || j >= bls.length) return;
-            if ((!cut[j] || verdict[j]) && near(bl, i, j)) { verdict[i] = true; changed = true; }
+            if ((!cut[j] || verdict[j]) && (rtlLine ? nearRtl(bl, i, j) : near(bl, i, j))) { verdict[i] = true; changed = true; }
           });
         });
       }
@@ -5498,6 +5527,40 @@ The translated document must preserve the legal/practical meaning, effect, struc
   }
   function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || []).sort().join(''); }
 
+  // A label cell that already carries its English equivalent next to the
+  // source-language label ("<Arabic label> Expiry Date") comes back as
+  // "Expiry Date Expiry Date": the model translates the label and keeps the
+  // English that was already there. English that is already in the output
+  // language must stay as it is, and only once, so when the translation is the
+  // translated label followed by that same English text, only the English
+  // already in the document is kept. Only for an English output, only for
+  // short labels, and only when the translated label shares a word with the
+  // English text (a value such as "<label>: John Smith" never does).
+  function dropRepeatedEnglishTail(sourceText, translated, targetLanguage) {
+    if (!/^english\b/i.test(String(targetLanguage || '').trim())) return translated;
+    if (typeof translated !== 'string' || /</.test(translated)) return translated;
+    const src = String(sourceText || '').replace(/<\/?[a-zA-Z][^>]*>/g, '').replace(/\s+/g, ' ').trim();
+    const chars = Array.from(src);
+    const foreign = function (ch) { return /\p{L}/u.test(ch) && !/\p{Script=Latin}/u.test(ch); };
+    let cut = chars.length;
+    while (cut > 0 && !foreign(chars[cut - 1])) cut--;
+    if (cut === 0 || cut === chars.length) return translated;           // no foreign-script text, or no English after it
+    const head = chars.slice(0, cut).join('').trim();
+    const tail = chars.slice(cut).join('').replace(/^[\s|:;,.)(\]\[\-–—]+/, '').trim();
+    const words = function (t) { return t.split(/\s+/).filter(Boolean); };
+    if (!/\p{Script=Latin}/u.test(tail) || tail.replace(/[^\p{L}]/gu, '').length < 2) return translated;
+    if (words(tail).length > 6 || words(head).length > 8) return translated;
+    if (/\d{4,}|\[\[PII/.test(tail)) return translated;
+    const tr = translated.replace(/\s+/g, ' ').trim();
+    const norm = function (t) { return t.toLowerCase().replace(/\s+/g, ' '); };
+    if (norm(tr) === norm(tail) || !norm(tr).endsWith(norm(tail))) return translated;
+    const lead = tr.slice(0, tr.length - tail.length).trim();
+    const wordSet = function (t) { return new Set((t.toLowerCase().match(/[a-z]{3,}/g) || [])); };
+    const a = wordSet(lead), b = wordSet(tail);
+    let shared = false; a.forEach(function (w) { if (b.has(w)) shared = true; });
+    return shared ? tail : translated;
+  }
+
   async function translateRegionsV18(model, allRegions, targetLanguage) {
     const onLog = function (msg) { log(String(msg).trim()); };
     const targetCode = LANGUAGE_TO_BCP47[targetLanguage] || 'en';
@@ -5901,7 +5964,10 @@ The translated document must preserve the legal/practical meaning, effect, struc
           source_box_ids: u._boxIds,
           status: skipUnits.has(u.region_id) ? 'skip' : 'translate',
           groupstatus: finalStatusByGroupId.get(u._groupId) || '',
-          translated_text: textByUnit.has(u.region_id) ? textByUnit.get(u.region_id) : (u.blue_boxes[0].markupText || u.blue_boxes[0].text)
+          translated_text: textByUnit.has(u.region_id)
+            ? (skipUnits.has(u.region_id) ? textByUnit.get(u.region_id)
+              : dropRepeatedEnglishTail(u.blue_boxes.map(function (bb) { return bb.text; }).join(' '), textByUnit.get(u.region_id), targetLanguage))
+            : (u.blue_boxes[0].markupText || u.blue_boxes[0].text)
         };
       }));
     });

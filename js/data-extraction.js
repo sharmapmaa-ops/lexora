@@ -817,6 +817,7 @@ ${fields.map(function (f) { return `    ${JSON.stringify(f.header)}: "..."`; }).
     onPick: onPick,
     toggleSelect: toggleSelect,
     toggleAll: toggleAll,
+    isRunning: function () { return !!STATE.running; },
     clearAll: clearAll,
     start: start,
     exportOutput: exportOutput,

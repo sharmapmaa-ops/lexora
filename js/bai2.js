@@ -658,6 +658,7 @@
     onPick: onPick,
     toggleSelect: toggleSelect,
     toggleAll: toggleAll,
+    isRunning: function () { return !!STATE.running; },
     clearAll: clearAll,
     start: start,
     downloadOne: downloadOne,

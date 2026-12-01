@@ -573,6 +573,7 @@
     start: start,
     stop: stop,
     downloadOne: downloadOne,
+    isRunning: function () { return !!STATE.running; },
     leave: leave
   };
 })();

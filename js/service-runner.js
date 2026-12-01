@@ -572,16 +572,14 @@
     refresh(id);
   }
 
+  // The dragover highlight itself is handled for every upload zone in
+  // app.js (initGlobalDragAndDrop); these only allow the drop.
   function onDragOver(ev) {
     ev.preventDefault();
-    ev.stopPropagation();
-    if (ev.currentTarget) ev.currentTarget.classList.add('dragover');
   }
 
   function onDragLeave(ev) {
     ev.preventDefault();
-    ev.stopPropagation();
-    if (ev.currentTarget) ev.currentTarget.classList.remove('dragover');
   }
 
   function toggleAll(id, checked) {
@@ -724,6 +722,7 @@
     verifyConnection: verifyConnection,
     toggleSelect: toggleSelect,
     toggleAll: toggleAll,
+    isRunning: function (id) { return !!(STATE[id] && STATE[id].running); },
     clear: clear,
     start: start,
     startBatch: startBatch,

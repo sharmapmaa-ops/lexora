@@ -3976,3 +3976,42 @@ body { background: #ffffff; }
     scrollbar-gutter: stable !important;
     height: 280px !important;
 }
+
+
+/* ===================== DRAG & DROP UPLOAD STATE ===================== */
+/* Set by initGlobalDragAndDrop() in app.js: "file-dragging" on <body> while a
+   file is dragged over the page, "dragover" on the zone under the pointer. */
+.drop-zone { transition: border-color .15s ease, background-color .15s ease, box-shadow .15s ease; position: relative; }
+
+body.file-dragging .service-card .drop-zone:not(.dragover),
+body.file-dragging .file-list-card .drop-zone:not(.dragover),
+body.file-dragging .drop-zone:not(.dragover) {
+    border-color: var(--ds-blue);
+    background: #f2f7ff;
+}
+
+.drop-zone.dragover,
+.service-card .drop-zone.dragover,
+.file-list-card .drop-zone.dragover {
+    border-style: solid;
+    border-color: var(--ds-blue);
+    background: #e6efff;
+    box-shadow: 0 0 0 4px rgba(18,87,245,.16);
+}
+
+/* children never steal the drag events, so the highlight cannot flicker */
+.drop-zone.dragover * { pointer-events: none; }
+
+.drop-zone.dragover::after {
+    content: 'Release to upload';
+    position: absolute;
+    right: 12px;
+    top: 10px;
+    font-size: .72rem;
+    font-weight: 700;
+    color: #fff;
+    background: var(--ds-blue);
+    padding: 3px 9px;
+    border-radius: 999px;
+    pointer-events: none;
+}

@@ -1958,6 +1958,15 @@
                 processState.isPaused = false;
                 processState.isComplete = false;
                 processState.stopped = false;
+                // Which service this run belongs to, and the language chosen
+                // right now - the run must not depend on the page still being
+                // open (the user may open another service while it runs).
+                processState.serviceId = serviceId;
+                processState.runLang = null;
+                if (serviceId === 'translation') {
+                    const _runLs = document.getElementById('translationLangSelect');
+                    processState.runLang = (_runLs && _runLs.value) || null;
+                }
                 // Translation: every selected file (re)runs regardless of
                 // prior status, so the progress label's total is the full
                 // selected count. Lease-abstraction still skips completed/
@@ -2726,7 +2735,7 @@
                     // stale value would silently translate into the wrong
                     // language, not just display the wrong one).
                     const langSelectNow = document.getElementById('translationLangSelect');
-                    const targetLanguage = (langSelectNow && langSelectNow.value) || file.targetLang || 'English';
+                    const targetLanguage = processState.runLang || (langSelectNow && langSelectNow.value) || file.targetLang || 'English';
                     file.targetLang = targetLanguage;
                     // Image is ALWAYS included behind the text now (no
                     // checkbox). Cleaning is automatic and decided inside the
@@ -11336,19 +11345,10 @@
 
                 const serviceId = activeSubItemId === 'translation' ? 'translation' : 'lease-abstraction';
 
-                dropZone.addEventListener('dragover', function(e) {
-                    e.preventDefault();
-                    this.classList.add('dragover');
-                });
-
-                dropZone.addEventListener('dragleave', function(e) {
-                    e.preventDefault();
-                    this.classList.remove('dragover');
-                });
-
+                // The highlight states (dragover / file-dragging) are handled
+                // for every upload zone in initGlobalDragAndDrop() below.
                 dropZone.addEventListener('drop', function(e) {
                     e.preventDefault();
-                    this.classList.remove('dragover');
                     const files = e.dataTransfer.files;
                     if (files.length > 0) {
                         const mockEvent = { target: { files: files } };
@@ -11356,6 +11356,77 @@
                     }
                 });
             }
+
+            // Drag-and-drop state for EVERY upload zone (.drop-zone), in one
+            // place. While a file is dragged anywhere over the page all zones
+            // light up ("file-dragging" on <body>); the zone under the pointer
+            // gets "dragover". A zone that is disabled (a run is in progress,
+            // pointer-events: none) never highlights and refuses the drop. A
+            // file dropped outside a zone no longer makes the browser open it.
+            // Zones with their own drop handler (Translation, Lease, tools run
+            // by ServiceRunner) keep handling the drop themselves; for zones
+            // without one the files are handed to the zone's own file input.
+            function initGlobalDragAndDrop() {
+                if (window.__lexoraDndInit) return;
+                window.__lexoraDndInit = true;
+                let depth = 0;
+                const hasFiles = function (e) {
+                    const t = e.dataTransfer && e.dataTransfer.types;
+                    return !!t && Array.prototype.indexOf.call(t, 'Files') !== -1;
+                };
+                const zoneOf = function (e) {
+                    return (e.target && e.target.closest) ? e.target.closest('.drop-zone') : null;
+                };
+                const usable = function (zone) {
+                    return !!zone && window.getComputedStyle(zone).pointerEvents !== 'none';
+                };
+                const clearState = function () {
+                    depth = 0;
+                    document.body.classList.remove('file-dragging');
+                    document.querySelectorAll('.drop-zone.dragover').forEach(function (z) { z.classList.remove('dragover'); });
+                };
+
+                document.addEventListener('dragenter', function (e) {
+                    if (!hasFiles(e)) return;
+                    depth++;
+                    document.body.classList.add('file-dragging');
+                });
+                document.addEventListener('dragleave', function (e) {
+                    if (!hasFiles(e)) return;
+                    depth = Math.max(0, depth - 1);
+                    if (depth === 0 || e.relatedTarget === null) clearState();
+                });
+                document.addEventListener('dragover', function (e) {
+                    if (!hasFiles(e)) return;
+                    e.preventDefault();
+                    document.body.classList.add('file-dragging');
+                    const zone = zoneOf(e);
+                    const ok = usable(zone);
+                    if (e.dataTransfer) e.dataTransfer.dropEffect = ok ? 'copy' : 'none';
+                    document.querySelectorAll('.drop-zone.dragover').forEach(function (z) {
+                        if (z !== zone || !ok) z.classList.remove('dragover');
+                    });
+                    if (ok) zone.classList.add('dragover');
+                });
+                // Capture phase: a zone's own handler may stop propagation, the
+                // highlight must still be cleared.
+                document.addEventListener('drop', function (e) { if (hasFiles(e)) clearState(); }, true);
+                document.addEventListener('dragend', clearState, true);
+                document.addEventListener('drop', function (e) {
+                    if (!hasFiles(e)) return;
+                    const handled = e.defaultPrevented;
+                    e.preventDefault();
+                    if (handled) return;
+                    const zone = zoneOf(e);
+                    if (!usable(zone)) return;
+                    const input = zone.querySelector('input[type="file"]') ||
+                        (zone.parentElement && zone.parentElement.querySelector('input[type="file"]'));
+                    if (!input || !e.dataTransfer.files.length) return;
+                    try { input.files = e.dataTransfer.files; } catch (err) { return; }
+                    input.dispatchEvent(new Event('change', { bubbles: true }));
+                });
+            }
+            initGlobalDragAndDrop();
 
             // ============================================================
             // 35. MENU RENDERER
@@ -11490,6 +11561,26 @@
                 });
             }
 
+            // A service whose process is still running keeps going when the
+            // user opens another page, and keeps its files, log and results:
+            // nothing is stopped or cleared for it. _keepOnReturn remembers
+            // that the user left such a service mid-run, so that when they
+            // open it again (even after the run has finished in the
+            // background) the same files and results are shown instead of an
+            // empty page.
+            const _keepOnReturn = {};
+            function isServiceBusy(id) {
+                if (!id) return false;
+                if (id === 'translation' || id === 'lease-abstraction') {
+                    return !!(processState.isRunning && processState.serviceId === id);
+                }
+                if (id === 'ocr') return !!(window.OcrService && window.OcrService.isRunning && window.OcrService.isRunning());
+                if (id === 'bai2') return !!(window.Bai2 && window.Bai2.isRunning && window.Bai2.isRunning());
+                if (id === 'data-extraction') return !!(window.DataExtraction && window.DataExtraction.isRunning && window.DataExtraction.isRunning());
+                if (window.ServiceRunner && window.ServiceRunner.has(id) && window.ServiceRunner.isRunning) return !!window.ServiceRunner.isRunning(id);
+                return false;
+            }
+
             // Called when navigation is about to LEAVE the translation
             // section. Translation processing is browser-side and session-
             // only (blobs live in memory, files aren't persisted server-
@@ -11595,10 +11686,14 @@
             function loadContent(parentId, subId) {
                 // If we're navigating AWAY from an in-progress/active
                 // translation view to anywhere else, tear it down first.
-                if (activeSubItemId === 'translation' && subId !== 'translation') {
+                const _prevServiceKey = activeSubItemId;
+                if (_prevServiceKey && _prevServiceKey !== subId && isServiceBusy(_prevServiceKey)) {
+                    _keepOnReturn[_prevServiceKey] = true;   // still running - keep everything as it is
+                }
+                if (activeSubItemId === 'translation' && subId !== 'translation' && !isServiceBusy('translation')) {
                     leaveTranslationSection();
                 }
-                if (activeSubItemId === 'ocr' && subId !== 'ocr' && window.OcrService) {
+                if (activeSubItemId === 'ocr' && subId !== 'ocr' && window.OcrService && !isServiceBusy('ocr')) {
                     window.OcrService.leave();
                 }
                 resetContentArea();
@@ -11673,11 +11768,17 @@
                     // clearAll(); calling it now, before the DOM swap, is
                     // safe - each one's own rerender() no-ops until its
                     // page's elements exist.
-                    silentClearUploadedFiles(dataKey);
-                    if (dataKey === 'bai2' && window.Bai2) window.Bai2.clearAll();
-                    if (dataKey === 'ocr' && window.OcrService) window.OcrService.clearAll();
-                    if (dataKey === 'data-extraction' && window.DataExtraction) window.DataExtraction.clearAll();
-                    if (window.ServiceRunner && ServiceRunner.has(dataKey)) window.ServiceRunner.clear(dataKey);
+                    // Not for a service the user left while it was still
+                    // running: its files/results stay exactly as they are.
+                    const _keepFiles = !!_keepOnReturn[dataKey] || isServiceBusy(dataKey);
+                    delete _keepOnReturn[dataKey];
+                    if (!_keepFiles) {
+                        silentClearUploadedFiles(dataKey);
+                        if (dataKey === 'bai2' && window.Bai2) window.Bai2.clearAll();
+                        if (dataKey === 'ocr' && window.OcrService) window.OcrService.clearAll();
+                        if (dataKey === 'data-extraction' && window.DataExtraction) window.DataExtraction.clearAll();
+                        if (window.ServiceRunner && ServiceRunner.has(dataKey)) window.ServiceRunner.clear(dataKey);
+                    }
 
                     // Remember the current breadcrumb prefix so modules that
                     // swap contentBody themselves (Other Services tool pages)
