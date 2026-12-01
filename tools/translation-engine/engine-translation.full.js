@@ -2084,14 +2084,40 @@ Return ONLY this JSON shape, nothing else, no commentary:
     return 'left';
   }
 
+  // Shaped scripts (Indic, Thai, Khmer, Arabic ...) are drawn with the font's own layout: marks take no room and
+  // conjuncts are narrower than their separate letters. Measuring letter by letter therefore over-states a word by
+  // about a quarter, so lines wrapped too early and the font was shrunk for nothing. Each word of a shaped font gets
+  // its real laid-out width, shared over its letters (rc.wu = width at 1 pt); rc.wu is used by the measure functions.
+  // getM(rc) -> { shaped, key, wordWidth(text, size), widthOfTextAtSize(ch, size) }
+  function annotateShapedWidths(rich, getM) {
+    let i = 0;
+    while (i < rich.length) {
+      const m = getM(rich[i]);
+      if (!m || !m.shaped || /\s/.test(rich[i].ch)) { i++; continue; }
+      let j = i, txt = '';
+      while (j < rich.length && !/\s/.test(rich[j].ch)) {
+        const mj = getM(rich[j]);
+        if (!mj || mj.key !== m.key) break;
+        txt += rich[j].ch; j++;
+      }
+      if (j === i) { i++; continue; }
+      let total = 0, nominal = 0; const nom = [];
+      try { total = m.wordWidth(txt, 1000) / 1000; } catch (e) { total = 0; }
+      for (let k = i; k < j; k++) { const w = m.widthOfTextAtSize(rich[k].ch, 1000) / 1000; nom.push(w); nominal += w; }
+      if (total > 0 && nominal > 0) { const sc = total / nominal; for (let k = i; k < j; k++) rich[k].wu = nom[k - i] * sc; }
+      i = j;
+    }
+  }
+
   function computeFittedFontSizeRealSpans(spans, wPt, hPt, initialFontSizePt, fontForChar) {
     if (!spans || spans.length === 0 || !fontForChar) return initialFontSizePt;
     const richChars = richCharsFromTranslatedParagraphs([spans]);
     if (richChars.length === 0) return initialFontSizePt;
+    annotateShapedWidths(richChars, function (rc) { return fontForChar(rc.ch, rc.bold, rc.italic); });
     const minFontSize = Math.max(5, initialFontSizePt * 0.4);
     const fit = fitTextToBoxRich(
       richChars,
-      function (fontSizeRaw) { return function (rc) { return fontForChar(rc.ch, rc.bold, rc.italic).widthOfTextAtSize(rc.ch, fontSizeRaw); }; },
+      function (fontSizeRaw) { return function (rc) { return rc.wu != null ? rc.wu * fontSizeRaw : fontForChar(rc.ch, rc.bold, rc.italic).widthOfTextAtSize(rc.ch, fontSizeRaw); }; },
       Math.max(4, wPt), Math.max(4, hPt), initialFontSizePt,
       { minFontSize: minFontSize, shrinkFactor: 0.97, lineHeightMultiplier: 1.2 }
     );
@@ -2103,10 +2129,11 @@ Return ONLY this JSON shape, nothing else, no commentary:
     const richChars = richCharsFromTranslatedParagraphs([
       [{ text: text, color: format.color, bold: format.bold, italic: format.italic }]
     ]);
+    annotateShapedWidths(richChars, function (rc) { return fontForChar(rc.ch, rc.bold, rc.italic); });
     const minFontSize = Math.max(5, initialFontSizePt * 0.4);
     const fit = fitTextToBoxRich(
       richChars,
-      function (fontSizeRaw) { return function (rc) { return fontForChar(rc.ch, rc.bold, rc.italic).widthOfTextAtSize(rc.ch, fontSizeRaw); }; },
+      function (fontSizeRaw) { return function (rc) { return rc.wu != null ? rc.wu * fontSizeRaw : fontForChar(rc.ch, rc.bold, rc.italic).widthOfTextAtSize(rc.ch, fontSizeRaw); }; },
       Math.max(4, wPt), Math.max(4, hPt), initialFontSizePt,
       { minFontSize: minFontSize, shrinkFactor: 0.97, lineHeightMultiplier: 1.2 }
     );
@@ -2331,7 +2358,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const maxWPt = Math.max.apply(null, slots.map(function (sl) { return sl.wPt; }));
           const fittedSize = computeFittedFontSizeRealSpans(styledSpans, maxWPt, totalHPt, fontSizeRaw * pd.sy, fontForChar);
           const richChars = richCharsFromTranslatedParagraphs([styledSpans]);
-          const measureFn = function (rc) { return fontForChar(rc.ch, rc.bold, rc.italic).widthOfTextAtSize(rc.ch, fittedSize); };
+          annotateShapedWidths(richChars, function (rc) { return fontForChar(rc.ch, rc.bold, rc.italic); });
+          const measureFn = function (rc) { return rc.wu != null ? rc.wu * fittedSize : fontForChar(rc.ch, rc.bold, rc.italic).widthOfTextAtSize(rc.ch, fittedSize); };
           const wrappedLines = wrapLogicalStringRichMultiWidth(richChars, measureFn, function (lineIdx) {
             return slots[Math.min(lineIdx, slots.length - 1)].wPt;
           });
@@ -7177,7 +7205,13 @@ The translated document must preserve the legal/practical meaning, effect, struc
     const fs = p.fontSize, lh = fs * 1.2;
     const isRtl = p.direction === 'rtl';
     const rich = richCharsFromTranslatedParagraphs([p.spans]);
-    function measureRc(rc) { const f = fonts.fontFor(rc.ch, rc.bold, rc.italic); return f.widthOfTextAtSize(fonts.drawable(f, rc.ch), fs); }
+    annotateShapedWidths(rich, function (rc) {
+      const f = fonts.fontFor(rc.ch, rc.bold, rc.italic);
+      return { shaped: fonts.isShaped(f), key: f,
+        wordWidth: function (t, size) { return f.widthOfTextAtSize(Array.from(t).map(function (c) { return fonts.drawable(f, c); }).join(''), size); },
+        widthOfTextAtSize: function (c, size) { return f.widthOfTextAtSize(fonts.drawable(f, c), size); } };
+    });
+    function measureRc(rc) { if (rc.wu != null) return rc.wu * fs; const f = fonts.fontFor(rc.ch, rc.bold, rc.italic); return f.widthOfTextAtSize(fonts.drawable(f, rc.ch), fs); }
     const ind = isRtl ? 0 : (p.indentLeftPt || 0);
     const availW = Math.max(4, p.w - ind);
     const lines = wrapLogicalStringRich(rich, measureRc, p.noWrap ? 1e9 : availW);
@@ -7340,7 +7374,14 @@ The translated document must preserve the legal/practical meaning, effect, struc
       // width measuring must never throw on a character the font cannot encode (it is drawn as '?')
       const safeMeasure = function (ch, bold, italic) {
         // with script fonts the lines are fitted with the fonts they are really written in
-        if (fonts.hasScript) { const sf = fonts.fontFor(ch, bold, italic); return { widthOfTextAtSize: function (c, size) { return sf.widthOfTextAtSize(fonts.drawable(sf, c), size); } }; }
+        if (fonts.hasScript) {
+          const sf = fonts.fontFor(ch, bold, italic);
+          return {
+            widthOfTextAtSize: function (c, size) { return sf.widthOfTextAtSize(fonts.drawable(sf, c), size); },
+            shaped: fonts.isShaped(sf), key: sf,
+            wordWidth: function (t, size) { return sf.widthOfTextAtSize(Array.from(t).map(function (c) { return fonts.drawable(sf, c); }).join(''), size); }
+          };
+        }
         const f = measureFontForChar(ch, bold, italic);
         return { widthOfTextAtSize: function (c, size) { try { return f.widthOfTextAtSize(c, size); } catch (e) { return f.widthOfTextAtSize('?', size); } } };
       };
