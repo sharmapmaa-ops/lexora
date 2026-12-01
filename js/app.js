@@ -2850,6 +2850,7 @@
                                     refreshServicePage('translation');
                                 }
 
+                                await window.__loadPrivateEngine('/api/translation/engine.js', '__translationEngine');
                                 window.__translationEngine.setVisionAuthToken(AUTH_TOKEN || '');
                                 const pdfjsResult = await window.__translationEngine.translateDocument(pdfFileForPipeline, {
                                     targetLang: targetLanguage
@@ -3543,7 +3544,16 @@
                         (nonAllowed.length === files.length ? `Please select ${isTranslation ? 'PDF/DOCX' : 'PDF'} file(s) only.` :
                         `Skipped unsupported file(s): ${nonAllowed.map(f => f.name).join(', ')}`));
                 }
-                const pdfFiles = Array.from(files).filter(isAllowed);
+                let pdfFiles = Array.from(files).filter(isAllowed);
+                if (isTranslation) {
+                    const TRANSLATION_MAX_BYTES = 10 * 1024 * 1024;
+                    const tooBig = pdfFiles.filter(f => f.size > TRANSLATION_MAX_BYTES);
+                    if (tooBig.length > 0) {
+                        showWarning('Maximum file size for translation is 10 MB. Skipped: ' +
+                            tooBig.map(f => f.name + ' (' + (f.size / 1048576).toFixed(1) + ' MB)').join(', '));
+                        pdfFiles = pdfFiles.filter(f => f.size <= TRANSLATION_MAX_BYTES);
+                    }
+                }
                 if (pdfFiles.length === 0) { event.target.value = ''; return; }
 
                 const idCounter = isTranslation ? nextTranslationFileId : nextLeaseFileId;
@@ -12686,6 +12696,29 @@
             const AUTH_SESSION_KEY = 'lexora_session_user_id';
             const AUTH_TOKEN_KEY = 'lexora_session_token';
             let AUTH_TOKEN = null;
+
+            // The translation / OCR engines are NOT public files. They are served
+            // by the server only to a logged-in user and loaded here on demand.
+            window.__loadPrivateEngine = function (url, ns) {
+                if (window[ns]) return Promise.resolve(window[ns]);
+                if (!window.__privateEnginePromises) window.__privateEnginePromises = {};
+                if (window.__privateEnginePromises[ns]) return window.__privateEnginePromises[ns];
+                window.__privateEnginePromises[ns] = fetch(url, { headers: { 'Authorization': 'Bearer ' + (AUTH_TOKEN || '') } })
+                    .then(function (r) {
+                        if (!r.ok) throw new Error('Could not load the service engine (' + r.status + '). Please sign in again.');
+                        return r.text();
+                    })
+                    .then(function (code) {
+                        const sc = document.createElement('script');
+                        sc.text = code;
+                        document.head.appendChild(sc);
+                        sc.remove();
+                        if (!window[ns]) throw new Error('Service engine did not start.');
+                        return window[ns];
+                    })
+                    .catch(function (e) { delete window.__privateEnginePromises[ns]; throw e; });
+                return window.__privateEnginePromises[ns];
+            };
 
             // Every authenticated request goes through this instead of a
             // raw authFetch() - it attaches "Authorization: Bearer <token>"

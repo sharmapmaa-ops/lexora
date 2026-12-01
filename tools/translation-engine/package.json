@@ -1,0 +1,7 @@
+{
+  "name": "lexora-translation-engine-build",
+  "private": true,
+  "description": "Builds the protected (prompt-free, obfuscated) translation / OCR engines served by py/server.py",
+  "scripts": { "build": "node build.js engine-translation.full.js ../../py/private" },
+  "dependencies": { "acorn": "^8.12.0", "acorn-walk": "^8.3.0", "javascript-obfuscator": "^4.1.0" }
+}

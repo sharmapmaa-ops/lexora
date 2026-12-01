@@ -46,7 +46,6 @@ const translationKeys = ['translateDocument', 'setVisionAuthToken', 'abortVision
 
 const services = [
   { file: 'engine-ocr.js', ns: '__ocrEngine' },
-  { file: 'engine-translation.js', ns: '__translationEngine', keys: translationKeys },
   { file: 'engine-dataextraction.js', ns: '__dataExtractionEngine' },
   { file: 'engine-bai2.js', ns: '__bai2Engine' },
   { file: 'engine-calculators.js', ns: '__calculatorsEngine' },

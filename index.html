@@ -112,7 +112,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js"></script>
     <!-- Translation engine: Tesseract.js (OCR fallback for scanned pages) and a regenerator runtime
-         (fontkit's Indic / Khmer / Myanmar shapers need it). Both must load before js/engine-translation.js. -->
+         (fontkit's Indic / Khmer / Myanmar shapers need it). The engine itself is loaded after login (see __loadPrivateEngine in app.js). -->
     <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
     <script src="js/regenerator-runtime.js?v=regenerator-2026-12-01"></script>
     <!-- SheetJS: writes real .xlsx workbooks for Data Extraction output. -->
@@ -135,7 +135,6 @@
          confused with another's. Each has its OWN version query string -
          bump ONLY the one(s) actually changed, not all five, so it stays
          possible to tell exactly which service's engine was last updated. -->
-    <script src="js/engine-translation.js?v=engine-translation-2026-12-01"></script>
     <script src="js/engine-ocr.js?v=engine-ocr-2026-08-20b"></script>
     <script src="js/engine-dataextraction.js?v=engine-dataextraction-2026-08-20b"></script>
     <script src="js/engine-bai2.js?v=engine-bai2-2026-08-20b"></script>

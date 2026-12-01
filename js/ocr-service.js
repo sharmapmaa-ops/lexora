@@ -140,10 +140,46 @@
     };
   }
 
+  // Limits: a PDF goes to Azure as one request (20 MB technical limit);
+  // a Word file is converted to PDF on the server first (10 MB limit).
+  var OCR_MAX_PDF = 20 * 1024 * 1024;
+  var OCR_MAX_DOCX = 10 * 1024 * 1024;
+
+  // Word upload -> PDF (server, LibreOffice). Returns a PDF File.
+  async function docxToPdfFile(file, logFn) {
+    const docxBase64 = await _fileToBase64(file);
+    const resp = await fetch('/api/translation/docx-to-pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (window.__lexoraAuthToken || '') },
+      body: JSON.stringify({ fileName: file.name, docxBase64: docxBase64 })
+    });
+    const data = await resp.json();
+    if (!data || !data.ok) throw new Error((data && data.error) || 'Word-to-PDF conversion failed.');
+    if (logFn) logFn('Word document converted to PDF', 'info');
+    return new File([_base64ToBlob(data.pdfBase64, 'application/pdf')],
+      file.name.replace(/\.[^.]+$/, '') + '.pdf', { type: 'application/pdf' });
+  }
+
+  // Azure OCR (server proxy) for the pages that have no text; Tesseract for any
+  // such page Azure did not return. Returns the searchable PDF blob plus the
+  // list of pages that needed OCR. Digital pages keep their own text.
+  async function ocrToSearchablePdf(pdfFile, logFn) {
+    const eng = await window.__loadPrivateEngine('/api/ocr/azure-engine.js', '__ocrAzureEngine');
+    eng.setVisionAuthToken(window.__lexoraAuthToken || '');
+    return eng.ocrDocument(pdfFile, {}, function (m, level) {
+      if (logFn && (level === 'warn' || level === 'error')) logFn(m, level);
+    });
+  }
+
   // Runs the full 3-way decision for one file and returns
   // { blob, strategyUsed, pagesExtracted, analysis }.
-  async function runOcrRouter(file, logFn) {
-    const decision = await analyzeOcrStrategy(file);
+  async function runOcrRouter(file, logFn, routerOpts) {
+    routerOpts = routerOpts || {};
+    // forceClient: the text-only copy of an OCR'd PDF goes straight to the client text-layer
+    // engine (no server strategy check).
+    const decision = routerOpts.forceClient
+      ? { strategy: 'lightweight', analysis: null }
+      : await analyzeOcrStrategy(file);
     if (decision.error && logFn) logFn('Strategy check: ' + decision.error, 'warn');
 
     if (decision.strategy === 'aspose') {
@@ -220,6 +256,7 @@
       );
     }
 
+    if (window.__ocrEngine && window.__ocrEngine.setVisionAuthToken) window.__ocrEngine.setVisionAuthToken(window.__lexoraAuthToken || '');
     const rate = billing.perPageRate('ocr');
     const perDocument = billing.isPerDocument('ocr');
     const minNeeded = rate * selected.length;
@@ -233,7 +270,7 @@
     STATE.running = true;
     STATE.stopped = false;
     setStatus('');
-    log('System > OCR routed: tables/background color -> Aspose, otherwise local extraction', 'Success');
+    log('System > OCR: Azure OCR, Tesseract for missing pages -> searchable PDF + editable Word', 'Success');
     rerender();
 
     const runCtx = window.createStandaloneRunCtx ? await window.createStandaloneRunCtx('ocr') : null;
@@ -249,30 +286,49 @@
 
       let charged = 0, pagesDone = 0;
       try {
-        // ROUTED: tables/background-color -> Aspose.Words Cloud
-        // (server); otherwise the client-side pdf.js text-layer engine
-        // (position- and signature-preserving); genuinely scanned PDFs
-        // fall back further to vision-LLM OCR. See runOcrRouter above
-        // for the full 3-way decision.
-        const ocrResult = await runOcrRouter(entry.file, function (m, level) {
-          log(`${label} > ${m}`, level === 'warn' ? 'Info' : 'Failed');
-          rerender();
-        });
-        const blob = ocrResult.blob;
-        pagesDone = ocrResult.pagesExtracted || 0;
+        const fl = function (m, level) { log(`${label} > ${m}`, level === 'error' ? 'Failed' : 'Info'); rerender(); };
+        // 1) Word upload -> PDF first.
+        let pdfFile = entry.file;
+        if (/\.docx$/i.test(entry.file.name)) {
+          log(`${label} > System > Converting Word document to PDF`, 'Info');
+          pdfFile = await docxToPdfFile(entry.file, fl);
+        }
+        // 2) Azure OCR for pages without text, Tesseract for pages Azure did not return.
+        log(`${label} > OCR > Azure OCR (Tesseract for any page Azure does not return)`, 'Info');
+        const ocr = await ocrToSearchablePdf(pdfFile, fl);
+        const pdfBlob = ocr.blob;
+        const scanned = (ocr.scannedPages || []).length;
+        pagesDone = ocr.numPages || 0;
         entry.pageCount = pagesDone;
-        entry.progress = 90;
-        log(`${label} > Strategy > ${ocrResult.strategyUsed}` +
-            (ocrResult.analysis ? ` (${ocrResult.analysis.reason})` : ''), 'Info');
+        entry.progress = 60;
+        log(`${label} > OCR > ${scanned} of ${pagesDone} page(s) needed OCR` +
+            (ocr.engines ? ' (' + JSON.stringify(ocr.engines) + ')' : ''), 'Info');
         rerender();
 
-        // Aspose and the client text-layer path both produce real OOXML
-        // .docx; the vision-OCR fallback (buildHybridDocxBlob) emits an
-        // MHT-based file that Word rejects if given a .docx extension.
-        const ext = ocrResult.strategyUsed === 'vision_ocr_fallback' ? '.doc' : '.docx';
-        const name = entry.file.name.replace(/\.[^.]+$/, '') + ' OCR' + ext;
-        STATE.blobs[entry.uid] = { blob: blob, name: name };
-        if (runCtx) await runCtx.download(blob, name);
+        // 3) Editable Word file. Digital PDFs keep the existing routing
+        //    (Aspose for tables/colours, otherwise the client text-layer engine);
+        //    OCR'd pages are rebuilt from a text-only copy of the PDF (the OCR words on blank pages),
+        //    so the Word file has editable text and no scan picture behind it.
+        const baseName = entry.file.name.replace(/\.[^.]+$/, '') + ' OCR';
+        let wordResult;
+        const wordSource = new File([ocr.textBlob || pdfBlob], baseName + ' text.pdf', { type: 'application/pdf' });
+        if (scanned > 0) {
+          wordResult = await runOcrRouter(wordSource, fl, { forceClient: true });
+        } else {
+          wordResult = await runOcrRouter(pdfFile, fl);
+        }
+        entry.progress = 90;
+        log(`${label} > Strategy > ${wordResult.strategyUsed}`, 'Info');
+        const wordExt = wordResult.strategyUsed === 'vision_ocr_fallback' ? '.doc' : '.docx';
+        const outputs = [
+          { blob: pdfBlob, name: baseName + '.pdf' },
+          { blob: wordResult.blob, name: baseName + wordExt }
+        ];
+        STATE.blobs[entry.uid] = { outputs: outputs };
+        for (let oi = 0; oi < outputs.length; oi++) {
+          if (runCtx) await runCtx.download(outputs[oi].blob, outputs[oi].name);
+        }
+        const name = outputs.map(function (o) { return o.name; }).join(' + ');
 
         entry.status = 'Success';
         entry.progress = 100;
@@ -307,12 +363,18 @@
   async function downloadOne(uid) {
     const item = STATE.blobs[uid];
     if (!item) return setStatus('That file has not been processed yet.', 'error');
-    download(item.blob, item.name);
+    (item.outputs || []).forEach(function (o, i) {
+      setTimeout(function () { download(o.blob, o.name); }, i * 400);
+    });
   }
 
   // ── file list ──────────────────────────────────────────────────────
   function onPick(ev) {
     Array.from((ev.target && ev.target.files) || []).forEach(function (f) {
+      const isDocx = /\.docx$/i.test(f.name), isPdf = /\.pdf$/i.test(f.name);
+      if (!isDocx && !isPdf) return setStatus('Only PDF or Word (.docx) files are supported: ' + f.name, 'error');
+      const max = isDocx ? OCR_MAX_DOCX : OCR_MAX_PDF;
+      if (f.size > max) return setStatus(f.name + ' is larger than ' + (max / 1048576) + ' MB (' + (isDocx ? 'Word' : 'PDF') + ' limit).', 'error');
       STATE.files.push({ uid: STATE.nextId++, file: f, selected: true, status: 'Pending' });
     });
     rerender();
@@ -401,10 +463,10 @@
                    style="${STATE.running ? 'opacity:0.5;pointer-events:none;' : ''}">
                 <div class="drop-icon">📤</div>
                 <div class="drop-text">Drag &amp; drop files here</div>
-                <div class="drop-sub">or click to browse (PDF only)</div>
+                <div class="drop-sub">or click to browse (PDF or Word .docx)</div>
                 <div class="file-count-text">${countText}</div>
               </div>
-              <input type="file" id="ocrInput" multiple style="display:none;" accept=".pdf"
+              <input type="file" id="ocrInput" multiple style="display:none;" accept=".pdf,.docx"
                      onchange="OcrService.onPick(event)" />
             </div>
           </div>

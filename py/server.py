@@ -822,6 +822,79 @@ ALLOWED_RESOURCES = {
 # passwords) still needs this.
 PROTECTED_JSON_FILES = {"users.json", "sessions.json"}
 
+# Static files the browser may fetch WITHOUT logging in. Everything else in the
+# project folder (py/, AI Prompts/, render.yaml, Dockerfile, *.md, json/ ...)
+# is server-side only and answers 404, so nobody can download the backend
+# source, the AI prompts or the private engines by guessing a URL.
+STATIC_ALLOWED_TOP = {"index.html", "terms.html", "favicon.ico", "manifest.json", "css", "js", "Pictures", "fonts"}
+STATIC_ALLOWED_FILES = {"/py/terms/Lexora_Terms_and_Conditions.docx"}
+
+
+def _static_path_allowed(path):
+    import posixpath
+    from urllib.parse import unquote
+    p = posixpath.normpath(unquote(path or "/"))
+    if p in ("/", "."):
+        return True
+    if p in STATIC_ALLOWED_FILES:
+        return True
+    parts = [x for x in p.split("/") if x]
+    if any(x.startswith(".") for x in parts):
+        return False
+    return bool(parts) and parts[0] in STATIC_ALLOWED_TOP
+
+
+# Translation / OCR limits.
+TRANSLATION_MAX_BYTES = 10 * 1024 * 1024   # source file a user uploads for translation
+AZURE_MAX_PDF_BYTES = 20 * 1024 * 1024     # PDF sent to Azure OCR (must fit MAX_BODY_BYTES as base64)
+
+# Private engines + prompt text (py/private is never served as a static file).
+PRIVATE_DIR = os.path.join(ROOT_DIR, "py", "private")
+_prompt_pieces = None
+_PROMPT_TOKEN_RE = re.compile(r"@@([SR]):(p[0-9]+)@@")
+
+
+def _load_prompt_pieces():
+    global _prompt_pieces
+    if _prompt_pieces is None:
+        path = os.path.join(PRIVATE_DIR, "translation_prompts.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                _prompt_pieces = json.load(f)
+        except Exception:
+            _prompt_pieces = {}
+    return _prompt_pieces
+
+
+def _expand_prompt_tokens(text):
+    """The translation engine sends prompt references (@@S:p12@@) instead of the
+    prompt text; the text lives only here. @@R:..@@ is the same piece with the
+    ", and certified native translator" ending removed (a reviewer role)."""
+    if not isinstance(text, str) or "@@" not in text:
+        return text
+    pieces = _load_prompt_pieces()
+
+    def sub(m):
+        kind, pid = m.group(1), m.group(2)
+        if pid not in pieces:
+            raise ValueError("Unknown prompt reference.")
+        t = pieces[pid]
+        if kind == "R":
+            t = re.sub(r"\s*and\s+certified\s+native\s+translator\b", "", t, count=1, flags=re.I).strip()
+        return t
+    return _PROMPT_TOKEN_RE.sub(sub, text)
+
+
+def _response_echoes_prompt(content):
+    """True when a model answer repeats a long stretch of a private prompt
+    (someone asking the model to print its instructions)."""
+    if not content or not isinstance(content, str):
+        return False
+    for t in _load_prompt_pieces().values():
+        if len(t) >= 120 and t[:100] in content:
+            return True
+    return False
+
 # Relative paths (from ROOT_DIR, forward slashes) the Admin File Manager
 # will never let you *view, edit, or download* the raw contents of, even
 # though it's still visible/manageable (e.g. deletable) in the listing.
@@ -3225,6 +3298,30 @@ class Handler(SimpleHTTPRequestHandler):
     # ------------------------------------------------------------------
     # GET
     # ------------------------------------------------------------------
+    def do_HEAD(self):
+        if not _static_path_allowed(urlparse(self.path).path):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        return super().do_HEAD()
+
+    def _handle_private_engine(self, filename):
+        """Serves a private engine file (py/private/<filename>) to logged-in users only."""
+        self._authenticated_user_id()
+        path = os.path.join(PRIVATE_DIR, filename)
+        if not os.path.isfile(path):
+            return self._send_json(404, {"error": "Engine not installed on the server."})
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/javascript; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.end_headers()
+        self.wfile.write(data)
+        return None
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
@@ -3255,6 +3352,8 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/lease/analyze-status": self._handle_lease_analyze_status,
             "/api/lease/list": self._handle_lease_list,
             "/api/translation/list": self._handle_translation_list,
+            "/api/translation/engine.js": lambda q: self._handle_private_engine("engine-translation.js"),
+            "/api/ocr/azure-engine.js": lambda q: self._handle_private_engine("engine-ocr-azure.js"),
             "/api/lease/review-data": self._handle_lease_review_get,
             "/api/data/payment-history": self._handle_payment_history_get,
             "/api/data/notifications": self._handle_notifications_get,
@@ -3306,6 +3405,8 @@ class Handler(SimpleHTTPRequestHandler):
 
         name = self._resource_name()
         if name is None:
+            if not _static_path_allowed(path):
+                return self._send_json(404, {"error": "Not found"})
             return super().do_GET()
 
         if name not in ALLOWED_RESOURCES:
@@ -4647,6 +4748,8 @@ class Handler(SimpleHTTPRequestHandler):
         data_b64 = body.get("dataBase64")
         if not data_b64:
             raise ValueError("dataBase64 is required")
+        if len(data_b64) * 3 // 4 > TRANSLATION_MAX_BYTES:
+            raise ValueError("The file is larger than 10 MB. Please upload a file of up to 10 MB.")
 
         folder = _user_dir(user_id, "Translation", "_staging")
         os.makedirs(folder, exist_ok=True)
@@ -4663,6 +4766,9 @@ class Handler(SimpleHTTPRequestHandler):
         kar OpenRouter ko forward karta hai. Key browser me KABHI nahi aati.
         Per-page call hai isliye timeout risk nahi (sync theek hai)."""
         import urllib.request, urllib.error
+        # Requests that carry private prompt references need a logged-in user.
+        if "@@" in json.dumps(body.get("messages") or []):
+            self._authenticated_user_id()
         cfg = lease_engine.load_llm_config()
         orc = cfg.get("openrouter", {}) or {}
         api_key = (orc.get("apiKey") or os.environ.get("OPENROUTER_API_KEY") or "").strip()
@@ -4671,6 +4777,18 @@ class Handler(SimpleHTTPRequestHandler):
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             return 400, {"error": "messages[] required"}
+        try:
+            for _m in messages:
+                if not isinstance(_m, dict):
+                    continue
+                if isinstance(_m.get("content"), str):
+                    _m["content"] = _expand_prompt_tokens(_m["content"])
+                elif isinstance(_m.get("content"), list):
+                    for _part in _m["content"]:
+                        if isinstance(_part, dict) and isinstance(_part.get("text"), str):
+                            _part["text"] = _expand_prompt_tokens(_part["text"])
+        except ValueError as _e:
+            return 400, {"error": str(_e)}
         model = body.get("model") or orc.get("model") or "openai/gpt-4o"
         # The translation engine asks for its fallback model with this word; the
         # real model name is the server's OPENROUTER_BACKUP_MODEL (if it is not
@@ -4708,6 +4826,12 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             with urllib.request.urlopen(req, timeout=180) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            try:
+                for _c in (data.get("choices") or []):
+                    if _response_echoes_prompt(((_c or {}).get("message") or {}).get("content")):
+                        return 403, {"error": "This request is not allowed."}
+            except Exception:
+                pass
             return 200, data
         except urllib.error.HTTPError as e:
             detail = ""
@@ -4738,6 +4862,8 @@ class Handler(SimpleHTTPRequestHandler):
         b64 = body.get("pdfBase64")
         if not b64 or not isinstance(b64, str):
             return 400, {"error": "pdfBase64 is required"}
+        if len(b64) * 3 // 4 > AZURE_MAX_PDF_BYTES:
+            return 413, {"error": "The PDF is too large for OCR (limit 20 MB)."}
         try:
             pdf = base64.b64decode(b64)
         except Exception:
@@ -6531,12 +6657,21 @@ class Handler(SimpleHTTPRequestHandler):
         file_name = _safe_filename(body.get("fileName"), "document.docx")
         if not docx_b64:
             raise ValueError("docxBase64 is required")
+        if len(docx_b64) * 3 // 4 > TRANSLATION_MAX_BYTES:
+            return 200, {"ok": False, "error": "The file is larger than 10 MB. Please upload a file of up to 10 MB."}
+
+        try:
+            _docx_bytes = base64.b64decode(docx_b64)
+        except Exception:
+            return 200, {"ok": False, "error": "The Word file could not be read."}
+        if not _docx_bytes.startswith(b"PK"):
+            return 200, {"ok": False, "error": "This is not a valid Word (.docx) file."}
 
         tmp_dir = tempfile.mkdtemp(prefix="translation_docx_to_pdf_")
         try:
             docx_path = os.path.join(tmp_dir, _safe_filename(file_name))
             with open(docx_path, "wb") as f:
-                f.write(base64.b64decode(docx_b64))
+                f.write(_docx_bytes)
 
             result = subprocess.run(
                 ["libreoffice", "--headless", "--convert-to", "pdf", docx_path, "--outdir", tmp_dir],

@@ -6,6 +6,9 @@
 # container image is the reliable way to guarantee it's present.
 FROM python:3.12-slim
 
+# libreoffice-writer + fonts: Word (.docx) -> PDF conversion (Translation and OCR upload of a
+# Word file; /api/translation/docx-to-pdf). fonts-noto-core covers Indic/Arabic/Hebrew/Thai etc.;
+# add fonts-noto-cjk if Word files with Chinese/Japanese/Korean text are expected (large package).
 # tesseract-ocr: OCR fallback for scanned PDFs (see py/lease_engine.py).
 # The -ara/-hin/-fra/-spa/-deu language packs are needed so OCR can
 # actually READ text in those scripts/languages on a scanned/image-only
@@ -22,6 +25,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-fra \
     tesseract-ocr-spa \
     tesseract-ocr-deu \
+    libreoffice-writer \
+    fonts-liberation \
+    fonts-dejavu-core \
+    fonts-noto-core \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

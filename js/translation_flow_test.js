@@ -41,6 +41,8 @@ assert(block.includes("fetch('/api/translation/docx-to-pdf'"), 'A Word upload ca
 assert(block.includes('pdfFileForPipeline = new Blob(['), 'The converted PDF bytes are wrapped into a real Blob for the pipeline');
 assert(block.includes('window.__translationEngine.translateDocument(pdfFileForPipeline'), 'The PDF-in / PDF-out engine is called with the (possibly converted) PDF');
 assert(block.includes('setVisionAuthToken(AUTH_TOKEN'), 'The session token is handed to the engine before it calls the server');
+assert(block.includes("__loadPrivateEngine('/api/translation/engine.js'"), 'The private engine is fetched (logged-in users only) before it is used');
+assert(src.includes('TRANSLATION_MAX_BYTES = 10 * 1024 * 1024'), 'Client enforces the 10 MB translation source limit');
 assert(block.includes("targetLang: targetLanguage"), 'The target language is passed through to the pipeline');
 assert(block.includes("_downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf')"), 'The Final Output PDF downloads immediately once the pipeline finishes');
 
