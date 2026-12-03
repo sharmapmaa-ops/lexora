@@ -1864,6 +1864,15 @@
                     }
                     files = sel;
                 }
+                // A file that has already been processed completely is never
+                // processed again, even when its checkbox is still ticked.
+                // (A needs-review lease file is still waiting for a person,
+                // so it is left to its own loop.)
+                files = files.filter(f => f.status !== 'completed');
+                if (files.length === 0) {
+                    showWarning('All ticked files are already completed. Tick a new file to process.');
+                    return;
+                }
 
                 // Translation: har naye run par sirf usi run ka log dikhe -
                 // pichhle runs ki entries yahin hata di jaati hain.
@@ -1884,17 +1893,10 @@
                     return;
                 }
 
-                // Billing/estimate only: files already completed or in
-                // needs_review don't get charged again this run. NOTE for
-                // translation - completed files are NOT skipped in the
-                // processing loop anymore (see processTranslationFileAt);
-                // they still get reprocessed if selected, just without an
-                // extra wallet charge, since it's a free redo.
-                // Must match exactly what the processing loop will run:
-                // selection. (This previously excluded completed files, but
-                // re-running a selected completed file IS supported - so the
-                // check announced "0.00 for 0 file(s)" and then still billed
-                // per page for it.)
+                // Billing/estimate: `files` already leaves out completed
+                // files (see above), so a completed file is neither
+                // processed nor charged again. Must match exactly what the
+                // processing loop will run.
                 const billable = files.filter(f => f.selected !== false);
                 const myPlan = getMyPlan();
                 const isPerPage = myPlan.billingUnit === 'page';
@@ -1967,11 +1969,10 @@
                     const _runLs = document.getElementById('translationLangSelect');
                     processState.runLang = (_runLs && _runLs.value) || null;
                 }
-                // Translation: every selected file (re)runs regardless of
-                // prior status, so the progress label's total is the full
-                // selected count. Lease-abstraction still skips completed/
-                // needs_review in its own loop, so billable.length stays
-                // correct there (unchanged behaviour).
+                // Translation: `files` now holds only the ticked files that
+                // are not completed yet, so the progress label's total is
+                // that count. Lease-abstraction still skips needs_review in
+                // its own loop, so billable.length stays correct there.
                 processState.totalInBatch = (serviceId === 'translation') ? files.length : billable.length;
                 processState.runIndex = 0;
 
@@ -2698,6 +2699,10 @@
                     // NOT silently skipped anymore, so clicking Start
                     // again reprocesses every selected file in the list.
                     if (file.selected === false) {
+                        continue;
+                    }
+                    // Already completed once: never processed again, even if still ticked.
+                    if (file.status === 'completed') {
                         continue;
                     }
 
@@ -12976,7 +12981,52 @@
             // not a popup, so there's no separate "modal open" flag.
             let authActiveSection = 'home';
 
+            // Captcha (Cloudflare Turnstile) - shown ONLY when the server
+            // sees suspicious activity (many fast requests, repeated wrong
+            // password/code) and answers captchaRequired. The token is
+            // sent with the next login / code request and is single-use.
+            const authCaptcha = { siteKey: null, token: null, widgetId: null };
+
+            function authCaptchaReset() {
+                authCaptcha.token = null;
+                try {
+                    if (authCaptcha.widgetId != null && window.turnstile) window.turnstile.reset(authCaptcha.widgetId);
+                } catch (e) { /* widget gone with the screen */ }
+            }
+
+            function showAuthCaptcha(siteKey) {
+                authCaptcha.siteKey = siteKey;
+                authCaptcha.token = null;
+                authCaptcha.widgetId = null;
+                const anchor = document.querySelector('.auth-btn-row');
+                if (!anchor || !siteKey) return;
+                let box = document.getElementById('authCaptchaBox');
+                if (!box) {
+                    box = document.createElement('div');
+                    box.id = 'authCaptchaBox';
+                    box.style.margin = '10px 0';
+                    anchor.parentNode.insertBefore(box, anchor);
+                }
+                box.innerHTML = '';
+                const draw = function () {
+                    authCaptcha.widgetId = window.turnstile.render(box, {
+                        sitekey: siteKey,
+                        callback: function (t) { authCaptcha.token = t; },
+                        'expired-callback': function () { authCaptcha.token = null; },
+                        'error-callback': function () { authCaptcha.token = null; }
+                    });
+                };
+                if (window.turnstile) { draw(); return; }
+                const sc = document.createElement('script');
+                sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                sc.async = true;
+                sc.onload = draw;
+                sc.onerror = function () { showAuthError('Captcha could not be loaded. Please check your connection and try again.'); };
+                document.head.appendChild(sc);
+            }
+
             function authPost(path, payload) {
+                if (authCaptcha.token) payload = Object.assign({}, payload, { captchaToken: authCaptcha.token });
                 return authFetch(path, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -12984,7 +13034,17 @@
                 }).then(async (res) => {
                     let data = {};
                     try { data = await res.json(); } catch (e) { /* ignore */ }
-                    if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+                    if (!res.ok) {
+                        const err = new Error(data.error || 'Something went wrong. Please try again.');
+                        if (data.captchaRequired) {
+                            err.captchaRequired = true;
+                            err.siteKey = data.siteKey;
+                        }
+                        // A used token cannot be used again.
+                        if (authCaptcha.token) authCaptchaReset();
+                        throw err;
+                    }
+                    authCaptcha.token = null;
                     return data;
                 });
             }
@@ -13835,6 +13895,7 @@
                         completeLogin(res.userId, res.token);
                     }
                 } catch (err) {
+                    if (err.captchaRequired) showAuthCaptcha(err.siteKey);
                     showAuthError(err.message);
                 }
             };
@@ -13949,6 +14010,7 @@
                         authGoTo('newPassword');
                     }
                 } catch (err) {
+                    if (err.captchaRequired) showAuthCaptcha(err.siteKey);
                     showAuthError(err.message);
                 }
             };

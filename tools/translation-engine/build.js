@@ -19,7 +19,7 @@ const src = fs.readFileSync(SRC, 'utf8');
 // functions / variables whose text is prompt material -> minimum length of a literal to move to the server
 const TARGETS = {
   v14BuildTranslationPrompt: 20, finalAgentRulesBlock: 20, TRANSLATION_DOMAIN_EXPERTS: 20, v14BuildReviewerPrompt: 20,
-  buildGroupTranslationPrompt: 20, v18TranslationRuleLines: 20, buildGroupingPrompt: 20, buildTranslationSystemPrompt: 20,
+  buildGroupTranslationPrompt: 20, v18TranslationRuleLines: 20, dateAndDuplicateRuleLines: 20, buildGroupingPrompt: 20, buildTranslationSystemPrompt: 20,
   v14ClassifyTranslationDomain: 20, v14GenerateAndSaveDomainExpert: 100, translateRegionsV18: 100,
   callGroupTranslationOnce: 100, detectOcrLanguages: 100
 };

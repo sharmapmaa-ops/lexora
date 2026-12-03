@@ -71,3 +71,9 @@ services:
         value: "false"
       - key: SMTP_EXPIRY_MINUTES
         value: "4"
+      # Cloudflare Turnstile captcha (shown only on suspicious activity).
+      # Leave both empty to keep the captcha off.
+      - key: TURNSTILE_SITE_KEY
+        sync: false
+      - key: TURNSTILE_SECRET_KEY
+        sync: false

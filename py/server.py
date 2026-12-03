@@ -332,6 +332,101 @@ def _check_rate_limit(key, max_attempts=8, window_seconds=300):
             raise ValueError("Too many attempts. Please wait a few minutes and try again.")
 
 
+# ============================================================
+# Captcha (Cloudflare Turnstile) - only on suspicious activity.
+# Off unless TURNSTILE_SECRET_KEY and TURNSTILE_SITE_KEY are set in .env.
+# A client is "suspicious" when its IP or the targeted account has
+#   - 3 or more failed attempts (wrong password / wrong code) in 10 min, or
+#   - 6 or more login-type requests in 60 seconds (faster than a person).
+# A suspicious client must send a valid Turnstile token (captchaToken)
+# with its next login / code request; normal users never see it.
+# ============================================================
+class CaptchaRequired(Exception):
+    pass
+
+
+_captcha_failures = {}
+_captcha_requests = {}
+_captcha_lock = threading.Lock()
+CAPTCHA_FAIL_LIMIT, CAPTCHA_FAIL_WINDOW = 3, 600
+CAPTCHA_FAST_LIMIT, CAPTCHA_FAST_WINDOW = 6, 60
+
+
+def _captcha_enabled():
+    return bool(os.environ.get("TURNSTILE_SECRET_KEY") and os.environ.get("TURNSTILE_SITE_KEY"))
+
+
+def _client_ip_of(handler):
+    fwd = (handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return fwd or handler.client_address[0]
+
+
+def _captcha_keys(handler, email_or_id):
+    keys = [f"ip:{_client_ip_of(handler)}"]
+    if email_or_id:
+        keys.append(f"acct:{str(email_or_id).strip().lower()}")
+    return keys
+
+
+def _captcha_note_failure(keys):
+    now = time.time()
+    with _captcha_lock:
+        for k in keys:
+            _captcha_failures[k] = [t for t in _captcha_failures.get(k, []) if now - t < CAPTCHA_FAIL_WINDOW] + [now]
+
+
+def _captcha_clear_failures(keys):
+    with _captcha_lock:
+        for k in keys:
+            _captcha_failures.pop(k, None)
+
+
+def _captcha_is_suspicious(keys):
+    now = time.time()
+    with _captcha_lock:
+        for k in keys:
+            fails = [t for t in _captcha_failures.get(k, []) if now - t < CAPTCHA_FAIL_WINDOW]
+            _captcha_failures[k] = fails
+            if len(fails) >= CAPTCHA_FAIL_LIMIT:
+                return True
+        ip_key = keys[0]
+        reqs = [t for t in _captcha_requests.get(ip_key, []) if now - t < CAPTCHA_FAST_WINDOW] + [now]
+        _captcha_requests[ip_key] = reqs
+        return len(reqs) >= CAPTCHA_FAST_LIMIT
+
+
+def _captcha_token_valid(token, ip):
+    if not token:
+        return False
+    try:
+        data = urllib.parse.urlencode({
+            "secret": os.environ.get("TURNSTILE_SECRET_KEY", ""),
+            "response": token, "remoteip": ip,
+        }).encode()
+        req = urllib.request.Request("https://challenges.cloudflare.com/turnstile/v0/siteverify", data=data)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return bool(json.loads(resp.read().decode()).get("success"))
+    except Exception as err:  # noqa: BLE001
+        print(f"[captcha] Turnstile verification failed: {err}")
+        return False
+
+
+def _captcha_gate(handler, body, email_or_id):
+    """Raises CaptchaRequired when this client looks automated and has
+    not sent a valid Turnstile token. Returns the keys so the caller can
+    record a failure / clear them on success."""
+    keys = _captcha_keys(handler, email_or_id)
+    if not _captcha_enabled():
+        return keys
+    if _captcha_is_suspicious(keys):
+        token = (body.get("captchaToken") or "").strip()
+        if not token:
+            raise CaptchaRequired("Please complete the captcha to continue.")
+        if not _captcha_token_valid(token, _client_ip_of(handler)):
+            raise CaptchaRequired("Captcha check failed. Please try again.")
+    return keys
+
+
 def _maintenance_json_path():
     return os.path.join(JSON_DIR, "maintenance.json")
 
@@ -1031,7 +1126,7 @@ def _get_email_job(user_id):
 
 
 def _send_verification_email_async(user_id, to_email, user_name, code, purpose, expiry_minutes, base_url=""):
-    _set_email_job(user_id, status="sending")
+    _set_email_job(user_id, status="sending", purpose=purpose)
     # Always visible in the server's own console/terminal, regardless of
     # whether the email itself succeeds - handy for local dev/testing
     # without needing working SMTP or access to the inbox at all.
@@ -1482,7 +1577,9 @@ def _send_verification_code_async(user, code, purpose, expiry_minutes, base_url=
     Notify On. Defaults to email, and also falls back to
     email if SMS was chosen but there's no mobile number on file, so a code
     is never silently dropped."""
-    if user.get("verificationMethod") == "sms" and (user.get("mobile") or "").strip():
+    # A login code always goes to the account's e-mail, whatever channel
+    # the user picked for other notifications.
+    if purpose != "login" and user.get("verificationMethod") == "sms" and (user.get("mobile") or "").strip():
         _send_verification_sms_async(user["id"], user["mobile"], code, purpose, expiry_minutes)
     else:
         _send_verification_email_async(
@@ -2005,6 +2102,75 @@ def _donut_chart_drawing(credit_count, credit_amt, debit_count, debit_amt, neutr
     return d
 
 
+_ARABIC_STMT_FONT_REGISTERED = False
+_AR_CH = "\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
+# An Arabic run = from an Arabic letter to the next Arabic letter, with only
+# spaces, digits and - _ . , ( ) / allowed in between (a file name such as
+# "<arabic words> - <arabic>_2026.pdf" stays ONE run).
+_ARABIC_RUN_RE = re.compile("[" + _AR_CH + "](?:[" + _AR_CH + r"\s\d\-_.,()/]*[" + _AR_CH + "])?")
+
+
+def _ensure_arabic_statement_font():
+    """Helvetica has no Arabic glyphs, so an Arabic file name in a
+    Description cell came out as black boxes. NotoSansArabic is already
+    shipped in py/fonts for the OCR/translation pipeline."""
+    global _ARABIC_STMT_FONT_REGISTERED
+    if _ARABIC_STMT_FONT_REGISTERED:
+        return True
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    try:
+        pdfmetrics.registerFont(TTFont("NotoSansArabicStmt", os.path.join(ROOT_DIR, "py", "fonts", "NotoSansArabic-Regular.ttf")))
+        _ARABIC_STMT_FONT_REGISTERED = True
+    except Exception as err:  # noqa: BLE001
+        print(f"[pdf] could not register NotoSansArabic for the account statement: {err}")
+    return _ARABIC_STMT_FONT_REGISTERED
+
+
+def _statement_text_markup(text, max_width=None, font_size=7.1):
+    """reportlab Paragraph markup for a Description cell. Text without
+    Arabic is only HTML-escaped (exactly as before). Each Arabic run is
+    shaped (letters joined) and put in visual order, drawn in the Arabic
+    font, with its spaces made non-breaking so a line break can never fall
+    inside the run and reverse the reading order. A run wider than
+    max_width is cut into lines WORD BY WORD in reading order first (each
+    line shaped on its own), joined with <br/>."""
+    text = str(text or "")
+    if not _ARABIC_RUN_RE.search(text) or not _ensure_arabic_statement_font():
+        return escape_html(text)
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    def _visual(logical):
+        return get_display(arabic_reshaper.reshape(logical), base_dir="R")
+
+    def _run_markup(run):
+        visual = _visual(run)
+        if max_width and stringWidth(visual, "NotoSansArabicStmt", font_size) > max_width:
+            lines, cur = [], ""
+            for word in run.split():
+                trial = (cur + " " + word) if cur else word
+                if cur and stringWidth(_visual(trial), "NotoSansArabicStmt", font_size) > max_width:
+                    lines.append(cur)
+                    cur = word
+                else:
+                    cur = trial
+            if cur:
+                lines.append(cur)
+            parts = [escape_html(_visual(l).replace(" ", "\u00a0")) for l in lines]
+            return '<font name="NotoSansArabicStmt">' + "<br/>".join(parts) + "</font>"
+        return '<font name="NotoSansArabicStmt">' + escape_html(visual.replace(" ", "\u00a0")) + "</font>"
+
+    out, pos = [], 0
+    for m in _ARABIC_RUN_RE.finditer(text):
+        out.append(escape_html(text[pos:m.start()]))
+        out.append(_run_markup(m.group(0)))
+        pos = m.end()
+    out.append(escape_html(text[pos:]))
+    return "".join(out)
+
+
 _RUPEE_FONT_REGISTERED = False
 
 
@@ -2518,6 +2684,17 @@ def _build_account_statement_pdf(company_name, logo_path, user, txns,
     def _cell(text, bold=False):
         return Paragraph(escape_html(text), bold_cell_style if bold else cell_style)
 
+    # Description cells wrap by character (CJK mode) like every other cell,
+    # except when they hold Arabic: there the line may only break at the
+    # spaces outside the Arabic run.
+    desc_style_ar = ParagraphStyle("StmtCellDescAr", parent=cell_style, wordWrap=None)
+
+    def _desc_cell(text):
+        text = str(text or "")
+        if _ARABIC_RUN_RE.search(text):
+            return Paragraph(_statement_text_markup(text, max_width=2.28 * inch - 12 - 2, font_size=7.1), desc_style_ar)
+        return _cell(text)
+
     def _amount_cell(text):
         return Paragraph(escape_html(text), bold_right_style)
 
@@ -2540,7 +2717,7 @@ def _build_account_statement_pdf(company_name, logo_path, user, txns,
         debit = float(t.get("debit") or 0)
         running += credit - debit
         rows.append([
-            str(i), _cell(_dt_date(t)), _cell(_dt_time(t)), _cell(t.get("id") or ""), _cell(t.get("description") or ""),
+            str(i), _cell(_dt_date(t)), _cell(_dt_time(t)), _cell(t.get("id") or ""), _desc_cell(t.get("description")),
             f"{credit:,.2f}" if credit else "\u2013",
             f"{debit:,.2f}" if debit else "\u2013",
             f"{running:,.2f}",
@@ -2548,7 +2725,8 @@ def _build_account_statement_pdf(company_name, logo_path, user, txns,
     end_label = _date_fmt(end_date) if end_date else (_date_fmt(sorted(t.get('date') for t in txns if t.get('date'))[-1]) if txns else '')
     rows.append(["", _cell(end_label, True), "", "", _desc_right("Closing Balance"), "", "", _amount_cell(f"{running:,.2f}")])
 
-    col_widths = [0.22 * inch, 0.68 * inch, 0.44 * inch, 1.35 * inch, 2.4 * inch, 0.66 * inch, 0.66 * inch, 0.75 * inch]
+    # Date column: the widest date (e.g. '28 May 2026', bold) needs ~0.75in with its 6pt paddings, so it never wraps.
+    col_widths = [0.22 * inch, 0.80 * inch, 0.44 * inch, 1.35 * inch, 2.28 * inch, 0.66 * inch, 0.66 * inch, 0.75 * inch]
     table = Table(rows, colWidths=col_widths, repeatRows=1)
     table_style = [
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(_NAVY)),
@@ -3071,7 +3249,9 @@ def _base_url_from_headers(headers):
 
 
 def _send_verification_email(to_email, user_name, code, purpose, expiry_minutes, base_url="", user_id=""):
-    event_key = {"register": "registration", "login": "login-otp", "reset": "password-change-verification"}.get(purpose)
+    # The login code is never switched off by Messaging Settings: every login
+    # needs it, so withholding the e-mail would lock the user out.
+    event_key = {"register": "registration", "reset": "password-change-verification"}.get(purpose)
     if event_key and not _messaging_enabled(event_key):
         return
     company_name = _load_company_name()
@@ -3942,6 +4122,9 @@ class Handler(SimpleHTTPRequestHandler):
             status, payload = handler(body)
         except AuthError as err:
             status, payload = 401, {"error": str(err)}
+        except CaptchaRequired as err:
+            status, payload = 428, {"error": str(err), "captchaRequired": True,
+                                    "siteKey": os.environ.get("TURNSTILE_SITE_KEY", "")}
         except lease_engine.LeaseEngineError as err:
             status, payload = 500, {"error": str(err)}
         except ValueError as err:
@@ -5953,7 +6136,9 @@ class Handler(SimpleHTTPRequestHandler):
         if not job:
             return self._send_json(200, {"ok": True, "status": "unknown"})
         payload = {"ok": True, "status": job.get("status", "unknown")}
-        if job.get("status") == "failed":
+        # A login code is never handed out here: this endpoint needs no
+        # login, so returning it would let anyone skip the e-mail check.
+        if job.get("status") == "failed" and job.get("purpose") != "login":
             payload["code"] = job.get("code")
         return self._send_json(200, payload)
 
@@ -6931,11 +7116,14 @@ class Handler(SimpleHTTPRequestHandler):
         if not email or not password:
             raise ValueError("Please enter both email and password.")
         _check_rate_limit(f"login:{email}")
+        captcha_keys = _captcha_gate(self, body, email)
 
         users = auth_store.load_users()
         user = auth_store.find_user_by_email(users, email)
         if not user or not auth_store.verify_password(password, user.get("password")):
+            _captcha_note_failure(captcha_keys)
             raise ValueError("Invalid email or password.")
+        _captcha_clear_failures(captcha_keys[1:])
         if not auth_store.is_hashed(user.get("password")):
             # Transparent migration: the first successful login with a
             # still-plaintext password upgrades it to a real hash.
@@ -6945,46 +7133,30 @@ class Handler(SimpleHTTPRequestHandler):
         if user.get("emailVerified") == "No" or user.get("status") == "InActive":
             raise ValueError("Please verify your account first - check your email for the verification code, or use Create Account again to get a new one.")
 
-        if user.get("twoFactorAuth") == "Yes":
-            code = auth_store.generate_code()
-            expiry_minutes = _load_smtp_expiry_minutes()
-            expires_at = auth_store.make_expiry(expiry_minutes)
-            user["verificationCode"] = code
-            user["verificationCodeExpiresAt"] = expires_at
-            user["verificationPurpose"] = "login"
-            auth_store.save_users(users)
-
-            resp = {
-                "ok": True, "requires2FA": True, "userId": user["id"],
-                "email": user["email"], "expiresInMinutes": expiry_minutes,
-            }
-            _send_verification_code_async(user, code, "login", expiry_minutes, base_url=_base_url_from_headers(self.headers))
-            return 200, resp
-
-        user["sessionStatus"] = "Online"
+        # Every login needs the verification code that is e-mailed to the
+        # account - whether or not the user switched 2-Step Verification on
+        # in their Profile. The session token is only issued after
+        # /api/auth/verify-login accepts that code.
+        code = auth_store.generate_code()
+        expiry_minutes = _load_smtp_expiry_minutes()
+        expires_at = auth_store.make_expiry(expiry_minutes)
+        user["verificationCode"] = code
+        user["verificationCodeExpiresAt"] = expires_at
+        user["verificationPurpose"] = "login"
         auth_store.save_users(users)
-        token = _create_session(user["id"])
-        # 2FA is off for this account, so there's no verification-code
-        # email in this path at all - send a lightweight "you just logged
-        # in" alert instead, so the user still has *some* trail of
-        # account access even without 2FA turned on. Routed through
-        # _dispatch_user_notification so it honours Notify On (SMS) same
-        # as every other account alert.
-        if _messaging_enabled("new-login"):
-            _dispatch_user_notification(
-                user["id"], user["email"], user["firstName"],
-                "New login to your account",
-                f"We noticed a new login to your {_load_company_name()} account just now. "
-                f"If this was you, no action is needed.\n\n"
-                f"If you don't recognize this login, please reset your password immediately "
-                f"and consider turning on 2-Step Verification in your Profile settings.",
-            )
-        return 200, {"ok": True, "requires2FA": False, "userId": user["id"], "token": token}
+
+        resp = {
+            "ok": True, "requires2FA": True, "userId": user["id"],
+            "email": user["email"], "expiresInMinutes": expiry_minutes,
+        }
+        _send_verification_code_async(user, code, "login", expiry_minutes, base_url=_base_url_from_headers(self.headers))
+        return 200, resp
 
     def _handle_auth_verify_login(self, body):
         user_id = body.get("userId")
         code = (body.get("code") or "").strip()
         _check_rate_limit(f"verify:{user_id}")
+        captcha_keys = _captcha_gate(self, body, user_id)
         users = auth_store.load_users()
         user = auth_store.find_user_by_id(users, user_id)
         if not user:
@@ -6994,8 +7166,10 @@ class Handler(SimpleHTTPRequestHandler):
         if auth_store.is_expired(user.get("verificationCodeExpiresAt")):
             raise ValueError("This code has expired. Please request a new one.")
         if code != str(user.get("verificationCode") or ""):
+            _captcha_note_failure(captcha_keys)
             _notify_incorrect_otp(user)
             raise ValueError("Incorrect verification code.")
+        _captcha_clear_failures(captcha_keys[1:])
 
         user["verificationCode"] = None
         user["verificationCodeExpiresAt"] = None
