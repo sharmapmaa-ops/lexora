@@ -966,7 +966,7 @@ VIRTUAL_TABLES = {
             "twoFactorAvailable": ["Yes", "No"],
             "autoRenewAvailable": ["Yes", "No"],
         },
-        "field_defaults": {"twoFactorAvailable": "Yes", "autoRenewAvailable": "Yes", "imageCleaningModel": "google/gemini-3.1-flash-image", "textExtractionModel": "google/gemini-2.5-flash"},
+        "field_defaults": {"twoFactorAvailable": "Yes", "autoRenewAvailable": "Yes"},
         "readonly_fields": set(),
     },
     "doc_plans": {
