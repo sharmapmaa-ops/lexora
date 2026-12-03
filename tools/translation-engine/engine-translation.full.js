@@ -35,10 +35,18 @@
   let _abort = null;
   function _newAbort() { _abort = (typeof AbortController !== 'undefined') ? new AbortController() : null; return _abort; }
   function abortRun() { try { if (_abort) _abort.abort(); } catch (e) {} }
+  // Pause: no NEW model call starts while paused (calls already in flight finish).
+  let _paused = false;
+  function setPaused(on) { _paused = !!on; }
+  async function _waitWhilePaused() {
+    while (_paused && !(_abort && _abort.signal && _abort.signal.aborted)) await _sleep(300);
+  }
 
   // Every model call goes to the server (/api/translation/vision-proxy), which holds the OpenRouter key,
   // the default model (OPENROUTER_MODEL) and the backup model (OPENROUTER_BACKUP_MODEL).
   async function _visionFetch(reqBody) {
+    await _waitWhilePaused();
+    if (_abort && _abort.signal && _abort.signal.aborted) throw new Error('Stopped by user.');
     const payload = Object.assign({}, reqBody);
     function send(pl) {
       const headers = { 'Content-Type': 'application/json' };
@@ -5409,12 +5417,19 @@ The translated document must preserve the legal/practical meaning, effect, struc
       let timeoutMs = initialTimeoutMs;
 
       for (let attempt = 1; attempt <= maxAttemptsPerBatch; attempt++) {
+        checkStop();
         onLog('Translating ' + remaining.length + ' region(s) (depth ' + depth + ', attempt ' + attempt + ', max_tokens=' + tokens + ', timeout=' + Math.round(timeoutMs / 1000) + 's)...');
         let res;
         let timedOut = false;
         try {
           res = await callOnce(remaining, tokens, timeoutMs);
         } catch (e) {
+          // Stop pressed: end everything now, do not retry or split.
+          if (_abort && _abort.signal && _abort.signal.aborted) throw e;
+          // A call the provider refuses outright (model no longer available,
+          // bad key, no credit, no access) can never succeed by retrying with
+          // more tokens or smaller batches - stop with the real reason.
+          if (/OpenRouter HTTP (401|402|403|404)\b|no longer available/i.test(e.message || '')) throw e;
           timedOut = /timed out/i.test(e.message || '');
           onLog((timedOut ? 'Timed out — ' : 'Call failed — ') + e.message);
           res = { regions: [], truncated: !timedOut };
@@ -7687,6 +7702,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     translateDocument: translateDocument,
     setVisionAuthToken: setVisionAuthToken,
     abortVision: abortRun,
+    setPaused: setPaused,
     resetPipelineApiCounters: resetApiCalls,
     getPipelineApiCounters: getApiCalls,
     // lower-level steps (used by the tests)

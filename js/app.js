@@ -2947,6 +2947,9 @@
                                 file.progress = '80';
                                 refreshServicePage('translation');
                             } catch (offErr) {
+                                // Stop was pressed: the engine was aborted on purpose.
+                                // stopProcess() already reset this file, so nothing more to record.
+                                if (processState.stopped) return;
                                 // ERROR LINE: rehti hai (hatti nahi), aur File Processing
                                 // ki alag failed line bhi.
                                 addActivity('translation', `${fl}Error > ${offErr.message}`, 'Failed');
@@ -3076,6 +3079,13 @@
 
             window.togglePause = function() {
                 processState.isPaused = !processState.isPaused;
+                // The translation engine runs one long call chain for a file,
+                // so tell it too: it holds back its next model call while paused.
+                try {
+                    if (window.__translationEngine && typeof window.__translationEngine.setPaused === 'function') {
+                        window.__translationEngine.setPaused(processState.isPaused);
+                    }
+                } catch (e) { /* engine not loaded */ }
                 const serviceId = activeSubItemId || 'lease-abstraction';
                 addActivity(serviceId, `System > Process ${processState.isPaused ? 'Paused' : 'Resumed'}`, processState.isPaused ? 'Pending' : 'Success');
                 refreshServicePage(serviceId);
@@ -3085,6 +3095,15 @@
                 processState.stopped = true;
                 processState.isRunning = false;
                 processState.isPaused = false;
+                // Cut the running translation off right now: aborts its in-flight
+                // model calls and ends its retry loops (it only checked the flag
+                // between files before, so Stop did nothing until the file ended).
+                try {
+                    if (window.__translationEngine) {
+                        if (typeof window.__translationEngine.setPaused === 'function') window.__translationEngine.setPaused(false);
+                        if (typeof window.__translationEngine.abortVision === 'function') window.__translationEngine.abortVision();
+                    }
+                } catch (e) { /* engine not loaded */ }
                 // Item 7 - stopping mid-batch is NOT the same as finishing -
                 // isComplete used to get set here too, which made the UI
                 // (and a subsequent Start click) treat a stopped run as if
