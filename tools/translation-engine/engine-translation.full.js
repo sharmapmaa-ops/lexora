@@ -4300,10 +4300,33 @@ Return ONLY this JSON shape, nothing else, no commentary:
       })(textItems, rectsRaw);
       const lines = groupItemsIntoLines(textItems);
 
-      const lefts = lines.map(function(l) { return l.left; }).concat(rects.map(function(r) { return r.x; }));
-      const rights = lines.map(function(l) { return l.right; }).concat(rects.map(function(r) { return r.x + r.w; }));
+      // Page margins are measured from where MOST text lines of this page
+      // start and end (the most common left edge and the most common right
+      // edge, among the wider lines), not from the outermost line/box.
+      // One page-edge rectangle, a page number or a stray line used to push
+      // the margin to 0 / full page width.
+      const marginOf = function (values) {
+        const bin = 6, counts = {};
+        let best = null, bestN = 0;
+        values.forEach(function (v) {
+          const k = Math.round(v / bin);
+          counts[k] = (counts[k] || 0) + 1;
+        });
+        Object.keys(counts).forEach(function (k) {
+          if (counts[k] > bestN) { bestN = counts[k]; best = Number(k); }
+        });
+        if (best === null) return null;
+        const near = values.filter(function (v) { return Math.round(v / bin) === best; });
+        return near.reduce(function (a, b) { return a + b; }, 0) / near.length;
+      };
       let contentLeft = 0, contentRight = viewport.width;
-      if (lefts.length > 0) { contentLeft = Math.min.apply(null, lefts); contentRight = Math.max.apply(null, rights); }
+      if (lines.length > 0) {
+        const wide = lines.filter(function (l) { return (l.right - l.left) >= viewport.width * 0.3; });
+        const basis = wide.length >= 3 ? wide : lines;
+        const mLeft = marginOf(basis.map(function (l) { return l.left; }));
+        const mRight = marginOf(basis.map(function (l) { return l.right; }));
+        if (mLeft !== null && mRight !== null && mRight > mLeft) { contentLeft = mLeft; contentRight = mRight; }
+      }
 
       const n = rects.length;
       const parent = new Array(n);
@@ -4371,11 +4394,15 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const textR = Math.max.apply(null, allItems.map(function (it) { return it.x + it.width; }));
         const frameGroups = groupBoundsList.filter(function (g) {
           const isThin = (g.bottom - g.top) < 5 || (g.right - g.left) < 5;
-          return !isThin || (g.right - g.left) >= (textR - textL);
+          // a shape that spans the whole page edge to edge (background, page border) is the page itself, not a frame around this row
+          const isPageSized = g.left <= 2 && g.right >= viewport.width - 2;
+          return !isPageSized && (!isThin || (g.right - g.left) >= (textR - textL));
         });
         const container = findContainingBounds(rowTop, rowH, frameGroups, containerTol);
-        const rowLeft = container ? container.left : contentLeft;
-        const rowRight = container ? container.right : contentRight;
+        // no frame around the row: use the page's measured margins, widened
+        // only if this row's own text sticks out of them
+        const rowLeft = container ? container.left : Math.min(contentLeft, textL);
+        const rowRight = container ? container.right : Math.max(contentRight, textR);
 
         if (splitIdx.length === 0) {
           totalBoxes++;
@@ -4962,6 +4989,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       'R2. Do NOT assume one blue_box = one sentence.',
       'R3. Do NOT split one sentence merely because it spans multiple blue_boxes.',
       'R4. Do NOT combine two independent sentences.',
+      'R3a. A line that does not end the sentence (it has no final . ! ? ؟ : ; and its meaning, or grammar, goes on in the next line) is in the SAME group as the next line, also when the lines are centered, short, or of different widths, and also when the first line looks like a complete phrase by itself. Ask of every line: "does the sentence end here?" - if not, the next line belongs to it. Only a line that starts a new item (R4a) or follows a full stop starts a new group.',
       'R5. Preserve reading order.',
       'R6. Reuse the same translation for the same defined term.',
       'R7. Never invent, infer, or complete text.',

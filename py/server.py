@@ -1160,6 +1160,16 @@ def _safe_filename(raw, default="file"):
     return name
 
 
+def _display_filename(raw, default="file"):
+    """File name for showing/downloading: keeps letters of every language
+    (Arabic, Hindi, Chinese, ...). Only path parts, control characters and
+    characters that are illegal in file names are replaced."""
+    name = os.path.basename(str(raw or "").replace("\\", "/").strip())
+    name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", name)
+    name = name.strip(" .") or default
+    return name[:200]
+
+
 def _within(base_dir, path):
     """True if the realpath of `path` is inside (or equal to) base_dir."""
     base_real = os.path.realpath(base_dir)
@@ -4928,6 +4938,7 @@ class Handler(SimpleHTTPRequestHandler):
     # ------------------------------------------------------------------
     def _handle_translation_upload(self, body):
         user_id = _safe_id(self._resolve_user_id(body))
+        display_name = _display_filename(body.get("fileName"), "document.pdf")
         original_name = _safe_filename(body.get("fileName"), "document.pdf")
         data_b64 = body.get("dataBase64")
         if not data_b64:
@@ -4942,7 +4953,7 @@ class Handler(SimpleHTTPRequestHandler):
         with open(out_path, "wb") as f:
             f.write(base64.b64decode(data_b64))
 
-        return 200, {"ok": True, "stagingPath": _rel_to_root(out_path), "originalFileName": original_name}
+        return 200, {"ok": True, "stagingPath": _rel_to_root(out_path), "originalFileName": display_name}
 
     def _handle_translation_vision_proxy(self, body):
         """OPTION A — browser-side Hybrid vision OCR ka secure proxy. Browser
