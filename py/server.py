@@ -415,6 +415,7 @@ def _captcha_gate(handler, body, email_or_id):
     """Raises CaptchaRequired when this client looks automated and has
     not sent a valid Turnstile token. Returns the keys so the caller can
     record a failure / clear them on success."""
+    handler._captcha_ok = False   # per request: one connection can carry several requests
     keys = _captcha_keys(handler, email_or_id)
     if not _captcha_enabled():
         return keys
@@ -424,7 +425,26 @@ def _captcha_gate(handler, body, email_or_id):
             raise CaptchaRequired("Please complete the captcha to continue.")
         if not _captcha_token_valid(token, _client_ip_of(handler)):
             raise CaptchaRequired("Captcha check failed. Please try again.")
+        handler._captcha_ok = True    # a token was just verified for this request - it is single-use, so it is not asked again
     return keys
+
+
+def _rate_limit_or_captcha(handler, body, key):
+    """Same hit-counting limit as _check_rate_limit, but when Turnstile is on and the limit is reached, the client is asked for a
+    captcha (HTTP 428, the login page shows the widget) instead of a "wait a few minutes" error. A valid, single-use captcha token
+    lets that one request through; without Turnstile the old "please wait" message stays."""
+    try:
+        _check_rate_limit(key)
+    except ValueError:
+        if not _captcha_enabled():
+            raise
+        if getattr(handler, "_captcha_ok", False):
+            return
+        token = (body.get("captchaToken") or "").strip()
+        if not token:
+            raise CaptchaRequired("Please complete the captcha to continue.")
+        if not _captcha_token_valid(token, _client_ip_of(handler)):
+            raise CaptchaRequired("Captcha check failed. Please try again.")
 
 
 def _maintenance_json_path():
@@ -7126,8 +7146,8 @@ class Handler(SimpleHTTPRequestHandler):
         password = body.get("password") or ""
         if not email or not password:
             raise ValueError("Please enter both email and password.")
-        _check_rate_limit(f"login:{email}")
         captcha_keys = _captcha_gate(self, body, email)
+        _rate_limit_or_captcha(self, body, f"login:{email}")
 
         users = auth_store.load_users()
         user = auth_store.find_user_by_email(users, email)
@@ -7166,8 +7186,8 @@ class Handler(SimpleHTTPRequestHandler):
     def _handle_auth_verify_login(self, body):
         user_id = body.get("userId")
         code = (body.get("code") or "").strip()
-        _check_rate_limit(f"verify:{user_id}")
         captcha_keys = _captcha_gate(self, body, user_id)
+        _rate_limit_or_captcha(self, body, f"verify:{user_id}")
         users = auth_store.load_users()
         user = auth_store.find_user_by_id(users, user_id)
         if not user:

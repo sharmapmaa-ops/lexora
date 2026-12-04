@@ -2379,7 +2379,13 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const startSpread = shapeStarts.length ? (Math.max.apply(null, shapeStarts) - Math.min.apply(null, shapeStarts)) : 0;
         const isShaped = alignment !== 'center' && shapeStarts.length >= 2 && startSpread > Math.max(3, (right - left) * 0.02);
 
-        if (isShaped && fontForChar) {
+        // A text that is one single unbreakable token (an e-mail address, a number) cannot flow line by line around anything:
+        // it goes to the single-box path below, which keeps it whole on one line.
+        const isOneToken = (function () {
+          const pt = buildStyledSpansFromMarkup(text, fmt).map(function (sp) { return sp.text || ''; }).join('').trim();
+          return !!pt && !/\s/.test(pt) && !NO_SPACE_SCRIPT_RE.test(pt);
+        })();
+        if (isShaped && fontForChar && !isOneToken) {
           const sortedBoxes = linesInOrder;
           // Each line's slot runs from its text's start pixel (source reading
           // direction) to the far edge of its blue box.
@@ -3288,7 +3294,16 @@ Return ONLY this JSON shape, nothing else, no commentary:
       lines = wrapLogicalStringRich(richChars, measure, boxWidth);
       lineHeight = fontSize * lineHeightMultiplier;
       neededHeight = lines.length * lineHeight;
-      if (neededHeight <= boxHeight || fontSize <= minFontSize) break;
+      // A single unbreakable token (an e-mail address, a long number) wider than the box would be cut in the middle of the
+      // word; shrinking the font until it fits on one line reads much better than breaking it.
+      let widestToken = 0, tokenWidth = 0;
+      for (const rc of richChars) {
+        if (/\s/.test(rc.ch)) { tokenWidth = 0; continue; }
+        tokenWidth += measure(rc);
+        if (tokenWidth > widestToken) widestToken = tokenWidth;
+      }
+      const tokenFits = widestToken <= boxWidth;
+      if ((neededHeight <= boxHeight && tokenFits) || fontSize <= minFontSize) break;
       fontSize = Math.max(minFontSize, fontSize * shrinkFactor);
     }
     let maxLineWidth = 0;
@@ -5288,6 +5303,22 @@ The translated document must preserve the legal/practical meaning, effect, struc
   // One grouping request (with ONE bigger-max_tokens retry if truncated).
   // Returns Map(region_id -> validated ranges) for the regions that came
   // back valid; regions missing from the map are invalid/missing.
+  // Regions are grouped independently of each other, so a big document is cut into chunks of consecutive regions (page order is kept)
+  // that are sent at the same time; the answer of each chunk only covers its own regions. A small document stays ONE call.
+  async function callGroupingChunked(model, regions, onLog) {
+    const CHUNK = 100, MAX_PARALLEL = 5;
+    if (regions.length <= CHUNK * 1.5) return callGroupingOnce(model, regions, onLog);
+    const parts = Math.min(MAX_PARALLEL, Math.ceil(regions.length / CHUNK));
+    const size = Math.ceil(regions.length / parts);
+    const chunks = [];
+    for (let i = 0; i < regions.length; i += size) chunks.push(regions.slice(i, i + size));
+    onLog('Grouping: ' + regions.length + ' region(s) sent as ' + chunks.length + ' calls at the same time.');
+    const results = await Promise.all(chunks.map(function (c) { return callGroupingOnce(model, c, onLog); }));
+    const all = new Map();
+    results.forEach(function (m) { m.forEach(function (v, k) { all.set(k, v); }); });
+    return all;
+  }
+
   async function callGroupingOnce(model, regions, onLog) {
     const regionIdByShort = {};
     const batch = regions.map(function (region, ri) {
@@ -5784,8 +5815,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
     const PAGE_CONCURRENCY = 4;
 
     // ---- Call 1: grouping, whole document in ONE call ----
-    onLog('Grouping: sending ' + maskedRegions.length + ' region(s) in one call...');
-    const rangesByRegion = await callGroupingOnce(model, maskedRegions, onLog);
+    onLog('Grouping: sending ' + maskedRegions.length + ' region(s)...');
+    const rangesByRegion = await callGroupingChunked(model, maskedRegions, onLog);
     let invalid = maskedRegions.filter(function (r) { return !rangesByRegion.has(r.region_id); });
     if (invalid.length) {
       onLog('Grouping: ' + invalid.length + ' region(s) invalid or missing — retrying them once...');
@@ -7617,7 +7648,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
           // RULE (permanent): text already in the output language is never changed/replaced.
           // Source = the group's original boxes; same text (ignoring case/spacing/punctuation) = untouched.
           const srcTxt = (g.source_box_ids || []).map(function (id) { const bb = byId.get(id); return bb ? bb.text : ''; }).join(' ');
-          if (normForCompare(srcTxt) === normForCompare(t) && region.region_type !== 'annotation') { keptAsIs++; return; }
+          if (normForCompare(srcTxt) === normForCompare(t) && !g._rejoined && region.region_type !== 'annotation') { keptAsIs++; return; }
           (g.source_box_ids || []).forEach(function (id) { ids.add(id); });
         });
         const kept = region.blue_boxes.filter(function (b) { return ids.has(b.id); });
@@ -7777,7 +7808,18 @@ The translated document must preserve the legal/practical meaning, effect, struc
           if (!head || !tail || !/\.[A-Za-z]{2,}$/.test((head[0].split('@')[1] || '') + tail[0])) continue;   // joined, the domain must end in .xx
           const re = new RegExp('(' + esc(head[0]) + ')(<\\/[a-z]+>)?\\s+(<[a-z]+>)?' + esc(tail[0]));
           const next = g.translated_text.replace(re, function (all, h, c, o) { return h + tail[0] + (c || ''); });
-          if (next !== g.translated_text) { g.translated_text = next; n++; }
+          if (next !== g.translated_text) {
+            g.translated_text = next; n++;
+            // the joined address is written again even if the group was already in the output language (it would stay wrapped otherwise)
+            if (g.status === 'skip') g.status = 'translate';
+            g._rejoined = true;   // the text only differs by the removed line break, which the same-text check below must not read as "unchanged"
+            // closing tags left without an opening tag (the second line's tag) are dropped
+            ['b', 'i', 'u'].forEach(function (t) {
+              const o = (g.translated_text.match(new RegExp('<' + t + '>', 'g')) || []).length;
+              let c = (g.translated_text.match(new RegExp('<\\/' + t + '>', 'g')) || []).length;
+              while (c > o) { g.translated_text = g.translated_text.replace(new RegExp('<\\/' + t + '>(?![\\s\\S]*<\\/' + t + '>)'), ''); c--; }
+            });
+          }
         }
       });
     });

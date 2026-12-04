@@ -44,7 +44,7 @@ assert(block.includes('setVisionAuthToken(AUTH_TOKEN'), 'The session token is ha
 assert(block.includes("__loadPrivateEngine('/api/translation/engine.js'"), 'The private engine is fetched (logged-in users only) before it is used');
 assert(src.includes('TRANSLATION_MAX_BYTES = 10 * 1024 * 1024'), 'Client enforces the 10 MB translation source limit');
 assert(block.includes("targetLang: targetLanguage"), 'The target language is passed through to the pipeline');
-assert(block.includes("_downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf')"), 'The Final Output PDF downloads immediately once the pipeline finishes');
+assert(block.includes("_downloadBlobImmediately(offlineBlob, baseName + ' ' + translationOutputLabel(targetLanguage) + '.pdf')"), 'The output PDF (named "Translation - <language> <country>") downloads immediately once the pipeline finishes');
 
 // A native PDF upload skips the docx-to-pdf conversion entirely (it
 // already IS a PDF) - pdfFileForPipeline defaults to the original blob.

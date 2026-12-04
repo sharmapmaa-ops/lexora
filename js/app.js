@@ -893,17 +893,10 @@
             // searchable PDF) is kept here and shown as a button next to
             // "Download Log" in the Activity Log; a click downloads it.
             let _translationExtraFiles = [];
+            let _currentFileExtraIdx = [];   // indexes (in _translationExtraFiles) of the files made by the file being processed now
             function _addTranslationExtraFile(kind, blob, filename) {
                 _translationExtraFiles.push({ kind: kind, blob: blob, name: filename });
-            }
-            function _buildExtraFilesButtons() {
-                if (!_translationExtraFiles.length) return '';
-                const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
-                const many = new Set(_translationExtraFiles.map(f => f.name.split(' ')[0])).size > 1;
-                return _translationExtraFiles.map((f, i) => {
-                    const label = many ? `${f.kind} (${f.name.length > 18 ? f.name.slice(0, 18) + '...' : f.name})` : f.kind;
-                    return `<button onclick="downloadTranslationExtraFile(${i})" title="${esc(f.name)}">⬇️ ${esc(label)}</button>`;
-                }).join('');
+                _currentFileExtraIdx.push(_translationExtraFiles.length - 1);
             }
             window.downloadTranslationExtraFile = function(i) {
                 const f = _translationExtraFiles[i];
@@ -1006,7 +999,7 @@
                         `<a class="file-action-link review-link" onclick="openLeaseReviewModal('${file.id}')">🔍 Review</a>` :
                         file.status === 'error' ?
                         `<a class="file-action-link error-link" onclick="retryFile('${file.id}')">${actionLabel}</a>` :
-                        `<span class="file-action-link disabled" title="${file.status === 'processing' ? 'Processing' : 'Pending'}">${file.status === 'processing' ? '\u23f3' : '\u2022'}</span>`;
+                        `<span class="file-action-link disabled" title="${file.status === 'processing' ? 'Processing' : 'Pending'}">${file.status === 'processing' ? '<img src="Pictures/processing-dots.gif" alt="Processing" width="40" height="12" style="vertical-align:middle;">' : '\u2022'}</span>`;
 
                     const scanCell = scanIsNumeric
                         ? `<span class="progress-label">${scanProgress}%</span>`
@@ -1029,6 +1022,19 @@
                 }).join('');
             }
 
+            // The files a finished translation made (Response JSON, With Box PDF, Detection Report, Searchable PDF) are listed
+            // as download links right under that file's "Generate Output" line, so every file of a batch keeps its own links.
+            function buildActivityLinks(log) {
+                if (!log.links || !log.links.length) return '';
+                const links = log.links.map(i => {
+                    const f = _translationExtraFiles[i];
+                    if (!f) return '';
+                    const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+                    return `<a href="#" class="activity-file-link" style="color:#1a73e8;text-decoration:underline;cursor:pointer;" title="${esc(f.name)}" onclick="downloadTranslationExtraFile(${i});return false;">${esc(f.kind)}</a>`;
+                }).filter(Boolean);
+                return links.length ? `<div class="activity-file-links" style="margin-top:4px;font-size:12px;">${links.join(' &nbsp;|&nbsp; ')}</div>` : '';
+            }
+
             function buildActivityLogRows(activityLog) {
                 return activityLog.map(log => {
                     const resultClass = (log.result === 'Completed' || log.result === 'Success' || log.result === 'Finished') ? 'completed' :
@@ -1039,7 +1045,7 @@
                     return `
                         <tr>
                             <td>${log.time}</td>
-                            <td>${log.activity}</td>
+                            <td>${log.activity}${buildActivityLinks(log)}</td>
                             <td><span class="activity-result ${resultClass}">${log.result}</span></td>
                         </tr>
                     `;
@@ -1353,7 +1359,6 @@
                                     <h3>📋 Activity Log</h3>
                                     <div class="log-actions">
                                         <button onclick="downloadActivityLog()">⬇️ Download Log</button>
-                                        <span id="logExtraFiles" style="display:contents;">${isTranslation ? _buildExtraFilesButtons() : ''}</span>
                                     </div>
                                 </div>
                                 <div class="card-body">
@@ -1532,6 +1537,19 @@
                 'Yoruba': 'Nigeria', 'Zulu': 'South Africa', 'Afrikaans': 'South Africa',
                 'Filipino (Tagalog)': 'Philippines',
             };
+
+            // Output file name: "<file name> Translation - <language> <country>", e.g. "Translation - Eng US":
+            // the language as its 3-letter code (ISO 639-2, first letter capital) and the Target Country as its 2-letter code.
+            // No Target Country chosen -> only the language.
+            const TRANSLATION_LANGUAGE_CODES = {'Arabic': 'Ara', 'English': 'Eng', 'Hindi': 'Hin', 'Urdu': 'Urd', 'French': 'Fre', 'Spanish': 'Spa', 'German': 'Ger', 'Italian': 'Ita', 'Portuguese': 'Por', 'Russian': 'Rus', 'Chinese (Simplified)': 'Chi', 'Chinese (Traditional)': 'Chi', 'Japanese': 'Jpn', 'Korean': 'Kor', 'Turkish': 'Tur', 'Persian (Farsi)': 'Per', 'Bengali': 'Ben', 'Punjabi': 'Pan', 'Gujarati': 'Guj', 'Marathi': 'Mar', 'Tamil': 'Tam', 'Telugu': 'Tel', 'Kannada': 'Kan', 'Malayalam': 'Mal', 'Thai': 'Tha', 'Vietnamese': 'Vie', 'Indonesian': 'Ind', 'Malay': 'May', 'Dutch': 'Dut', 'Polish': 'Pol', 'Ukrainian': 'Ukr', 'Greek': 'Gre', 'Hebrew': 'Heb', 'Swahili': 'Swa', 'Amharic': 'Amh', 'Pashto': 'Pus', 'Nepali': 'Nep', 'Sinhala': 'Sin', 'Burmese': 'Bur', 'Khmer': 'Khm', 'Lao': 'Lao', 'Mongolian': 'Mon', 'Kazakh': 'Kaz', 'Uzbek': 'Uzb', 'Azerbaijani': 'Aze', 'Armenian': 'Arm', 'Georgian': 'Geo', 'Serbian': 'Srp', 'Croatian': 'Hrv', 'Czech': 'Cze', 'Slovak': 'Slo', 'Hungarian': 'Hun', 'Romanian': 'Rum', 'Bulgarian': 'Bul', 'Finnish': 'Fin', 'Swedish': 'Swe', 'Norwegian': 'Nor', 'Danish': 'Dan', 'Somali': 'Som', 'Hausa': 'Hau', 'Yoruba': 'Yor', 'Zulu': 'Zul', 'Afrikaans': 'Afr', 'Filipino (Tagalog)': 'Fil'};
+            const TRANSLATION_COUNTRY_CODES = {'Afghanistan': 'AF', 'Albania': 'AL', 'Algeria': 'DZ', 'Andorra': 'AD', 'Angola': 'AO', 'Argentina': 'AR', 'Armenia': 'AM', 'Australia': 'AU', 'Austria': 'AT', 'Azerbaijan': 'AZ', 'Bahamas': 'BS', 'Bahrain': 'BH', 'Bangladesh': 'BD', 'Barbados': 'BB', 'Belarus': 'BY', 'Belgium': 'BE', 'Belize': 'BZ', 'Benin': 'BJ', 'Bhutan': 'BT', 'Bolivia': 'BO', 'Bosnia and Herzegovina': 'BA', 'Botswana': 'BW', 'Brazil': 'BR', 'Brunei': 'BN', 'Bulgaria': 'BG', 'Burkina Faso': 'BF', 'Burundi': 'BI', 'Cambodia': 'KH', 'Cameroon': 'CM', 'Canada': 'CA', 'Cape Verde': 'CV', 'Central African Republic': 'CF', 'Chad': 'TD', 'Chile': 'CL', 'China': 'CN', 'Colombia': 'CO', 'Comoros': 'KM', 'Congo (DRC)': 'CD', 'Congo (Republic)': 'CG', 'Costa Rica': 'CR', "Cote d'Ivoire": 'CI', 'Croatia': 'HR', 'Cuba': 'CU', 'Cyprus': 'CY', 'Czech Republic': 'CZ', 'Denmark': 'DK', 'Djibouti': 'DJ', 'Dominica': 'DM', 'Dominican Republic': 'DO', 'Ecuador': 'EC', 'Egypt': 'EG', 'El Salvador': 'SV', 'Equatorial Guinea': 'GQ', 'Eritrea': 'ER', 'Estonia': 'EE', 'Eswatini': 'SZ', 'Ethiopia': 'ET', 'Fiji': 'FJ', 'Finland': 'FI', 'France': 'FR', 'Gabon': 'GA', 'Gambia': 'GM', 'Georgia': 'GE', 'Germany': 'DE', 'Ghana': 'GH', 'Greece': 'GR', 'Grenada': 'GD', 'Guatemala': 'GT', 'Guinea': 'GN', 'Guinea-Bissau': 'GW', 'Guyana': 'GY', 'Haiti': 'HT', 'Honduras': 'HN', 'Hong Kong': 'HK', 'Hungary': 'HU', 'Iceland': 'IS', 'India': 'IN', 'Indonesia': 'ID', 'Iran': 'IR', 'Iraq': 'IQ', 'Ireland': 'IE', 'Israel': 'IL', 'Italy': 'IT', 'Jamaica': 'JM', 'Japan': 'JP', 'Jordan': 'JO', 'Kazakhstan': 'KZ', 'Kenya': 'KE', 'Kiribati': 'KI', 'Kosovo': 'XK', 'Kuwait': 'KW', 'Kyrgyzstan': 'KG', 'Laos': 'LA', 'Latvia': 'LV', 'Lebanon': 'LB', 'Lesotho': 'LS', 'Liberia': 'LR', 'Libya': 'LY', 'Liechtenstein': 'LI', 'Lithuania': 'LT', 'Luxembourg': 'LU', 'Macau': 'MO', 'Madagascar': 'MG', 'Malawi': 'MW', 'Malaysia': 'MY', 'Maldives': 'MV', 'Mali': 'ML', 'Malta': 'MT', 'Mauritania': 'MR', 'Mauritius': 'MU', 'Mexico': 'MX', 'Micronesia': 'FM', 'Moldova': 'MD', 'Monaco': 'MC', 'Mongolia': 'MN', 'Montenegro': 'ME', 'Morocco': 'MA', 'Mozambique': 'MZ', 'Myanmar': 'MM', 'Namibia': 'NA', 'Nauru': 'NR', 'Nepal': 'NP', 'Netherlands': 'NL', 'New Zealand': 'NZ', 'Nicaragua': 'NI', 'Niger': 'NE', 'Nigeria': 'NG', 'North Korea': 'KP', 'North Macedonia': 'MK', 'Norway': 'NO', 'Oman': 'OM', 'Pakistan': 'PK', 'Palau': 'PW', 'Palestine': 'PS', 'Panama': 'PA', 'Papua New Guinea': 'PG', 'Paraguay': 'PY', 'Peru': 'PE', 'Philippines': 'PH', 'Poland': 'PL', 'Portugal': 'PT', 'Qatar': 'QA', 'Romania': 'RO', 'Russia': 'RU', 'Rwanda': 'RW', 'Saint Lucia': 'LC', 'Samoa': 'WS', 'San Marino': 'SM', 'Saudi Arabia': 'SA', 'Senegal': 'SN', 'Serbia': 'RS', 'Seychelles': 'SC', 'Sierra Leone': 'SL', 'Singapore': 'SG', 'Slovakia': 'SK', 'Slovenia': 'SI', 'Solomon Islands': 'SB', 'Somalia': 'SO', 'South Africa': 'ZA', 'South Korea': 'KR', 'South Sudan': 'SS', 'Spain': 'ES', 'Sri Lanka': 'LK', 'Sudan': 'SD', 'Suriname': 'SR', 'Sweden': 'SE', 'Switzerland': 'CH', 'Syria': 'SY', 'Taiwan': 'TW', 'Tajikistan': 'TJ', 'Tanzania': 'TZ', 'Thailand': 'TH', 'Timor-Leste': 'TL', 'Togo': 'TG', 'Tonga': 'TO', 'Trinidad and Tobago': 'TT', 'Tunisia': 'TN', 'Turkey': 'TR', 'Turkmenistan': 'TM', 'Tuvalu': 'TV', 'Uganda': 'UG', 'Ukraine': 'UA', 'United Arab Emirates': 'AE', 'United Kingdom': 'GB', 'United States': 'US', 'Uruguay': 'UY', 'Uzbekistan': 'UZ', 'Vanuatu': 'VU', 'Vatican City': 'VA', 'Venezuela': 'VE', 'Vietnam': 'VN', 'Yemen': 'YE', 'Zambia': 'ZM', 'Zimbabwe': 'ZW'};
+            function translationOutputLabel(languageName) {
+                const lang = TRANSLATION_LANGUAGE_CODES[languageName] || String(languageName || '').replace(/[^A-Za-z]/g, '').slice(0, 3).replace(/^./, c => c.toUpperCase());
+                const country = getSetupPref('translation', 'targetCountry', TRANSLATION_LANGUAGE_TO_COUNTRY[languageName] || '');
+                const cc = TRANSLATION_COUNTRY_CODES[country] || '';
+                return 'Translation - ' + lang + (cc ? ' ' + cc : '');
+            }
+
             window.onTranslationLanguageChange = function(value) {
                 saveSetupPref('translation', 'outputLanguage', value);
                 const countryDefault = TRANSLATION_LANGUAGE_TO_COUNTRY[value];
@@ -2898,6 +2916,7 @@
                                 // (scan 0-30, translation 30-70, writing the PDF 70-80; the steps after the engine fill the rest).
                                 file.scanResult = '0';
                                 file.progress = '0';
+                                _currentFileExtraIdx = [];
                                 refreshServicePage('translation');
                                 const onEngineProgress = (ev) => {
                                     if (!ev || !(ev.total > 0)) return;
@@ -2919,7 +2938,7 @@
                                 file.scanResult = '100';
                                 offlineBlob = pdfjsResult.blob;
 
-                                _downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf');
+                                _downloadBlobImmediately(offlineBlob, baseName + ' ' + translationOutputLabel(targetLanguage) + '.pdf');
                                 addActivity('translation', `${fl}System > Final Output file downloaded`, 'Info');
                                 // Everything else is offered as a button in the
                                 // Activity Log (next to "Download Log").
@@ -2940,7 +2959,6 @@
                                 if (pdfjsResult.searchableBlob) {
                                     _addTranslationExtraFile('Searchable PDF', pdfjsResult.searchableBlob, baseName + ' Searchable.pdf');
                                 }
-                                addActivity('translation', `${fl}System > Other files are ready - use the buttons next to Download Log`, 'Info');
                                 refreshServicePage('translation');
                                 // Every OpenRouter call this file made
                                 // (grouping, translation, retries, agent...).
@@ -3001,7 +3019,7 @@
                             // Stored/delivered file is the Final Output
                             // (not the old "Text-based" name) - Email/Drive
                             // etc. send this; Desktop already has it (above).
-                            const finalOutputName = baseName + ' Final Output' + outExt;
+                            const finalOutputName = baseName + ' ' + translationOutputLabel(targetLanguage) + outExt;
                             translationBlobStore[file.id] = { blob: offlineBlob, name: finalOutputName };
                             file.progress = '95';
 
@@ -3047,7 +3065,9 @@
                             file.outputFormat = 'pdf';
                             file.sessionDownload = true;   // browser-only download
                             file.progress = '100';
-                            addActivity('translation', `${fl}Generate Output > ${finalOutputName}`, 'Success');
+                            const generateOutputId = addActivity('translation', `${fl}Generate Output > ${finalOutputName}`, 'Success');
+                            const generateOutputEntry = translationActivityLog.find(e => e.id === generateOutputId);
+                            if (generateOutputEntry) generateOutputEntry.links = _currentFileExtraIdx.slice();
                             if (totalCharged > 0) {
                                 notifyProcessCompletion('Translation', file.name, totalCharged, fileTxnId);
                             }
@@ -3440,11 +3460,6 @@
                 if (activityListEl) {
                     activityListEl.innerHTML = buildActivityLogRows(activityLog) ||
                         '<tr><td colspan="3" style="text-align:center;padding:15px;color:rgba(0,0,0,0.3);">No activities recorded.</td></tr>';
-                }
-
-                const extraFilesEl = document.getElementById('logExtraFiles');
-                if (extraFilesEl) {
-                    extraFilesEl.innerHTML = isTranslation ? _buildExtraFilesButtons() : '';
                 }
 
                 const agentsRow = document.getElementById('agentsTopRow');
