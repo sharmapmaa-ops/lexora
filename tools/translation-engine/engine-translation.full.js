@@ -2360,7 +2360,18 @@ Return ONLY this JSON shape, nothing else, no commentary:
         // RTL lines of different lengths) are normal paragraph text and go
         // to the single-box path, which runs from the text's start edge to
         // the blue box's far edge. Centered text is never "shaped".
-        const linesInOrder = boxes.slice().sort(function (a, b) { return a.yTop - b.yTop; });
+        // pieces of one text line (a line that was cut at a gap into several boxes) count as ONE line here
+        const linesInOrder = (function () {
+          const out = [];
+          boxes.slice().sort(function (a, b) { return a.yTop - b.yTop; }).forEach(function (b) {
+            const last = out[out.length - 1];
+            if (last && Math.abs(last.yTop - b.yTop) <= 0.3 * Math.min(last.height, b.height)) {
+              const nl = function (x) { return x.naturalLeft != null ? x.naturalLeft : x.left; }, nr = function (x) { return x.naturalRight != null ? x.naturalRight : x.right; };
+              out[out.length - 1] = Object.assign({}, last, { left: Math.min(last.left, b.left), right: Math.max(last.right, b.right), naturalLeft: Math.min(nl(last), nl(b)), naturalRight: Math.max(nr(last), nr(b)), height: Math.max(last.height, b.height) });
+            } else out.push(b);
+          });
+          return out;
+        })();
         const startOf = function (b) {
           return sourceDirection === 'rtl' ? (b.naturalRight != null ? b.naturalRight : b.right) : (b.naturalLeft != null ? b.naturalLeft : b.left);
         };
@@ -2369,7 +2380,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const isShaped = alignment !== 'center' && shapeStarts.length >= 2 && startSpread > Math.max(3, (right - left) * 0.02);
 
         if (isShaped && fontForChar) {
-          const sortedBoxes = boxes.slice().sort(function (a, b) { return a.yTop - b.yTop; });
+          const sortedBoxes = linesInOrder;
           // Each line's slot runs from its text's start pixel (source reading
           // direction) to the far edge of its blue box.
           const slots = sortedBoxes.map(function (b) {
@@ -2467,8 +2478,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const gBottom = bottom;
           let nextTop = Infinity;
           pageRegions.forEach(function (r2) {
-            if (r2 === region || r2.region_type === 'rotated') return;
+            if (r2.region_type === 'rotated') return;
             (r2.blue_boxes || []).forEach(function (o) {
+              if ((group.source_box_ids || []).indexOf(o.id) >= 0) return;   // the group's own lines (other groups of the same region below it do count)
               const ox0 = o.naturalLeft != null ? o.naturalLeft : o.left, ox1 = o.naturalRight != null ? o.naturalRight : o.right;
               const ov = Math.min(gx1, ox1) - Math.max(gx0, ox0);
               if (o.yTop >= gBottom - 0.3 * (gBottom - top) && o.yTop > top + 1 && ov > 0.3 * Math.min(gx1 - gx0, ox1 - ox0)) nextTop = Math.min(nextTop, o.yTop);
@@ -2801,6 +2813,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
     const leftSmall = leftMargin <= tolerance;
     const rightSmall = rightMargin <= tolerance;
     if (leftSmall && rightSmall) return fallbackDirection === 'rtl' ? 'right' : 'left';
+    // a line that fills (almost) the whole box cannot be told apart from a centered one: it follows the text direction like the full lines around it
+    if ((naturalRight - naturalLeft) >= 0.85 * boxWidth) return fallbackDirection === 'rtl' ? 'right' : 'left';
     if (Math.abs(leftMargin - rightMargin) <= tolerance) return 'center';
     return leftMargin < rightMargin ? 'left' : 'right';
   }
@@ -2905,7 +2919,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const nl = (b.naturalLeft != null) ? b.naturalLeft : b.left;
         const nr = (b.naturalRight != null) ? b.naturalRight : b.right;
         const lm = nl - areaLeft, rm = areaRight - nr;
-        const lineCentered = Math.abs(lm - rm) <= tol && lm > tol && rm > tol;
+        const lineCentered = Math.abs(lm - rm) <= tol && lm > tol && rm > tol && (nr - nl) < 0.85 * boxWidth;   // a line filling the row is not a centered line
         if (!lineCentered) allCentered = false;
         if (rm <= tol) rightHug++;
         if (lm <= tol) leftHug++;
@@ -2919,6 +2933,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
     const naturalRight = Math.max.apply(null, groupBlueBoxes.map(function (b) { return (b.naturalRight != null) ? b.naturalRight : b.right; }));
     if (regionType === 'green') {
       const leftMargin = naturalLeft - areaLeft, rightMargin = areaRight - naturalRight;
+      // a line that fills (almost) the whole row cannot be told apart from a centered one: it follows the text direction
+      if ((naturalRight - naturalLeft) >= 0.85 * boxWidth) return direction === 'rtl' ? 'right' : 'left';
       if (Math.abs(leftMargin - rightMargin) <= tol) return 'center';
       return direction === 'rtl' ? 'right' : 'left';
     }
@@ -3476,7 +3492,11 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (usualGap !== null && gap > usualGap + 0.3 * fs) return;
           const tol = Math.max(2, 0.5 * fs);
           const pLab = labelOf.get(p);
-          const aligned = Math.abs(p.naturalLeft - q.naturalLeft) <= tol
+          // lines of one paragraph start at the same edge of the reading direction (right for RTL, left for LTR); the edge of a typeset
+          // paragraph is a little ragged (a different last letter, a diacritic), so a bit more than the other checks is allowed there
+          const startEdgeTol = Math.max(tol, 0.8 * fs);
+          const sameStartEdge = (p.direction === 'rtl') ? Math.abs(p.naturalRight - q.naturalRight) <= startEdgeTol : Math.abs(p.naturalLeft - q.naturalLeft) <= startEdgeTol;
+          const aligned = sameStartEdge || Math.abs(p.naturalLeft - q.naturalLeft) <= tol
             || (pLab && Math.abs(pLab.naturalLeft - q.naturalLeft) <= tol)
             || Math.abs(p.naturalRight - q.naturalRight) <= tol
             || Math.abs((p.naturalLeft + p.naturalRight) / 2 - (q.naturalLeft + q.naturalRight) / 2) <= tol;
@@ -4477,9 +4497,42 @@ Return ONLY this JSON shape, nothing else, no commentary:
         rotRegions.forEach(function (r) { totalBoxes++; pageRegions.push(r); });
       } catch (rotErr) { console.warn('Rotated text capture failed for page', pageNum, rotErr); }
 
+      // Safety net: a text line that no region owns (e.g. the last row of a table whose bottom border is missing, so the
+      // frame runs into the page footer) would stay untranslated. Such lines become ordinary free-text rows.
+      try {
+        const ownedItems = new Set();
+        pageRegions.forEach(function (r) {
+          if (!r.region_box || r.region_type === 'rotated' || r.region_type === 'annotation') return;
+          computeOwnedTextItems(textItems, r.region_box, fixMode).forEach(function (it) { ownedItems.add(it); });
+        });
+        const orphanItems = textItems.filter(function (it) { return !ownedItems.has(it) && /\p{L}/u.test(String(it.str || '')) && !it.rotated; });
+        if (orphanItems.length) {
+          const orphanLines = groupItemsIntoLines(orphanItems);
+          let orphanRows = 0;
+          buildBlocks(orphanLines, []).forEach(function (block) {
+            const its = [];
+            block.forEach(function (l) { its.push.apply(its, l.items); });
+            if (!its.length) return;
+            const oTop = Math.min.apply(null, block.map(function (l) { return l.yTop; }));
+            const oBottom = Math.max.apply(null, block.map(function (l) { return l.yTop + l.maxFontSize * 1.2; }));
+            const oL = Math.min(contentLeft, Math.min.apply(null, its.map(function (it) { return it.x; })));
+            const oR = Math.max(contentRight, Math.max.apply(null, its.map(function (it) { return it.x + it.width; })));
+            totalBoxes++; orphanRows++;
+            pageRegions.push({
+              region_id: makePositionId('P' + pageNum + '_REG', oL, oTop, oR - oL, oBottom - oTop),
+              region_type: 'green',
+              region_box: { left: oL, top: oTop, w: oR - oL, h: oBottom - oTop },
+              blue_boxes: []
+            });
+          });
+          if (orphanRows) log.textContent += '\nPage ' + pageNum + ': ' + orphanRows + ' text row(s) outside every region were added.';
+        }
+      } catch (orphanErr) { console.warn('Uncovered-text pass failed for page', pageNum, orphanErr); }
+
       let strokedRules = [];
       try { strokedRules = extractStrokedVerticalLines(ops, pageH / scale, scale); } catch (ruleErr) { strokedRules = []; }
       pageData.set(pageNum, { targetPage, sx, sy, ph, rects, textItems, pageRegions, strokedRules });
+      emitProgress('scan', pageNum, pdf.numPages);
     }
 
     // PASS 3: Blue boxes
@@ -5796,6 +5849,30 @@ The translated document must preserve the legal/practical meaning, effect, struc
       log(invalid.length + ' region(s) could not be grouped after 1 retry - each of their lines is translated as its own group.', 'warn');
     }
 
+    // ===== PATCH (standalone): a bracket opened at the end of one group and closed at the start of the next one is one sentence =====
+    let bracketMerges = 0;
+    const bracketCount = function (t, ch) { return (String(t).replace(/<[^>]*>/g, '').match(new RegExp('\\' + ch, 'g')) || []).length; };
+    maskedRegions.forEach(function (r) {
+      const before = rangesByRegion.get(r.region_id);
+      const merged = [];
+      before.forEach(function (rg) {
+        const prev = merged.length ? merged[merged.length - 1] : null;
+        if (prev && prev[1] + 1 === rg[0]) {
+          const prevText = r.blue_boxes.slice(prev[0] - 1, prev[1]).map(function (b) { return b.text; }).join(' ');
+          const firstText = String(r.blue_boxes[rg[0] - 1].text).replace(/<[^>]*>/g, '').trim();
+          // right-to-left text is stored with mirrored brackets, so both directions are checked: unbalanced one way at the end, and the other bracket first in the next group
+          const po = bracketCount(prevText, '('), pc = bracketCount(prevText, ')');
+          const fo = bracketCount(firstText, '('), fc = bracketCount(firstText, ')');
+          if ((po > pc && /^\)/.test(firstText) && fc > fo) || (pc > po && /^\(/.test(firstText) && fo > fc)) {
+            prev[1] = rg[1]; bracketMerges++; return;
+          }
+        }
+        merged.push([rg[0], rg[1]]);
+      });
+      rangesByRegion.set(r.region_id, merged);
+    });
+    if (bracketMerges) onLog('Grouping: ' + bracketMerges + ' group(s) joined where a bracket was opened in one and closed in the next.');
+
     // Build the translation units (one per group) in document order.
     const units = [];
     const unitsByRegion = new Map();
@@ -5862,7 +5939,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         }
       });
     }
-    let nextPageIdx = 0;
+    let nextPageIdx = 0, pagesTranslated = 0;
     async function pageWorker() {
       while (nextPageIdx < pageOrder.length) {
         const pi = nextPageIdx++;
@@ -5873,6 +5950,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
         onLog('Page ' + pageNum + ' (' + (pi + 1) + '/' + pageOrder.length + '): ' + pageUnits.length + ' group(s), max_tokens ' + initialMaxTokens + ' (up to ' + modelTokenCeiling + ' if truncated)');
         storeResults(await translateRegionsMinCalls(pageUnits, callOnce,
           { initialMaxTokens: initialMaxTokens, maxTokenCeiling: modelTokenCeiling, onLog: onLog }));
+        pagesTranslated++;
+        emitProgress('translate', pagesTranslated, pageOrder.length);
       }
     }
     const pageWorkers = [];
@@ -7514,7 +7593,9 @@ The translated document must preserve the legal/practical meaning, effect, struc
       return removed > 0;
     }
     function normForCompare(x) { return String(x || '').replace(/<\/?[a-zA-Z][^>]*>/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''); }   // ignores <b>/<i>/<u> markup, case, spacing, punctuation
+    let pagesWritten = 0;
     for (const pageNum of pageNumbers) {
+      emitProgress('write', pagesWritten++, pageNumbers.length);
       const pd = pageData.get(pageNum);
       if (!pd) continue;
       const page = doc.getPage(pageNum - 1);
@@ -7626,6 +7707,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       });
       log('Page ' + pageNum + ': ' + coverBoxes.length + ' original line(s) covered, ' + placements.length + ' translated block(s) written.');
     }
+    emitProgress('write', pageNumbers.length, pageNumbers.length);
     if (keptAsIs) log(keptAsIs + ' group(s) were already in the output language - left untouched (not replaced).');
     if (strippedAnnots) log(strippedAnnots + ' annotation(s): original text removed, graphics kept (translated text is on the page instead).');
     if (hiddenAnnots) log(hiddenAnnots + ' annotation(s) carrying translated text were hidden (their translated text is on the page instead).');
@@ -7660,6 +7742,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
     log('Translating ' + allRegions.length + ' region(s) to ' + targetLang + ' (v18 rules R1-R17 + domain glossary + reviewer agent)...');
     _newAbort();
     const responseByRegionId = await translateRegionsV18(model, allRegions, targetLang);
+    normalizeNumericDates(responseByRegionId, allRegions, targetLang);
+    rejoinWrappedEmails(responseByRegionId, allRegions);
     const combinedResponse = { regions: Array.from(responseByRegionId.entries()).map(function (e) { return { region_id: e[0], translation_groups: e[1] }; }) };
     if (!(await pdfWritable(targetLang))) {
       log('PDF writing is not available for ' + targetLang + ' - only the translation JSON is produced.', 'warn');
@@ -7670,9 +7754,74 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return { blob: blob, combinedResponse: combinedResponse, usage: getApiCalls() };
   }
 
+  // Live progress for the caller: onProgress({ stage: 'scan' | 'translate' | 'write', done, total }) while the file is processed.
+  let _progressCb = null;
+  function emitProgress(stage, done, total) { try { if (_progressCb) _progressCb({ stage: stage, done: done, total: total }); } catch (e) { /* the caller's display must never stop the translation */ } }
+
+  // An e-mail address that the original printed over two lines (a narrow cell) is one address: the translation must not carry the
+  // line break as a space ("name@host.c om"). Only when the source lines, written without the break, form an address.
+  function rejoinWrappedEmails(responseByRegionId, allRegions) {
+    const plain = function (t) { return String(t || '').replace(/<\/?[a-zA-Z][^>]*>/g, '').trim(); };
+    const esc = function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); };
+    let n = 0;
+    allRegions.forEach(function (region) {
+      const byId = new Map((region.blue_boxes || []).map(function (b) { return [b.id, b]; }));
+      (responseByRegionId.get(region.region_id) || []).forEach(function (g) {
+        if (!g || !g.translated_text) return;
+        const srcs = (g.source_box_ids || []).map(function (id) { return byId.get(id); }).filter(Boolean);
+        const lines = [];
+        srcs.forEach(function (b) { (b._lines && b._lines.length > 1 ? b._lines.map(function (l) { return plain(l.text != null ? l.text : ''); }) : [plain(b.text)]).forEach(function (t) { if (t) lines.push(t); }); });
+        for (let i = 0; i + 1 < lines.length; i++) {
+          const head = /[\w.+-]+@[\w.-]*$/.exec(lines[i]);
+          const tail = /^[\w.-]+/.exec(lines[i + 1]);
+          if (!head || !tail || !/\.[A-Za-z]{2,}$/.test((head[0].split('@')[1] || '') + tail[0])) continue;   // joined, the domain must end in .xx
+          const re = new RegExp('(' + esc(head[0]) + ')(<\\/[a-z]+>)?\\s+(<[a-z]+>)?' + esc(tail[0]));
+          const next = g.translated_text.replace(re, function (all, h, c, o) { return h + tail[0] + (c || ''); });
+          if (next !== g.translated_text) { g.translated_text = next; n++; }
+        }
+      });
+    });
+    if (n) log(n + ' e-mail address(es) that the original wrapped over two lines were joined again.');
+    return n;
+  }
+
+  // Numeric calendar dates in the final text (translated, or already in the output language) are written as "dd mmm yyyy"
+  // (month = abbreviated name in the output language). Day/month/year order is read as dd/mm/yyyy; yyyy-mm-dd is read as year first.
+  // Years outside 1900-2100 (e.g. Hijri 1435) are not Gregorian dates and stay as they are. Only the date characters change.
+  function normalizeNumericDates(responseByRegionId, allRegions, targetLanguage) {
+    const loc = LANGUAGE_TO_BCP47[targetLanguage] || 'en';
+    let fmt;
+    try { fmt = new Intl.DateTimeFormat(loc, { month: 'short', timeZone: 'UTC' }); } catch (e) { return 0; }
+    const monthName = function (m) { return fmt.format(new Date(Date.UTC(2000, m - 1, 15))); };
+    const valid = function (d, m, y) { return y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= new Date(Date.UTC(y, m, 0)).getUTCDate(); };
+    const fix = function (txt) {
+      let n = 0;
+      const out = String(txt).replace(/(?<![\d\/.\-])(?:(\d{4})([\-\/.])(\d{1,2})\2(\d{1,2})|(\d{1,2})([\-\/.])(\d{1,2})\6(\d{4}))(?![\d\/.\-]*\d)/g, function (all, y1, s1, m1, d1, d2, s2, m2, y2) {
+        const y = +(y1 || y2), m = +(m1 || m2), d = +(d1 || d2);
+        if (!valid(d, m, y)) return all;
+        n++; return String(d).padStart(2, '0') + ' ' + monthName(m) + ' ' + y;
+      });
+      return { out: out, n: n };
+    };
+    const boxText = new Map();
+    allRegions.forEach(function (r) { (r.blue_boxes || []).forEach(function (b) { boxText.set(b.id, b.text); }); });
+    let changed = 0;
+    responseByRegionId.forEach(function (groups) {
+      (groups || []).forEach(function (g) {
+        if (!g) return;
+        const src = String(g.translated_text || (g.source_box_ids || []).map(function (id) { return boxText.get(id) || ''; }).join(' '));
+        const r = fix(src);
+        if (r.n > 0 && r.out !== src) { g.translated_text = r.out; g.status = 'translate'; changed += r.n; }
+      });
+    });
+    if (changed) log(changed + ' numeric date(s) rewritten as "dd mmm yyyy".');
+    return changed;
+  }
+
   // One call for the whole job: straighten turned pages -> OCR the scanned pages -> detect -> translate -> write the PDF.
   async function translateDocument(file, opts, onLog) {
     opts = opts || {};
+    _progressCb = (typeof opts.onProgress === 'function') ? opts.onProgress : null;
     if (typeof onLog === 'function') setLogHandler(onLog);
     if (typeof pdfjsLib === 'undefined') throw new Error('pdf.js failed to load');
     if (typeof PDFLib === 'undefined') throw new Error('pdf-lib failed to load');

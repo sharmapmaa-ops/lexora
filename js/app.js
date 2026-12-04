@@ -2894,9 +2894,29 @@
 
                                 await window.__loadPrivateEngine('/api/translation/engine.js', '__translationEngine');
                                 window.__translationEngine.setVisionAuthToken(AUTH_TOKEN || '');
+                                // Live numbers while the engine works: Scan Result = pages scanned so far, Progress = whole job
+                                // (scan 0-30, translation 30-70, writing the PDF 70-80; the steps after the engine fill the rest).
+                                file.scanResult = '0';
+                                file.progress = '0';
+                                refreshServicePage('translation');
+                                const onEngineProgress = (ev) => {
+                                    if (!ev || !(ev.total > 0)) return;
+                                    const frac = Math.max(0, Math.min(1, ev.done / ev.total));
+                                    let pctScan = null, pctAll;
+                                    if (ev.stage === 'scan') { pctScan = Math.round(frac * 100); pctAll = Math.round(frac * 30); }
+                                    else if (ev.stage === 'translate') { pctAll = 30 + Math.round(frac * 40); }
+                                    else if (ev.stage === 'write') { pctAll = 70 + Math.round(frac * 10); }
+                                    else return;
+                                    if (pctScan !== null) file.scanResult = String(pctScan);
+                                    else if (file.scanResult !== '100') file.scanResult = '100';
+                                    if (pctAll > (parseInt(file.progress) || 0)) file.progress = String(pctAll);
+                                    refreshServicePage('translation');
+                                };
                                 const pdfjsResult = await window.__translationEngine.translateDocument(pdfFileForPipeline, {
-                                    targetLang: targetLanguage
+                                    targetLang: targetLanguage,
+                                    onProgress: onEngineProgress
                                 }, onLog);
+                                file.scanResult = '100';
                                 offlineBlob = pdfjsResult.blob;
 
                                 _downloadBlobImmediately(offlineBlob, baseName + ' Final Output.pdf');
