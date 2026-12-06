@@ -189,7 +189,43 @@ def init_schema():
                     cur.execute(SETTINGS_SCHEMA_TEMPLATE.format(table=_settings_table(name)))
             conn.commit()
         _schema_ready = True
+    try:
+        _seed_catalog_plan_amounts()
+    except Exception as err:  # noqa: BLE001 - the seed is a convenience, never a reason to fail start-up
+        print(f"[db] catalog plan-amount seed skipped: {err}")
     return True
+
+
+# Services Catalog now holds one amount per plan (Free / Standard / Professional). A Paid row that has none of them yet gets them
+# once from the old plan rates, so billing keeps working the same until an Admin edits them; Translation (Standard) is 300 and
+# OCR (Standard) is 250 per file, as requested. Rows that already have any amount are never touched again.
+_PLAN_RATE_SERVICES = ("translation", "ocr", "bai2", "data-extraction")
+_STANDARD_AMOUNT_OVERRIDES = {"translation": 300, "ocr": 250}
+
+
+def _seed_catalog_plan_amounts():
+    rows = list_documents("services-catalog")
+    if not rows:
+        return
+    plans = {str(p.get("id")): p for p in list_documents("plans")}
+    changed = False
+    for row in rows:
+        if row.get("type") != "Paid":
+            continue
+        if any(k in row for k in ("amountFree", "amountStandard", "amountProfessional")):
+            continue
+        sid = str(row.get("id"))
+        for plan_id, field in (("free", "amountFree"), ("standard", "amountStandard"), ("professional", "amountProfessional")):
+            plan = plans.get(plan_id) or {}
+            legacy_key = "pricePerTranslation" if sid in _PLAN_RATE_SERVICES else "pricePerLeaseAbstraction"
+            value = plan.get(legacy_key, plan.get("pricePerTranslation"))
+            if plan_id == "standard" and sid in _STANDARD_AMOUNT_OVERRIDES:
+                value = _STANDARD_AMOUNT_OVERRIDES[sid]
+            if value is not None and value != "":
+                row[field] = value
+        changed = True
+    if changed:
+        replace_documents("services-catalog", rows)
 
 
 # ============================================================
@@ -974,7 +1010,7 @@ VIRTUAL_TABLES = {
         "resource": "plans",
         "fields": [
             "id", "name", "icon", "frequency", "monthlyPrice",
-            "pricePerTranslation", "billingUnit",
+            "billingUnit",
             "paidFeature", "freeFeature", "supportFeature", "apiFeature",
         ],
         "types": {},
@@ -1026,10 +1062,10 @@ VIRTUAL_TABLES = {
     "doc_services_catalog": {
         "kind": "document",
         "resource": "services-catalog",
-        "fields": ["id", "name", "type", "amount", "billingUnit", "apiAccess", "visibility", "systemConfig", "image"],
+        "fields": ["id", "name", "type", "amountFree", "amountStandard", "amountProfessional", "billingUnit", "apiAccess", "visibility", "systemConfig", "image"],
         "types": {},
         "jsonb_defaults": {},
-        "field_defaults": {"type": "Free", "amount": "", "billingUnit": "document", "apiAccess": "No", "visibility": "Visible", "systemConfig": "No"},
+        "field_defaults": {"type": "Free", "billingUnit": "document", "apiAccess": "No", "visibility": "Visible", "systemConfig": "No"},
         "select_options": {
             "type": ["Paid", "Free"],
             "billingUnit": [["page", "Per Page"], ["document", "Per Document"], ["process", "Per Process"]],
@@ -1160,13 +1196,14 @@ VIRTUAL_TABLE_LABELS = {
                      "imageCleaningModel": "Image Cleaning Model (OpenRouter model id used to remove text from a page's background image, e.g. google/gemini-3.1-flash-image)",
                      "textExtractionModel": "Text Extraction Model (OpenRouter model id used to read/OCR text from a page image, e.g. google/gemini-2.5-flash)"},
     "doc_plans": {"id": "Plan ID", "name": "Plan Name", "icon": "Plan Icon",
-                  "monthlyPrice": "Plan Price", "pricePerTranslation": "Paid Services Price",
+                  "monthlyPrice": "Plan Price",
                   "billingUnit": "Paid Billing Unit", "paidFeature": "Paid Feature",
                   "freeFeature": "Free Feature", "supportFeature": "Support Feature",
                   "apiFeature": "API Feature"},
     "doc_contact_submissions": {"userId": "User ID", "id": "Ticket ID",
                                  "date": "Created At", "updatedAt": "Updated At"},
-    "doc_services_catalog": {"id": "Service ID", "name": "Name", "type": "Paid/Free", "amount": "Amount",
+    "doc_services_catalog": {"id": "Service ID", "name": "Name", "type": "Paid/Free", "amountFree": "Free (Amount)",
+                              "amountStandard": "Standard (Amount)", "amountProfessional": "Professional (Amount)",
                               "billingUnit": "Paid Billing Unit", "apiAccess": "API Access",
                               "visibility": "Visibility", "systemConfig": "System Configuration", "image": "Image"},
     "doc_system_configs": {"id": "ID", "name": "System Name"},

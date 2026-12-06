@@ -311,20 +311,33 @@
                 return !!(entry && entry.type === 'Free');
             }
 
+            // Each Paid service's amount per plan lives in the Services Catalog (Free / Standard / Professional (Amount)).
+            // Returns the amount for the given plan, or null when that plan has no amount for the service (= the service
+            // cannot be used on that plan). A service that has no amount for ANY plan yet falls back to the plan's old rate.
+            function planAmountField(plan) {
+                const id = String((plan && (plan.id || plan.name)) || 'free').toLowerCase();
+                return 'amount' + id.charAt(0).toUpperCase() + id.slice(1);
+            }
+            function getServiceUnitAmount(serviceId, plan) {
+                plan = plan || getMyPlan();
+                const entry = SERVICES_CATALOG[serviceId];
+                const isBlank = v => v === undefined || v === null || String(v).trim() === '';
+                if (entry && ['amountFree', 'amountStandard', 'amountProfessional'].some(k => !isBlank(entry[k]))) {
+                    const v = entry[planAmountField(plan)];
+                    return isBlank(v) ? null : (Number(v) || 0);
+                }
+                const legacy = (serviceId === 'translation' || serviceId === 'ocr' || serviceId === 'bai2' || serviceId === 'data-extraction')
+                    ? plan.pricePerTranslation : plan.pricePerLeaseAbstraction;
+                return legacy != null ? (Number(legacy) || 0) : 1;
+            }
+            function isServiceAvailableOnMyPlan(serviceId) {
+                return isServiceFreeOverride(serviceId) || getServiceUnitAmount(serviceId) !== null;
+            }
+
             function getServicePrice(serviceId, pageCount) {
-                const plan = getMyPlan();
                 if (isServiceFreeOverride(serviceId)) return 0;
                 const unit = getServiceBillingUnit(serviceId);
-                if (serviceId === 'translation' || serviceId === 'ocr' || serviceId === 'bai2' || serviceId === 'data-extraction') {
-                    // Translation/OCR/BAI2/Data Extraction all share this
-                    // same rate field - flat per-document (the default/
-                    // current setting) unless this service (or, failing
-                    // that, the plan) is configured as per-page.
-                    const perUnit = plan.pricePerTranslation != null ? Number(plan.pricePerTranslation) || 0 : 1;
-                    return unit === 'page' ? perUnit * Math.max(1, pageCount || 1) : perUnit;
-                }
-                // Lease Abstraction: flat per-document pricing.
-                const perUnit = plan.pricePerLeaseAbstraction != null ? Number(plan.pricePerLeaseAbstraction) || 0 : 1;
+                const perUnit = getServiceUnitAmount(serviceId) || 0;
                 return unit === 'page' ? perUnit * Math.max(1, pageCount || 1) : perUnit;
             }
 
@@ -413,14 +426,8 @@
                 const selectedFiles = files.filter(f => f.selected !== false);
                 if (selectedFiles.length === 0) return '';
                 const myPlan = getMyPlan();
-                let perUnit, unitLabel;
-                if (serviceId === 'translation') {
-                    perUnit = myPlan.pricePerTranslation != null ? myPlan.pricePerTranslation : 1;
-                    unitLabel = 'page';
-                } else {
-                    perUnit = myPlan.pricePerLeaseAbstraction != null ? myPlan.pricePerLeaseAbstraction : 1;
-                    unitLabel = (myPlan.billingUnit || 'document') === 'page' ? 'page' : 'document';
-                }
+                const perUnit = getServiceUnitAmount(serviceId, myPlan) || 0;
+                const unitLabel = getServiceBillingUnit(serviceId) === 'page' ? 'page' : 'document';
                 const total = selectedFiles.reduce((sum, f) => sum + (Number(getServicePrice(serviceId, f.pageCount)) || 0), 0);
                 return `💰 Rate: ${currencySymbol()}${(Number(perUnit) || 0).toFixed(2)}/${unitLabel} · Est. total: ${currencySymbol()}${total.toFixed(2)} for ${selectedFiles.length} selected file(s)`;
             }
@@ -1917,6 +1924,12 @@
                 // processing loop will run.
                 const billable = files.filter(f => f.selected !== false);
                 const myPlan = getMyPlan();
+                if (!isServiceAvailableOnMyPlan(serviceId)) {
+                    addActivity(serviceId, `System > Process Aborted > This service is not available on your ${myPlan.name} plan`, 'Failed');
+                    refreshServicePage(serviceId);
+                    showWarning(`This service is not available on your ${myPlan.name} plan. Please upgrade from Plans & Offers.`);
+                    return;
+                }
                 const isPerPage = myPlan.billingUnit === 'page';
                 // Item 7 - a per-page plan can't know the EXACT charge for a
                 // not-yet-scanned file up front (page count isn't known
@@ -1931,7 +1944,7 @@
                 const totalNeeded = billable.reduce((sum, f) => sum + getServicePrice(serviceId, f.pageCount), 0);
                 const estimateNote = isPerPage ? ' (estimate - final charge depends on each file\'s actual page count)' : '';
                 const rateLabel = serviceId === 'translation'
-                    ? `${myPlan.name} plan: Translation ${currencySymbol()}${(myPlan.pricePerTranslation != null ? myPlan.pricePerTranslation : 0)}/${isPerPage ? 'Page' : 'Document'}`
+                    ? `${myPlan.name} plan: Translation ${currencySymbol()}${(getServiceUnitAmount('translation', myPlan) || 0)}/${isPerPage ? 'Page' : 'Document'}`
                     : `${myPlan.name} plan`;
                 const balanceCheckId = addActivity(serviceId,
                     `System > Checking Wallet Balance > ${currencySymbol()}${totalNeeded.toFixed(2)} required for ${billable.length} file(s) (${rateLabel})`, 'Processing');
@@ -4316,7 +4329,55 @@
             // hata di ("Your amount will be credited..."). Checkout ab
             // yahan inline nahi - alag popup modal me khulta hai
             // (#balanceCheckoutModal, page-level, payWithRazorpay()).
+            // Plan cards: one line per Visible Paid service in the Services Catalog, with that plan's exact amount. A service moved to
+            // Free (or hidden) in the catalog drops out of every plan; one moved to Paid appears here by itself.
+            function buildPlanServiceLines(plan, tick) {
+                const unitWord = { page: 'page', document: 'file', process: 'process' };
+                const lines = Object.keys(SERVICES_CATALOG)
+                    .map(id => ({ id, e: SERVICES_CATALOG[id] }))
+                    .filter(x => x.e && x.e.type === 'Paid' && x.e.visibility !== 'Hidden')
+                    .map(x => {
+                        const v = x.e[planAmountField(plan)];
+                        if (v === undefined || v === null || String(v).trim() === '') return '';
+                        const label = (x.e.name && x.e.name.trim()) || x.id;
+                        return `<li>${tick}${escapeHtml(label)} (${currencySymbol()}${Number(v) || 0} / ${unitWord[x.e.billingUnit] || 'file'})</li>`;
+                    }).filter(Boolean);
+                return lines.join('');
+            }
+
+            // Add Balance: the "Description" box is a dropdown - Custom / Standard / Professional (the paid plans come from the Plans
+            // table). Choosing a plan fixes the Amount to that plan's price; Custom lets the amount be typed, but only while the
+            // account is on the Free plan. A plan that is cheaper than the current paid plan cannot be chosen.
+            function _balancePlanChoices() {
+                const mine = getMyPlan();
+                const myPrice = Number(mine.monthlyPrice) || 0;
+                const isFree = !(myPrice > 0);
+                const paid = PLANS_DATA.filter(p => Number(p.monthlyPrice) > 0);
+                let selected = window.__preselectPlanId ? String(window.__preselectPlanId) : '';
+                window.__preselectPlanId = null;
+                if (!paid.some(p => String(p.id) === selected)) {
+                    selected = isFree ? 'custom' : String((paid.find(p => p.name === mine.name) || paid[0] || {}).id || 'custom');
+                }
+                const plan = paid.find(p => String(p.id) === selected) || null;
+                return { isFree, paid, selected, plan, myPrice };
+            }
+            window.onBalancePlanChange = function () {
+                const sel = document.getElementById('balancePlanSelect');
+                const amt = document.getElementById('balanceAmount');
+                if (!sel || !amt) return;
+                const plan = PLANS_DATA.find(p => String(p.id) === sel.value);
+                if (plan && Number(plan.monthlyPrice) > 0) { amt.value = Number(plan.monthlyPrice) || 0; amt.readOnly = true; }
+                else { amt.value = ''; amt.readOnly = false; }
+                if (typeof syncPayPanelAmount === 'function') syncPayPanelAmount();
+            };
+
             function buildAddBalanceCardHtml() {
+                const ch = _balancePlanChoices();
+                const optHtml = [`<option value="custom" ${ch.selected === 'custom' ? 'selected' : ''} ${ch.isFree ? '' : 'disabled'}>Custom</option>`]
+                    .concat(ch.paid.map(p => {
+                        const cheaper = !ch.isFree && (Number(p.monthlyPrice) || 0) < ch.myPrice;
+                        return `<option value="${escapeHtml(String(p.id))}" ${String(p.id) === ch.selected ? 'selected' : ''} ${cheaper ? 'disabled' : ''}>${escapeHtml(p.name)}</option>`;
+                    })).join('');
                 return `
                     <div class="balance-add-card balance-add-card-full">
                         <div class="ds-card-head">
@@ -4334,11 +4395,11 @@
                         <div class="balance-form-row">
                             <div class="form-group balance-amount-group">
                                 <label>Amount</label>
-                                <input type="number" id="balanceAmount" placeholder="Amount" min="1" step="1" oninput="syncPayPanelAmount()" />
+                                <input type="number" id="balanceAmount" placeholder="Amount" min="1" step="1" oninput="syncPayPanelAmount()" ${ch.plan ? `value="${Number(ch.plan.monthlyPrice) || 0}" readonly` : ''} />
                             </div>
                             <div class="form-group balance-description-group">
                                 <label>Description</label>
-                                <input type="text" id="balanceDescription" placeholder="Description" />
+                                <select id="balancePlanSelect" onchange="onBalancePlanChange()">${optHtml}</select>
                             </div>
                             <button class="add-btn balance-add-submit" onclick="addBalance()">+ Add</button>
                         </div>
@@ -4447,10 +4508,9 @@
                     // to exist (those inputs are the Add Balance card, a
                     // different page now - payWithRazorpay() itself no
                     // longer reads from any DOM inputs either).
-                    pendingPlanUpgrade = plan;
-                    window.__pendingCheckoutAmount = plan.monthlyPrice;
-                    window.__pendingCheckoutDescription = `Upgrade to ${plan.name} plan`;
-                    loadContent('payment', 'add-balance');
+                    // The Add Balance card opens with this plan already chosen and its price fixed; the person presses "+ Add".
+                    window.__preselectPlanId = plan.id;
+                    loadContent('payment');
                     return;
                 }
 
@@ -4489,9 +4549,8 @@
                         planName: plan.name,
                         startDate: startDateStr,
                         endDate: endDateStr,
-                        frequency: 'Monthly',
+                        frequency: plan.frequency || 'Monthly',
                         amount: plan.monthlyPrice,
-                        pricePerTranslation: plan.pricePerTranslation,
                     });
                     persistPlanHistory();
 
@@ -4502,37 +4561,13 @@
                             profileData.email, `${profileData.firstName} ${profileData.lastName}`,
                             `You're now on the ${plan.name} plan`,
                             `Your plan is now ${plan.name}. It's valid from ${profileData.planStartDate} to ${profileData.planEndDate}. ` +
-                            `Translation is billed at ${currencySymbol()}${plan.pricePerTranslation}/${plan.billingUnit || 'document'}.`,
+                            `Paid services are billed from your wallet balance at the ${plan.name} plan amounts.`,
                             null, null, CURRENT_USER_ID
                         );
                     }
                 };
 
-                // Downgrade (target plan cheaper than current) never
-                // charges anything - only an actual upgrade deducts.
-                const isDowngrade = plan.monthlyPrice < getMyPlan().monthlyPrice;
-                if (plan.monthlyPrice > 0 && !isDowngrade) {
-                    if (getCurrentBalance() < plan.monthlyPrice) {
-                        showWarning(`Upgrading to ${plan.name} costs ${currencySymbol()}${plan.monthlyPrice}/month, but your wallet only has ${currencySymbol()}${getCurrentBalance().toFixed(2)}. Please add at least ${currencySymbol()}${(plan.monthlyPrice - getCurrentBalance()).toFixed(2)} to your wallet balance and try again.`);
-                        return;
-                    }
-                    const now = new Date();
-                    const txnId = 'TXN' + String(nextTransactionId++).padStart(3, '0');
-                    paymentHistory.push({
-                        id: txnId,
-                        date: localDateStr(now),
-                        time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }),
-                        userId: CURRENT_USER_ID,
-                        paymentType: 'Plan Subscription',
-                        paymentMode: 'Wallet Balance',
-                        description: `${plan.name} plan - monthly subscription`,
-                        credit: 0,
-                        debit: plan.monthlyPrice
-                    });
-                    persistPaymentHistory();
-                    updateBalanceDisplay();
-                    addNotification(`${currencySymbol()}${plan.monthlyPrice.toFixed(2)} was deducted for your ${plan.name} plan subscription (${txnId}).`);
-                }
+                // The plan price was paid as a balance top-up (Add Balance), so it is already in the wallet - nothing is deducted here.
                 finalizeSwitch();
                 showMessage('✅ Plan Updated', `You're now on the ${plan.name} plan.`, ['OK']);
             }
@@ -4858,9 +4893,12 @@
             // credit balance without money actually moving.
             window.addBalance = function() {
                 const amountInput = document.getElementById('balanceAmount');
-                const descInput = document.getElementById('balanceDescription');
-                const amount = parseFloat(amountInput.value);
-                const description = descInput.value.trim();
+                const planSelect = document.getElementById('balancePlanSelect');
+                const chosenPlan = planSelect ? PLANS_DATA.find(p => String(p.id) === planSelect.value && Number(p.monthlyPrice) > 0) : null;
+                // A plan always pays exactly its own price, whatever was typed or edited in the box.
+                const amount = chosenPlan ? Number(chosenPlan.monthlyPrice) : parseFloat(amountInput.value);
+                const description = chosenPlan ? `${chosenPlan.name} plan` : 'Add Balance';
+                if (!chosenPlan && getMyPlan().monthlyPrice > 0) { showWarning('Custom amounts can only be added on the Free plan. Please choose a plan.'); return; }
 
                 if (!(profileData && profileData.mobileVerified && profileData.mobileVerifiedNumber === (profileData.mobile || '').trim())) {
                     showWarning('Please verify your Mobile No first (Profile > Mobile No > Verify) before adding balance.');
@@ -4868,7 +4906,6 @@
                     return;
                 }
                 if (!amount || amount <= 0) { showWarning('Please enter a valid amount.'); return; }
-                if (!description) { showWarning('Please enter a description.'); return; }
                 if (typeof Razorpay === 'undefined') {
                     showWarning('The payment gateway could not be loaded. Please check your connection and try again.');
                     return;
@@ -4878,6 +4915,7 @@
                 // description off and navigate; the new section's
                 // post-render hook (loadContent, breadcrumb.includes(
                 // 'Add Balance')) picks them up and starts checkout.
+                pendingPlanUpgrade = chosenPlan;   // null for Custom; a plan -> it is activated once the payment succeeds
                 window.__pendingCheckoutAmount = amount;
                 window.__pendingCheckoutDescription = description;
                 loadContent('payment', 'add-balance');
@@ -12232,7 +12270,7 @@
                                     <div class="plan-name">${escapeHtml(plan.name)}</div>
                                     <div class="plan-price">${currencySymbol()}${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
                                     <ul class="plan-features">
-                                        ${plan.paidFeature === 'Yes' ? `<li>${tick}All Paid Services (${currencySymbol()}${Number(plan.pricePerTranslation != null ? plan.pricePerTranslation : 0)} / ${escapeHtml(plan.billingUnit || 'document')})</li>` : ''}
+                                        ${buildPlanServiceLines(plan, tick)}
                                         ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : (freeServiceNames.length ? `<li>${tick}All Free Services</li>` : '')}
                                         ${plan.supportFeature === 'Yes' ? `<li>${tick}Email Support</li>` : ''}
                                         ${plan.apiFeature === 'Yes' ? `<li>${tick}API Documentation Access</li>` : ''}
@@ -12648,7 +12686,7 @@
                 }
             }
 
-            function persistPaymentHistory() { return saveJSON('payment-history', paymentHistory); }
+            function persistPaymentHistory() { const saved = saveJSON('payment-history', paymentHistory); enforceBalancePlan(); return saved; }
 
             // ── Billing bridge for standalone service modules ──────────
             // Data Extraction (js/data-extraction.js) lives outside this
@@ -13257,7 +13295,7 @@
                                 <div class="plan-name">${escapeHtml(plan.name)}</div>
                                 <div class="plan-price">${currencySymbol()}${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
                                 <ul class="plan-features">
-                                    ${plan.paidFeature === 'Yes' ? `<li>${tick}All Paid Services (${currencySymbol()}${Number(plan.pricePerTranslation != null ? plan.pricePerTranslation : 0)} / ${escapeHtml(plan.billingUnit || 'document')})</li>` : ''}
+                                    ${buildPlanServiceLines(plan, tick)}
                                     ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : ''}
                                     ${plan.supportFeature === 'Yes' ? `<li>${tick}Email Support</li>` : ''}
                                     ${plan.apiFeature === 'Yes' ? `<li>${tick}API Documentation Access</li>` : ''}
@@ -14544,7 +14582,48 @@
             // existing architecture.
             const PLAN_EXPIRY_REMINDER_DAYS = 3;
 
+            // Moves the account to the Free plan - when a paid plan ends, or when the wallet balance is used up. The wallet balance is
+            // untouched; from here on paid services are charged at the Free plan's amounts.
+            async function _moveToFreePlan(fromPlanName, reason) {
+                if (!profileData || profileData.plan === 'Free') return;
+                const freePlan = PLANS_DATA.find(p => p.name === 'Free') || { name: 'Free', monthlyPrice: 0 };
+                const now = new Date();
+                const newEnd = new Date(now);
+                newEnd.setDate(newEnd.getDate() + 7);
+                const startDateStr = localDateStr(now);
+                const endDateStr = localDateStr(newEnd);
+                profileData.plan = freePlan.name;
+                profileData.planStartDate = startDateStr;
+                profileData.planEndDate = endDateStr;
+                profileData.planStatus = 'Active';
+                profileData.autoRenew = false;
+                profileData.planReminderSentFor = null;
+                await persistProfile();
+                planHistory.push({
+                    userId: CURRENT_USER_ID, planName: freePlan.name, startDate: startDateStr, endDate: endDateStr,
+                    frequency: freePlan.frequency || 'Monthly', amount: 0,
+                });
+                persistPlanHistory();
+                const why = reason === 'balance' ? `your wallet balance is used up` : `your ${fromPlanName} plan ended`;
+                const msg = `Your account has moved to the Free plan because ${why}. Add balance from Plans & Offers to continue on ${fromPlanName}.`;
+                addNotification(msg);
+                if (profileData.email) {
+                    sendGenericNotificationEmail(profileData.email, `${profileData.firstName} ${profileData.lastName}`,
+                        `You are now on the Free plan`, msg, null, null, CURRENT_USER_ID);
+                }
+                if (activeSubItemId === null && activeItemId === 'plans-offers') loadContent('plans-offers');
+            }
+
+            // Wallet balance used up on a paid plan -> Free plan. Called after every wallet change.
+            function enforceBalancePlan() {
+                if (!profileData || !profileData.plan || profileData.plan === 'Free') return;
+                const plan = PLANS_DATA.find(p => p.name === profileData.plan);
+                if (!plan || !(Number(plan.monthlyPrice) > 0)) return;
+                if (getCurrentBalance() <= 0) _moveToFreePlan(profileData.plan, 'balance');
+            }
+
             async function checkPlanExpiryAndNotify() {
+                enforceBalancePlan();   // balance is loaded by now - a paid plan with no balance left moves to Free
                 if (!profileData || profileData.plan === 'Free' || !profileData.planEndDate) return;
 
                 const today = new Date();
@@ -14556,91 +14635,8 @@
                 const planName = profileData.plan;
 
                 if (daysLeft < 0) {
-                    const currentPlan = PLANS_DATA.find(p => p.name === planName);
-                    // Item 3 - auto-renewal: try to auto-debit the wallet
-                    // for another cycle before falling back to Free.
-                    // autoRenew defaults to true (undefined counts as
-                    // "on") for any account that upgraded before this
-                    // feature existed - only an explicit false (via the
-                    // Cancel button) turns it off.
-                    if (currentPlan && currentPlan.monthlyPrice > 0 && profileData.autoRenew !== false
-                        && getCurrentBalance() >= currentPlan.monthlyPrice) {
-                        const now = new Date();
-                        const newEnd = new Date(now);
-                        newEnd.setDate(newEnd.getDate() + (currentPlan.frequency === 'Yearly' ? 365 : (currentPlan.frequency === 'Daily' ? 1 : 30)));
-                        const txnId = 'TXN' + String(nextTransactionId++).padStart(3, '0');
-                        paymentHistory.push({
-                            id: txnId,
-                            date: localDateStr(now),
-                            time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }),
-                            userId: CURRENT_USER_ID,
-                            paymentType: 'Plan Auto-Renewal',
-                            paymentMode: 'Wallet Balance',
-                            description: `${planName} plan - auto-renewed`,
-                            credit: 0,
-                            debit: currentPlan.monthlyPrice
-                        });
-                        persistPaymentHistory();
-
-                        profileData.planStartDate = localDateStr(now);
-                        profileData.planEndDate = localDateStr(newEnd);
-                        profileData.planReminderSentFor = null;
-                        await persistProfile();
-
-                        planHistory.push({
-                            userId: CURRENT_USER_ID,
-                            planName: planName,
-                            startDate: profileData.planStartDate,
-                            endDate: profileData.planEndDate,
-                            frequency: currentPlan.frequency || 'Monthly',
-                            amount: currentPlan.monthlyPrice,
-                            pricePerTranslation: currentPlan.pricePerTranslation,
-                        });
-                        persistPlanHistory();
-
-                        addNotification(`Your ${planName} plan was auto-renewed for another cycle - ${currencySymbol()}${currentPlan.monthlyPrice} was deducted from your wallet balance.`);
-                        sendGenericNotificationEmail(
-                            profileData.email, `${profileData.firstName} ${profileData.lastName}`,
-                            `Your ${planName} plan was renewed`,
-                            `Your ${planName} plan was auto-renewed. ${currencySymbol()}${currentPlan.monthlyPrice} was deducted from your wallet balance, valid until ${profileData.planEndDate}.`,
-                            null, null, CURRENT_USER_ID
-                        );
-                        return;
-                    }
-                    // Already expired - auto-downgrade to Free, same
-                    // bookkeeping _doSwitchPlan does for any plan switch.
-                    const freePlan = PLANS_DATA.find(p => p.name === 'Free') || { name: 'Free', monthlyPrice: 0, pricePerTranslation: 0 };
-                    const now = new Date();
-                    const newEnd = new Date(now);
-                    newEnd.setDate(newEnd.getDate() + 7);
-                    const startDateStr = localDateStr(now);
-                    const endDateStr = localDateStr(newEnd);
-
-                    profileData.plan = freePlan.name;
-                    profileData.planStartDate = startDateStr;
-                    profileData.planEndDate = endDateStr;
-                    profileData.planStatus = 'Active';
-                    profileData.planReminderSentFor = null;
-                    await persistProfile();
-
-                    planHistory.push({
-                        userId: CURRENT_USER_ID,
-                        planName: freePlan.name,
-                        startDate: startDateStr,
-                        endDate: endDateStr,
-                        frequency: 'Monthly',
-                        amount: 0,
-                        pricePerTranslation: freePlan.pricePerTranslation,
-                    });
-                    persistPlanHistory();
-
-                    addNotification(`Your ${planName} plan ended and your account has moved to the Free plan. You can upgrade again anytime from Plans & Offers to continue on ${planName}.`);
-                    sendGenericNotificationEmail(
-                        profileData.email, `${profileData.firstName} ${profileData.lastName}`,
-                        `Your ${planName} plan has ended`,
-                        `Your ${planName} plan ended and your account has moved to the Free plan. You can upgrade again anytime from Plans & Offers to continue on ${planName}.`,
-                        null, null, CURRENT_USER_ID
-                    );
+                    // A plan is never renewed from the wallet by itself: when it ends the account moves to Free (the wallet balance stays).
+                    await _moveToFreePlan(planName, 'ended');
                 } else if (daysLeft <= PLAN_EXPIRY_REMINDER_DAYS && profileData.planReminderSentFor !== profileData.planEndDate) {
                     // Not expired yet, but close - remind once per cycle
                     // (de-duped against the current planEndDate so it
