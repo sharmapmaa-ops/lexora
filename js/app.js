@@ -395,9 +395,10 @@
             function buildSocialLinksHtml(opts) {
                 const o = opts || {};
                 const c = COMPANY_INFO || {};
-                const legacySocial = c.social || {};
                 const order = ['facebook', 'instagram', 'linkedin', 'youtube'];
-                const linkOf = function (k) { return String(c[k] || legacySocial[k] || '').trim(); };   // a blank / spaces-only value is no link
+                // Only the Company table's own Youtube / Facebook / Linkedin / Instagram values count (an old nested "social" object in the stored
+                // company record is ignored); a blank or spaces-only value is no link.
+                const linkOf = function (k) { return String(c[k] || '').trim(); };
                 const links = order.filter(function (k) { return linkOf(k) !== ''; });
                 const shareOn = c.shareEnabled !== 'No' && c.shareEnabled !== false;
                 const includeShare = !!(o.includeShare && shareOn);
