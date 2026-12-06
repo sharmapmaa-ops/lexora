@@ -397,7 +397,8 @@
                 const c = COMPANY_INFO || {};
                 const legacySocial = c.social || {};
                 const order = ['facebook', 'instagram', 'linkedin', 'youtube'];
-                const links = order.filter(function (k) { return c[k] || legacySocial[k]; });
+                const linkOf = function (k) { return String(c[k] || legacySocial[k] || '').trim(); };   // a blank / spaces-only value is no link
+                const links = order.filter(function (k) { return linkOf(k) !== ''; });
                 const shareOn = c.shareEnabled !== 'No' && c.shareEnabled !== false;
                 const includeShare = !!(o.includeShare && shareOn);
                 if (!links.length && !includeShare) return '';
@@ -406,7 +407,7 @@
                 const shareIcon = '<path d="M18 8a3 3 0 1 0-2.83-4H15a3 3 0 0 0 .09 4.26L8.91 11.7a3 3 0 1 0 0 4.6l6.19 3.44A3 3 0 1 0 16 18a3 3 0 0 0-.09-.7L9.72 13.86a3 3 0 0 0 0-3.72l6.19-3.44c.02.22.09.44.09.7A3 3 0 0 0 18 8z" fill-rule="evenodd"/>';
                 return `<div style="display:flex;gap:${o.gap || 12}px;align-items:center;${o.justify ? 'justify-content:' + o.justify + ';' : ''}">
                     ${links.map(function (k) {
-                        return `<a href="${escapeHtml(c[k] || legacySocial[k])}" target="_blank" rel="noopener noreferrer"
+                        return `<a href="${escapeHtml(linkOf(k))}" target="_blank" rel="noopener noreferrer"
                                    title="${k.charAt(0).toUpperCase() + k.slice(1)}"
                                    style="display:inline-flex;color:${color};opacity:0.85;transition:opacity .15s;"
                                    onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=0.85">
@@ -4496,6 +4497,14 @@
                 // there. The plan only actually switches once that
                 // payment genuinely succeeds - see pendingPlanUpgrade
                 // below, checked from the Razorpay success handler.
+                // Enough balance already in the wallet for this plan: one confirmation, then the plan is switched directly
+                // (the balance is not touched - the plan price was already paid in as balance).
+                if (plan.monthlyPrice > 0 && getCurrentBalance() >= plan.monthlyPrice) {
+                    showConfirm('Confirm Plan Change', `Move to the ${plan.name} plan? Your wallet balance (${currencySymbol()}${getCurrentBalance().toFixed(2)}) covers it, so no payment is needed.`, (confirmed) => {
+                        if (confirmed) _doSwitchPlan(plan);
+                    });
+                    return;
+                }
                 if (plan.monthlyPrice > 0) {
                     if (!(profileData && profileData.mobileVerified && profileData.mobileVerifiedNumber === (profileData.mobile || '').trim())) {
                         showWarning('Please verify your Mobile No first (Profile > Mobile No > Verify) before upgrading your plan.');
@@ -8915,11 +8924,7 @@
                         <div class="svc-tabs">
                             <button type="button" class="svc-tab is-active" onclick="switchAdminTab(0, this)">\u{1F5C4} PostgreSQL</button>
                             <button type="button" class="svc-tab" onclick="switchAdminTab(1, this)">\u{1F6E0}\uFE0F Maintenance Mode</button>
-                            <button type="button" class="svc-tab" onclick="switchAdminTab(2, this)">\u{1F916} Claude</button>
-                            <button type="button" class="svc-tab" onclick="switchAdminTab(3, this)">\u{1F30D} Translation Health</button>
-                            <button type="button" class="svc-tab" onclick="switchAdminTab(4, this)">\u{1F4B0} Send Amount</button>
-                            <button type="button" class="svc-tab" onclick="switchAdminTab(5, this)">\u{1F9EA} Aspose Test</button>
-                            <button type="button" class="svc-tab" onclick="switchAdminTab(6, this)">\u{1F41B} Issue Log</button>
+                            <button type="button" class="svc-tab" onclick="switchAdminTab(2, this)">\u{1F4B0} Send Amount</button>
                         </div>
                         <div class="svc-panes">
                             <div class="svc-pane is-active">
@@ -8932,80 +8937,6 @@
                                     <div class="card-body" id="maintenanceCardBody">
                                         <p class="ds-card-sub">Loading\u2026</p>
                                     </div>
-                                </div>
-                            </div>
-                            <div class="svc-pane">
-                                <div class="admin-files-card history-card svc-card-inner" id="claudeDebugCard">
-                                    <p class="ds-card-sub" style="margin-bottom:14px;">
-                                        Jab bhi koi topic (ya kayi topics) pe kaam chal raha ho jisme multiple possible
-                                        fixes ho sakte hain, wo sab yahan ek saath, ek dropdown ke through, live
-                                        switchable milenge - koi redeploy/re-test cycle nahi. Jo bhi topic ka jo
-                                        solution sahi kaam kare, bata dena - wahi permanent kar diya jayega aur baaki
-                                        options yahan se hata diye jayenge.
-                                    </p>
-                                    <div id="claudeDebugPanel">
-                                        <div class="claude-debug-topic">
-                                            <h4>Topic 1: OCR: source page N content landing on output page N+1 (page-break/spacing strategy) — FINALIZED</h4>
-                                            <p class="ds-card-sub" style="margin:4px 0 8px;">
-                                                <b>Solution 2</b> (forced page break per source page + 25% flat spacing
-                                                reduction) confirmed working and finalized as the sole, permanent
-                                                behavior. The other 8 explored architectures (milder 15% spacing,
-                                                no-compaction, natural pagination, font-shrink, margin-tighten,
-                                                combined-mild, the server feedback-loop, and the absolute-positioned
-                                                per-line-box approach) have been removed from selection per this
-                                                panel's own stated rule - once a solution is confirmed, it becomes
-                                                permanent and the alternatives are removed rather than left
-                                                selectable. Their code is kept, unused, as available tested
-                                                infrastructure in case that architecture is wanted again later.
-                                            </p>
-                                        </div>
-                                        <div class="ds-card-sub" style="margin-top:12px; padding-top:8px; border-top:1px solid #eee;">
-                                            Loaded OCR engine version: <b id="ocrEngineVersionDisplay">checking...</b>
-                                            <span id="ocrEngineVersionWarn" style="display:none; color:#b00;"> — is browser me PURANI file chal rahi hai (redeploy ke baad bhi cache/CDN se old JS load ho raha ho sakta hai) - naya version load karne ke liye Ctrl+Shift+R (ya deployment/cache settings check karo)</span>
-                                        </div>
-                                        <img src="x" onerror="this.remove(); try { var _v = window.__ocrEngineBuildTag; var _el2 = document.getElementById('ocrEngineVersionDisplay'); var _warn = document.getElementById('ocrEngineVersionWarn'); var _expected = 'ocr-solution2-finalized-blankpage-2026-08-20'; if (_el2) { _el2.textContent = _v || 'NOT FOUND (bahut purana JS load ho raha hai)'; if (_warn) { _warn.style.display = (_v === _expected) ? 'none' : 'inline'; } } } catch(e) {}" style="display:none;" alt="">
-                                        <div class="ds-card-sub" style="margin-top:10px;">
-                                            textBoxXml me "naturalWidthPt" (manual word-gap fix, real char-spread bug ka asli fix) hai: <b id="ocrTextBoxXmlFixCheck">checking...</b>
-                                            <details style="margin-top:6px;"><summary style="cursor:pointer;">Real function source dekhein (click karo)</summary>
-                                                <pre id="ocrTextBoxXmlSourceDisplay" style="white-space:pre-wrap; font-size:11px; max-height:300px; overflow:auto; background:#f7f7f7; padding:8px; border-radius:4px;">loading...</pre>
-                                            </details>
-                                        </div>
-                                        <img src="x" onerror="this.remove(); try { var _src = window.__ocrTextBoxXmlSource; var _chk = document.getElementById('ocrTextBoxXmlFixCheck'); var _disp = document.getElementById('ocrTextBoxXmlSourceDisplay'); var _hasFix = !!(_src && _src.indexOf('naturalWidthPt') !== -1 && _src.indexOf(\"'distribute'\") === -1); if (_chk) { _chk.textContent = _src ? (_hasFix ? 'HAAN, fix maujood hai' : 'NAHI - fix maujood NAHI hai is real function me') : 'textBoxXml khud NOT FOUND (bahut purana JS)'; _chk.style.color = _hasFix ? '#080' : '#b00'; } if (_disp) { _disp.textContent = _src || 'not available'; } } catch(e) {}" style="display:none;" alt="">
-
-                                        <div class="claude-debug-topic" style="margin-top:20px; padding-top:16px; border-top:2px solid #ddd;">
-                                            <h4>Topic 2: Translation-formatting Solution Lab (per issue, multiple selectable fixes)</h4>
-                                            <p class="ds-card-sub" style="margin:4px 0 12px;">
-                                                Har real-reported formatting issue (white-line, character-split,
-                                                table-overflow) ke liye yahan ek label + dropdown hai, jisme us
-                                                issue ke SAARE candidate solutions listed hain. Ek test .docx
-                                                upload karo, kisi bhi issue ke liye kisi bhi variant ko select
-                                                karke "Apply" dabao - sirf WAHI ek variant test-document pe
-                                                lagाya jayega (poori pipeline nahi), aur result turant download
-                                                ho jayega taaki real Word me khol ke dekh sako. Jo variant sahi
-                                                nikle, wahi confirm kar dena - baaki options is list se hata di
-                                                jaayengi.
-                                            </p>
-                                            <div style="margin-bottom:14px;">
-                                                <label style="font-weight:bold; display:block; margin-bottom:4px;">Test document (.docx)</label>
-                                                <input type="file" id="solutionLabFileInput" accept=".docx" style="margin-bottom:4px;">
-                                                <div id="solutionLabFileStatus" class="ds-card-sub" style="margin-top:2px;"></div>
-                                            </div>
-                                            <div id="solutionLabIssuesContainer">
-                                                <p class="ds-card-sub">Loading known issues\u2026</p>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="svc-pane">
-                                <div class="admin-files-card history-card svc-card-inner" id="translationHealthCard">
-                                    <p class="ds-card-sub" style="margin-bottom:14px;">
-                                        Translation Rules, Translation Domains, aur Translation Code Issues - teeno
-                                        ek hi jagah, "aapki nazar chahiye" wale items highlighted. Ye tab khulte hi
-                                        automatically load hoti hai - kisi bhi review-session ke liye bas is tab ka
-                                        screenshot bhej dena kaafi hai.
-                                    </p>
-                                    <div id="translationHealthPanel"><p class="ds-card-sub">Loading\u2026</p></div>
                                 </div>
                             </div>
                             <div class="svc-pane">
@@ -9034,48 +8965,6 @@
                                     <div id="adminSendAmountMsg"></div>
                                 </div>
                             </div>
-                            <div class="svc-pane">
-                                <div class="admin-files-card history-card svc-card-inner" id="asposeTestCard">
-                                    <p class="ds-card-sub" style="margin-bottom:14px;">
-                                        <strong>Isolated experiment</strong> - humari asli Translation service ko
-                                        kabhi touch nahi karta. "Structure Only" mode Aspose ke apne PDF\u2192DOCX
-                                        conversion ko test karta hai (translation involve nahi hoti, koi LLM-cost
-                                        nahi) - table/format-fidelity dekhne ke liye sabse tez tarika. "Full
-                                        Pipeline" mode translation bhi karta hai (real LLM-call lagegi).
-                                    </p>
-                                    <div class="admin-send-amount-form">
-                                        <div class="filter-group">
-                                            <label>Test PDF</label>
-                                            <input type="file" id="asTestFile" accept="application/pdf" />
-                                        </div>
-                                        <div class="filter-group">
-                                            <label>Mode</label>
-                                            <select id="asTestMode">
-                                                <option value="structure">Structure Only (no translation, no LLM cost)</option>
-                                                <option value="full">Full Pipeline (with translation)</option>
-                                            </select>
-                                        </div>
-                                        <div class="filter-group">
-                                            <label>Target Language</label>
-                                            <input type="text" id="asTestLanguage" value="English" />
-                                        </div>
-                                        <button class="admin-btn admin-btn-save" onclick="runAsposeTest()">\u25b6 Run Test</button>
-                                    </div>
-                                    <div id="asTestResult"></div>
-                                </div>
-                            </div>
-                            <div class="svc-pane">
-                                <div class="admin-files-card history-card svc-card-inner" id="appIssuesLogCard">
-                                    <p class="ds-card-sub" style="margin-bottom:14px;">
-                                        Har JS-error (automatically capture hota hai, browser me kahi bhi ho) aur har
-                                        test-tool ki failure (Aspose Test) - sab **ek hi jagah**
-                                        collect hoti hain, taaki inhe ek saath review kiya ja sake, ek-ek karke chat
-                                        me copy-paste karne ki zaroorat na pade.
-                                    </p>
-                                    <button class="admin-btn admin-btn-save" onclick="loadAppIssuesLog()" style="margin-bottom:14px;">\u21bb Refresh</button>
-                                    <div id="appIssuesLogPanel"><p class="ds-card-sub">Loading\u2026</p></div>
-                                </div>
-                            </div>
                         </div>
                     </div>
                     <div class="db-status-footer" id="dbStatusFooter"></div>
@@ -9091,10 +8980,7 @@
                 if (!strip) return;
                 strip.querySelectorAll('.svc-tab').forEach((x, i) => x.classList.toggle('is-active', i === index));
                 strip.querySelectorAll('.svc-pane').forEach((x, i) => x.classList.toggle('is-active', i === index));
-                if (index === 2) loadSolutionLabPanel();
-                if (index === 3) loadTranslationHealthPanel();
-                if (index === 4) loadAdminSendAmountUserList();
-                if (index === 7) loadAppIssuesLog();
+                if (index === 2) loadAdminSendAmountUserList();
             };
 
             // Item - one-screen view of all three self-improvement tables
@@ -12216,34 +12102,13 @@
                             const month = d.toLocaleString('en-US', { month: 'long' });
                             return `${day}${suffix} ${month} ${d.getFullYear()}`;
                         };
-                        const autoRenewCompanyWide = !(COMPANY_INFO && COMPANY_INFO.autoRenewAvailable === 'No');
+                        // No auto-renew: a paid plan shows its start and end date, and moves to Free when it ends (or the balance runs out).
                         let autoRenewFooterHtml = '';
                         if (myPlan.monthlyPrice > 0) {
-                            const endDateNice = formatOrdinalDate(profileData.planEndDate);
-                            if (!autoRenewCompanyWide) {
-                                autoRenewFooterHtml = `
-                                    <div class="auto-renew-footer-block">
-                                        <span>Your ${escapeHtml(myPlanName)} plan will move to Free after ${endDateNice}.</span>
-                                    </div>`;
-                            } else if (profileData.autoRenew !== false) {
-                                autoRenewFooterHtml = `
-                                    <div class="auto-renew-footer-block">
-                                        <label class="toggle-switch" title="Auto-renewal is on">
-                                            <input type="checkbox" checked onchange="toggleAutoRenew(this.checked)" />
-                                            <span class="toggle-switch-track"></span>
-                                        </label>
-                                        <span>Your ${escapeHtml(myPlanName)} plan auto-renews on ${endDateNice}.</span>
-                                    </div>`;
-                            } else {
-                                autoRenewFooterHtml = `
-                                    <div class="auto-renew-footer-block">
-                                        <label class="toggle-switch" title="Auto-renewal is off">
-                                            <input type="checkbox" onchange="toggleAutoRenew(this.checked)" />
-                                            <span class="toggle-switch-track"></span>
-                                        </label>
-                                        <span>Your ${escapeHtml(myPlanName)} plan will move to Free after ${endDateNice}.</span>
-                                    </div>`;
-                            }
+                            autoRenewFooterHtml = `
+                                <div class="auto-renew-footer-block">
+                                    <span>Your ${escapeHtml(myPlanName)} plan: <strong>Start date</strong> ${formatOrdinalDate(profileData.planStartDate)} &nbsp;|&nbsp; <strong>End date</strong> ${formatOrdinalDate(profileData.planEndDate)}</span>
+                                </div>`;
                         }
                         return `
                         <div class="plans-grid">
