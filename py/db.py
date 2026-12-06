@@ -1070,7 +1070,7 @@ VIRTUAL_TABLES = {
             "type": ["Paid", "Free"],
             "billingUnit": [["page", "Per Page"], ["document", "Per Document"], ["process", "Per Process"]],
             "apiAccess": ["Yes", "No"],
-            "visibility": [["Visible", "Unhide"], ["Hidden", "Hide"]],
+            "visibility": ["Visible", "Hidden"],
             "systemConfig": ["Yes", "No"],
         },
         # 'id' rename allow nahi - baaki app isi id se service ko
