@@ -3816,6 +3816,17 @@
             // number, no currency symbol, EXCEPT the receipt (which is
             // generated server-side in py/server.py's _build_receipt_pdf
             // and is untouched by this - it has its own symbol logic).
+            // Plan cards: symbol + amount (e.g. "\u20b9 4,000") with "INR/month" after it.
+            // The currency comes from the plan's own Currency column (default INR).
+            function planCurrencySymbol(plan) {
+                const code = String((plan && plan.currency) || 'INR').toUpperCase();
+                return CURRENCY_CODE_TO_SYMBOL[code] || code;
+            }
+            function planPriceText(plan) {
+                const code = String((plan && plan.currency) || 'INR').toUpperCase();
+                const n = Number(plan && plan.monthlyPrice) || 0;
+                return n.toLocaleString(code === 'INR' ? 'en-IN' : 'en-US', { maximumFractionDigits: 2 });
+            }
             function currencySymbol() {
                 return '';
             }
@@ -12187,7 +12198,7 @@
                                     ${tier === 'is-free' ? '<div class="plan-free-tag">FREE</div>' : ''}
                                     <div class="plan-icon">${plan.icon || ''}</div>
                                     <div class="plan-name">${escapeHtml(plan.name)}</div>
-                                    <div class="plan-price"><span style="margin-right:4px;">${escapeHtml(plan.currency || 'INR')}</span>${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
+                                    <div class="plan-price">${escapeHtml(planCurrencySymbol(plan))} ${planPriceText(plan)}<span>${escapeHtml(plan.currency || 'INR')}/${planFrequencySuffix(plan.frequency)}</span></div>
                                     <ul class="plan-features">
                                         ${buildPlanServiceLines(plan, tick)}
                                         ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : (freeServiceNames.length ? `<li>${tick}All Free Services</li>` : '')}
@@ -13212,7 +13223,7 @@
                                 ${tier === 'is-free' ? '<div class="plan-free-tag">FREE</div>' : ''}
                                 <div class="plan-icon">${plan.icon || ''}</div>
                                 <div class="plan-name">${escapeHtml(plan.name)}</div>
-                                <div class="plan-price"><span style="margin-right:4px;">${escapeHtml(plan.currency || 'INR')}</span>${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
+                                <div class="plan-price">${escapeHtml(planCurrencySymbol(plan))} ${planPriceText(plan)}<span>${escapeHtml(plan.currency || 'INR')}/${planFrequencySuffix(plan.frequency)}</span></div>
                                 <ul class="plan-features">
                                     ${buildPlanServiceLines(plan, tick)}
                                     ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : ''}
