@@ -2836,6 +2836,26 @@ Return ONLY this JSON shape, nothing else, no commentary:
   // in the middle of an e-mail address / URL that the PDF wrapped onto
   // the next line ("aalmajally@osoolre.co" + "m"): a space there would
   // split the address into two words.
+  // Does the next line continue an address (e-mail / web) that the PDF wrapped? An address that already ends in a complete top-level
+  // domain (".com") is finished: the next line ("www.g4s.com") is a new item. Only a 2-letter ending (".co") can still be cut
+  // ("osoolre.co" + "m"), and then only by a short lowercase rest.
+  function addressContinues(lastTok, nextText) {
+    const last = String(lastTok || '').replace(/<[^>]*>/g, '');
+    const next = String(nextText || '').replace(/^(?:<[^>]*>)+/, '');
+    if (!/@|:\/\/|^www\./i.test(last) || /[,;:)\]]$/.test(last)) return false;
+    if (/\.$/.test(last)) return /^[a-z0-9]/.test(next);
+    const tld = /\.([A-Za-z]{2,})$/.exec(last);
+    if (tld) {
+      if (tld[1].length >= 3) {
+        // finished-looking: only a clear continuation ("/path", ".com" or "ple.com/path") is joined; a new item (www.x.com, a name@, a word) is not
+        if (/^(www\.|https?:|\S+@)/i.test(next)) return false;
+        return /^[\/.]/.test(next) || /^[a-z0-9][a-z0-9-]*\.[a-z]{2,}/i.test(next);
+      }
+      const tok = (/^\S+/.exec(next) || [''])[0];
+      return /^[a-z]{1,3}$/.test(tok) && (tld[1].length + tok.length) <= 4;
+    }
+    return /^[A-Za-z0-9.]/.test(next);
+  }
   function joinGroupLineTexts(texts) {
     let out = '';
     texts.forEach(function (t) {
@@ -2843,12 +2863,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       if (!cur) return;
       if (!out) { out = cur; return; }
       const lastTok = (out.match(/(\S+)$/) || ['', ''])[1];
-      const isAddr = /@|:\/\/|^www\./i.test(lastTok.replace(/<[^>]*>/g, '')) && !/[,;:)\]]$/.test(lastTok);
-      // after a trailing "." only a lowercase continuation ("osoolre." + "com")
-      const nextStartsWord = /\.$/.test(lastTok)
-        ? /^(?:<[^>]*>)*[a-z0-9]/.test(cur)
-        : /^(?:<[^>]*>)*[A-Za-z0-9]/.test(cur);
-      out += (isAddr && nextStartsWord) ? cur : (' ' + cur);
+      out += addressContinues(lastTok, cur) ? cur : (' ' + cur);
     });
     return out;
   }
@@ -5514,6 +5529,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       'R20. GROUPSTATUS: each entry carries a "group_id". After the entries you also get a GROUPS list: for every group_id, the texts of ALL boxes of that group (including boxes that are not among the entries). Judge each group from those texts, counting only letters (digits, punctuation and spaces are NOT counted): "RTL letters" = Arabic-script (Arabic, Persian, Urdu) letters, "LTR letters" = Latin letters. If the group has MORE THAN 3 RTL letters AND MORE THAN 3 LTR letters, its groupstatus is "multi". If it has only RTL letters (3 or fewer LTR), its groupstatus is "RTL". If it has only LTR letters (3 or fewer RTL), its groupstatus is "LTR". If it has no letters at all, its groupstatus is "none". Every entry of the same group_id gets the same groupstatus.',
       'R21. LEGAL REGISTER (only when the entry is part of a contract or other legal text): write it the way a lawyer drafts in ' + targetLanguage + ', not word for word. In English: "shall" for an obligation, "may" for a permission, "may not" / "shall not" for a prohibition, "entered into by and between", "represented by", "hereinafter referred to as". A long chain of conditions is written as clear, parallel conditions, but who must do what, who may do what, every exception ("except", "unless"), every condition ("if", "provided that") and every reservation ("without prejudice to") stays exactly as in the source: never add, drop, soften or strengthen one. Not legal text: ignore this rule.',
       'R22. LEGAL FORCE FLAG (only for legal text): if, in ' + targetLanguage + ', you could NOT keep the exact legal force of the source in an entry — an obligation, a permission, a prohibition, an exception, a condition, a reservation, or a "must be in writing" requirement was weakened, strengthened, merged or lost because the language has no equivalent or the sentence had to be restructured — add to that entry "legal_force_issue": "<one short sentence saying what>". If every one of these was kept exactly, do NOT add the field at all.',
+      'R23. WORDING (meaning never changes): translate EVERY word of an entry into ' + targetLanguage + ' — also titles and honorifics (Madame / Monsieur / Mr / Mrs …), connecting words on a line of their own ("ET", "AND", "le", "on"), and descriptive words inside addresses (district, quarter, street, commune …). Only proper names (people, companies, streets, places, brands), codes, numbers and identifiers stay as written. For every term use the standard wording that is used in the country of ' + targetLanguage + ' for this kind of document (for example, a lease in US English: landlord / tenant / security deposit; in British English: landlord / tenant / deposit), and use ONE wording per source term in the whole document — never alternate between synonyms (for example lessor / landlord, lessee / tenant, guarantee / deposit). Never add, drop, soften or strengthen any meaning to make the wording sound better.',
       ...dateAndDuplicateRuleLines(targetLanguage),
       'R16. Do NOT repeat the source text in your output — we already have it. Return only id, status, groupstatus and translated_text per entry (plus legal_force_issue only when R22 applies), nothing else.',
       'R17. FORMATTING MARKUP: source text may contain <b></b> (bold), <i></i> (italic), <u></u> (underline) tags around specific words/phrases. In translated_text, wrap the CORRESPONDING translated words with the SAME tags — same meaning, not necessarily the same word order or word count. Do not add tags where the source had none, and do not drop tags that were present.',
@@ -7452,7 +7468,20 @@ The translated document must preserve the legal/practical meaning, effect, struc
       const drop = new Set();
       const multiPage = pageNumbers.length >= 2;
       // a picture box with only one or two letters and no digit (a cut-off stroke of a logo read as text) is noise
-      marks.forEach(function (m) { if (!m.rot && (String(m.b.text).match(/\p{L}/gu) || []).length <= 2 && !/\p{N}/u.test(m.b.text)) drop.add(m.b); });
+      // ...unless it is a real short word of the text: it sits on the same row as another text box (part of a line), or its left edge
+      // lines up with at least two other text boxes of the page (a short line such as "AND" / "ET" in the text column).
+      const partOfText = function (m) {
+        const others = [];
+        pageData.get(m.page).pageRegions.forEach(function (r) { (r.blue_boxes || []).forEach(function (b) { if (b !== m.b && b.pic && String(b.text || '').trim()) others.push(b); }); });
+        const h = m.b.height || 0;
+        const sameRow = others.some(function (o) {
+          const top = Math.max(o.yTop, m.b.yTop), bot = Math.min(o.yTop + (o.height || 0), m.b.yTop + h);
+          return bot - top >= 0.5 * Math.min(o.height || 0, h || 1);
+        });
+        const aligned = others.filter(function (o) { return Math.abs(o.naturalLeft - m.b.naturalLeft) <= 6; }).length >= 2;
+        return sameRow || aligned;
+      };
+      marks.forEach(function (m) { if (!m.rot && (String(m.b.text).match(/\p{L}/gu) || []).length <= 2 && !/\p{N}/u.test(m.b.text) && !((String(m.b.text).match(/\p{L}/gu) || []).length >= 1 && partOfText(m))) drop.add(m.b); });
       // a small coloured fragment of text (a piece of a coloured logo or stamp) is not body text
       (function () {
         marks.forEach(function (m) {
@@ -7995,7 +8024,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         for (let i = 0; i + 1 < lines.length; i++) {
           const head = /[\w.+-]+@[\w.-]*$/.exec(lines[i]);
           const tail = /^[\w.-]+/.exec(lines[i + 1]);
-          if (!head || !tail || !/\.[A-Za-z]{2,}$/.test((head[0].split('@')[1] || '') + tail[0])) continue;   // joined, the domain must end in .xx
+          if (!head || !tail || !/\.[A-Za-z]{2,}$/.test((head[0].split('@')[1] || '') + tail[0]) || !addressContinues(head[0], lines[i + 1])) continue;   // joined, the domain must end in .xx and the first line must not already be a finished address
           const re = new RegExp('(' + esc(head[0]) + ')(<\\/[a-z]+>)?\\s+(<[a-z]+>)?' + esc(tail[0]));
           const next = g.translated_text.replace(re, function (all, h, c, o) { return h + tail[0] + (c || ''); });
           if (next !== g.translated_text) {

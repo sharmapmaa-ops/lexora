@@ -2983,22 +2983,21 @@
 
                                 await window.__loadPrivateEngine('/api/translation/engine.js', '__translationEngine');
                                 window.__translationEngine.setVisionAuthToken(AUTH_TOKEN || '');
-                                // Live numbers while the engine works: Scan Result = pages scanned so far, Progress = whole job
-                                // (scan 0-30, translation 30-70, writing the PDF 70-80; the steps after the engine fill the rest).
-                                file.scanResult = '0';
+                                // Live numbers while the engine works: Progress = whole job (scan 0-30, translation 30-70,
+                                // writing the PDF 70-80; the steps after the engine fill the rest). Scan Result stays at 100:
+                                // the upload scan is already finished, so it is not reset or moved again.
+                                file.scanResult = '100';
                                 file.progress = '0';
                                 _currentFileExtraIdx = [];
                                 refreshServicePage('translation');
                                 const onEngineProgress = (ev) => {
                                     if (!ev || !(ev.total > 0)) return;
                                     const frac = Math.max(0, Math.min(1, ev.done / ev.total));
-                                    let pctScan = null, pctAll;
-                                    if (ev.stage === 'scan') { pctScan = Math.round(frac * 100); pctAll = Math.round(frac * 30); }
+                                    let pctAll;
+                                    if (ev.stage === 'scan') { pctAll = Math.round(frac * 30); }
                                     else if (ev.stage === 'translate') { pctAll = 30 + Math.round(frac * 40); }
                                     else if (ev.stage === 'write') { pctAll = 70 + Math.round(frac * 10); }
                                     else return;
-                                    if (pctScan !== null) file.scanResult = String(pctScan);
-                                    else if (file.scanResult !== '100') file.scanResult = '100';
                                     if (pctAll > (parseInt(file.progress) || 0)) file.progress = String(pctAll);
                                     refreshServicePage('translation');
                                 };
