@@ -3427,9 +3427,33 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const last = merged[merged.length - 1];
           if (last && x[0] <= last[1] + 0.2) last[1] = Math.max(last[1], x[1]); else merged.push([x[0], x[1]]);
         });
+        // Justified text: by chance the stretched spaces of 3+ lines can line up into a free channel (a "river"). In such a block every
+        // line the channel crosses is a line of 4+ words whose gaps are all about the same size (the channel is just one of them);
+        // a column gutter is clearly wider than the other gaps of its lines, so it is kept.
+        const isRiver = function (a, b) {
+          let n = 0;
+          for (let k = 0; k < run.length; k++) {
+            const its = run[k].items;
+            let crosses = false;
+            for (let i = 1; i < its.length; i++) {
+              if (its[i - 1].x + its[i - 1].width <= a + 1 && its[i].x >= b - 1) {
+                crosses = true;
+                // the space after a bullet / list number / "A." label is a column of its own (the label), never a river
+                if (its.slice(0, i).every(function (t) { return /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z]{1,2}[.)])$/.test(String(t.str || '').trim()); })) return false;
+              }
+            }
+            if (!crosses) continue;
+            n++;
+            if (its.length < 4) return false;
+            const gs = [];
+            for (let i = 1; i < its.length; i++) { const g = its[i].x - (its[i - 1].x + its[i - 1].width); if (g > 0.1 * fs) gs.push(g); }
+            if (gs.length < 3 || Math.max.apply(null, gs) / Math.min.apply(null, gs) > 3) return false;
+          }
+          return n >= 1;
+        };
         const list = [];
         for (let i = 1; i < merged.length; i++) {
-          if (merged[i][0] - merged[i - 1][1] >= 0.45 * fs) list.push([merged[i - 1][1], merged[i][0]]);
+          if (merged[i][0] - merged[i - 1][1] >= 0.45 * fs && !isRiver(merged[i - 1][1], merged[i][0])) list.push([merged[i - 1][1], merged[i][0]]);
         }
         if (list.length) out.push({ top: run[0].yTop, bottom: run[run.length - 1].yTop + (run[run.length - 1].maxFontSize || 10) * 1.2, list: list });
       }
