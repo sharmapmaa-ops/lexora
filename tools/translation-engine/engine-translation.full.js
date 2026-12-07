@@ -2278,7 +2278,14 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const fontSizeRaw = (function () {
           const a = boxes.map(function (b) { return b.fontSize || 10; }).sort(function (x, y) { return x - y; });
           const own = a[Math.floor((a.length - 1) / 2)];
-          return (picMedian && boxes.every(function (b) { return b.pic; }) && own >= 0.5 * picMedian && own <= 1.6 * picMedian) ? picMedian : own;
+          // snap to the median of the boxes of the SAME size class (within about 15 % of this one), not to the median of the whole page:
+          // a page with body text, a heading and small table / address text has several real sizes, and one page median would pull
+          // the body down (or the small text up) to a size none of them has
+          if (picMedian && boxes.every(function (b) { return b.pic; })) {
+            const near = picSizes.filter(function (v) { return v >= own * 0.87 && v <= own * 1.15; });
+            if (near.length >= 3) return near[Math.floor((near.length - 1) / 2)];
+          }
+          return own;
         })();
         const fontSizePt = fontSizeRaw * pd.sy;
         let text = mergeSplitAddresses(group.translated_text || group.source_text || '',
@@ -3427,33 +3434,36 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const last = merged[merged.length - 1];
           if (last && x[0] <= last[1] + 0.2) last[1] = Math.max(last[1], x[1]); else merged.push([x[0], x[1]]);
         });
-        // Justified text: by chance the stretched spaces of 3+ lines can line up into a free channel (a "river"). In such a block every
-        // line the channel crosses is a line of 4+ words whose gaps are all about the same size (the channel is just one of them);
-        // a column gutter is clearly wider than the other gaps of its lines, so it is kept.
-        const isRiver = function (a, b) {
-          let n = 0;
+        // Justified text: by chance the stretched spaces of 3+ lines can line up into a free channel (a "river"). A line the channel
+        // crosses that has 4+ words with gaps all about the same size (the channel is just one of them) is such a line of stretched
+        // text: it is NOT cut there (the lines are remembered per channel, as the 3rd entry). A line of the same run with a clearly
+        // wider gap (a heading with a reference, a cell next to text) is still cut. A channel only ONE (uniform) line crosses is
+        // just a space inside that line, no column at all.
+        const labelRe = /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z]{1,2}[.)])$/;
+        const riverInfo = function (a, b) {
+          let n = 0; const rv = [];
           for (let k = 0; k < run.length; k++) {
             const its = run[k].items;
-            let crosses = false;
-            for (let i = 1; i < its.length; i++) {
-              if (its[i - 1].x + its[i - 1].width <= a + 1 && its[i].x >= b - 1) {
-                crosses = true;
-                // the space after a bullet / list number / "A." label is a column of its own (the label), never a river
-                if (its.slice(0, i).every(function (t) { return /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z]{1,2}[.)])$/.test(String(t.str || '').trim()); })) return false;
-              }
-            }
-            if (!crosses) continue;
+            let at = -1;
+            for (let i = 1; i < its.length; i++) { if (its[i - 1].x + its[i - 1].width <= a + 1 && its[i].x >= b - 1) at = i; }
+            if (at < 0) continue;
             n++;
-            if (its.length < 4) return false;
+            // the space after a bullet / list number / "A." label is a column of its own, never a river
+            if (its.slice(0, at).every(function (t) { return labelRe.test(String(t.str || '').trim()); })) continue;
+            if (its.length < 4) continue;
             const gs = [];
             for (let i = 1; i < its.length; i++) { const g = its[i].x - (its[i - 1].x + its[i - 1].width); if (g > 0.1 * fs) gs.push(g); }
-            if (gs.length < 3 || Math.max.apply(null, gs) / Math.min.apply(null, gs) > 3) return false;
+            if (gs.length < 3 || Math.max.apply(null, gs) / Math.min.apply(null, gs) > 3) continue;
+            rv.push(run[k].yTop);
           }
-          return n >= 1;
+          return { n: n, rv: rv };
         };
         const list = [];
         for (let i = 1; i < merged.length; i++) {
-          if (merged[i][0] - merged[i - 1][1] >= 0.45 * fs && !isRiver(merged[i - 1][1], merged[i][0])) list.push([merged[i - 1][1], merged[i][0]]);
+          if (merged[i][0] - merged[i - 1][1] < 0.45 * fs) continue;
+          const ri = riverInfo(merged[i - 1][1], merged[i][0]);
+          if (ri.n === 1 && ri.rv.length === 1) continue;
+          list.push([merged[i - 1][1], merged[i][0], ri.rv.length >= 2 ? ri.rv : []]);
         }
         if (list.length) out.push({ top: run[0].yTop, bottom: run[run.length - 1].yTop + (run[run.length - 1].maxFontSize || 10) * 1.2, list: list });
       }
@@ -3624,7 +3634,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
         if (gs.length < 2) gs.push(0, 0);
         // gaps inside a word (a hyphen split off, touching pieces) are not word gaps
         const wg = gs.filter(function (g) { return g > 0.25 * (bl.maxFontSize || 10); });
-        const allWords = items.every(function (it) { return !/\s/.test(String(it.str || '').trim()); });
+        // (picture OCR may hand over a few words as one item - that item's inner spaces are normal ones, the gaps BETWEEN items are still word gaps)
+        const allWords = picLine || items.every(function (it) { return !/\s/.test(String(it.str || '').trim()); });
         // only when pieces of a word were really found (and the line has at least 4 words) are they left out of the test
         const useGaps = (!lineHasRtl && wg.length < gs.length && wg.length >= 2) ? wg : gs;
         const gmin = Math.min.apply(null, useGaps), gmax = Math.max.apply(null, useGaps);
@@ -3640,7 +3651,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const sizeJump = fa > 0 && fb > 0 && Math.max(fa, fb) / Math.min(fa, fb) >= 1.5 && gap > 0.3 * Math.min(fa, fb);
         // a bullet or list number stays its own piece (it labels the paragraph that follows) also in a justified line
         const markerCut = i === 1 && gap > 0.25 * (bl.maxFontSize || 10) && /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(items[0].str || '').trim()) && !/[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(items[0].str || ''));
-        const gutterCut = !!bl._gutters && !items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); }) && bl._gutters.some(function (g) { return items[i - 1].x + items[i - 1].width <= g[0] + 1 && items[i].x >= g[1] - 1; });
+        const gutterCut = !!bl._gutters && !items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); }) && bl._gutters.some(function (g) { return items[i - 1].x + items[i - 1].width <= g[0] + 1 && items[i].x >= g[1] - 1 && !(g[2] && g[2].some(function (y) { return Math.abs(y - bl.yTop) < 2; })); });
         const looseGap = picLine && RTL_CH.test(String(items[i].str || '')) === RTL_CH.test(String(items[i - 1].str || ''));   // picture OCR: word gaps are noisy, but never join Arabic with Latin
         if ((gap > (looseGap ? 1.6 : 1) * gapLimit && !isJustified && !bl._para) || markerCut || gutterCut || sizeJump) { segs.push(cur); cur = []; }
         cur.push(items[i]);
@@ -4460,8 +4471,10 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const container = findContainingBounds(rowTop, rowH, frameGroups, containerTol);
         // no frame around the row: use the page's measured margins, widened
         // only if this row's own text sticks out of them
-        const rowLeft = container ? container.left : Math.min(contentLeft, textL);
-        const rowRight = container ? container.right : Math.max(contentRight, textR);
+        // a frame beside/above/below the row gives the row its width, but the row's OWN text is never cut off by it (text that sticks out
+        // of the frame - a paragraph that is wider than the table under it - widens the row)
+        const rowLeft = container ? Math.min(container.left, textL) : Math.min(contentLeft, textL);
+        const rowRight = container ? Math.max(container.right, textR) : Math.max(contentRight, textR);
 
         if (splitIdx.length === 0) {
           totalBoxes++;
@@ -7804,7 +7817,23 @@ The translated document must preserve the legal/practical meaning, effect, struc
         const nl = (b.naturalLeft != null && b.naturalRight != null && b.naturalRight > b.naturalLeft) ? b.naturalLeft : b.left;
         const nr = (b.naturalLeft != null && b.naturalRight != null && b.naturalRight > b.naturalLeft) ? b.naturalRight : b.right;
         const picPad = (b.pic || b.direction === 'rtl') ? 0.2 * (b.fontSize || 10) * pd.sy : 0;   // picture OCR boxes sit tight on the letters: dots/marks above and below stick out
-        const x = nl * pd.sx - 1, w = (nr - nl) * pd.sx + 2, yTop = b.yTop * pd.sy - picPad, h = b.height * pd.sy + 2 * picPad;
+        // picture OCR boxes also end a little before the last stroke of the letters (an "i", a comma, a dot at the end of a word): the
+        // cover reaches out sideways by up to 0.2 of the font size, but never more than half of the free space to the next text on the row
+        let padL = 0, padR = 0;
+        if (b.pic && !c.annotation) {
+          const want = 0.2 * (b.fontSize || 10);
+          let gl = Infinity, gr = Infinity;
+          coverBoxes.forEach(function (o) {
+            const q = o.b; if (q === b) return;
+            const ov = Math.min(b.yTop + b.height, q.yTop + q.height) - Math.max(b.yTop, q.yTop);
+            if (ov < 0.5 * Math.min(b.height, q.height)) return;
+            const ql = (q.naturalLeft != null ? q.naturalLeft : q.left), qr = (q.naturalRight != null ? q.naturalRight : q.right);
+            if (qr <= nl + 0.01) gl = Math.min(gl, nl - qr);
+            else if (ql >= nr - 0.01) gr = Math.min(gr, ql - nr);
+          });
+          padL = Math.max(0, Math.min(want, gl / 2)); padR = Math.max(0, Math.min(want, gr / 2));
+        }
+        const x = (nl - padL) * pd.sx - 1, w = (nr - nl + padL + padR) * pd.sx + 2, yTop = b.yTop * pd.sy - picPad, h = b.height * pd.sy + 2 * picPad;
         const rot = c.region && c.region.rot;
         // rotated text: the background is read around the real (turned) text; the cover is drawn turned back into place
         const color = rot ? sampleBackground(img, SAMPLE_SCALE, rot.realBox.x * pd.sx, rot.realBox.yTop * pd.sy, rot.realBox.w * pd.sx, rot.realBox.h * pd.sy)
