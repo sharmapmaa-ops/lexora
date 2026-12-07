@@ -1,0 +1,470 @@
+{
+ "version": 1,
+ "note": "Universal source-term glossary: each concept has one target wording (en) and the source-language terms (src.<lang>) that map to it. Terms are matched without case or accents; * at the end of a word allows endings. Add another language under src.<code>.",
+ "concepts": [
+  {
+   "id": "LANDLORD",
+   "en": "Landlord",
+   "n": "The party that leases the property out. Use Landlord for every mention (not owner / renter / lessor), unless the contract itself defines a different short name for the party.",
+   "src": {
+    "fr": [
+     "bailleur*",
+     "bailleresse*"
+    ]
+   }
+  },
+  {
+   "id": "TENANT",
+   "en": "Tenant",
+   "n": "The party that rents the property. Use Tenant for every mention; never alternate with lessee / renter / occupant, unless the contract itself defines a different short name.",
+   "src": {
+    "fr": [
+     "locataire*",
+     "preneur*",
+     "preneuse*",
+     "preneur a bail"
+    ]
+   }
+  },
+  {
+   "id": "SUBTENANT",
+   "en": "Subtenant",
+   "n": "",
+   "src": {
+    "fr": [
+     "sous-locataire*",
+     "sous locataire*"
+    ]
+   }
+  },
+  {
+   "id": "SUBLETTING",
+   "en": "Subletting",
+   "n": "Letting the premises to a third party. Not 'under-location'.",
+   "src": {
+    "fr": [
+     "sous-location*",
+     "sous-louer",
+     "sous-loue*"
+    ]
+   }
+  },
+  {
+   "id": "ASSIGNMENT_OF_LEASE",
+   "en": "Assignment of the lease",
+   "n": "Transfer of the tenant's whole position under the lease. Not 'transfer of lease'.",
+   "src": {
+    "fr": [
+     "cession de bail",
+     "cession du bail",
+     "ceder le bail",
+     "cession de son bail"
+    ]
+   }
+  },
+  {
+   "id": "LEASE",
+   "en": "Lease",
+   "n": "bail = lease; contrat de bail = lease agreement; bail commercial = commercial lease.",
+   "src": {
+    "fr": [
+     "bail",
+     "baux",
+     "contrat de bail",
+     "bail commercial"
+    ]
+   }
+  },
+  {
+   "id": "PREMISES",
+   "en": "Premises",
+   "n": "'les lieux loués' / 'le bien loué' = the leased premises / the leased property. Keep one wording through the document.",
+   "src": {
+    "fr": [
+     "locaux",
+     "lieux loues",
+     "bien loue",
+     "lieux"
+    ]
+   }
+  },
+  {
+   "id": "SECURITY_DEPOSIT",
+   "en": "Security Deposit",
+   "n": "Use 'security deposit', not 'rental guarantee'. If the amount is given in months, keep it exactly as written (for example 6 months).",
+   "src": {
+    "fr": [
+     "garantie locative*",
+     "garanties locatives",
+     "depot de garantie",
+     "depot de securite"
+    ]
+   }
+  },
+  {
+   "id": "ADVANCE_PAYMENT",
+   "en": "advance payment",
+   "n": "",
+   "src": {
+    "fr": [
+     "paiement anticipe*",
+     "paiement anticipatif*",
+     "paiement d'avance",
+     "loyer d'avance",
+     "avance sur loyer"
+    ]
+   }
+  },
+  {
+   "id": "DEDUCT",
+   "en": "deduct",
+   "n": "When an amount is taken off a rent or payment that is due, write 'deduct ... from each payment due'. Use 'withhold' only when the source means holding back / refusing to pay.",
+   "src": {
+    "fr": [
+     "retenir",
+     "retiendra",
+     "retiendront",
+     "retient",
+     "retenu*",
+     "retenue*",
+     "deduire",
+     "deduira",
+     "deduit"
+    ]
+   }
+  },
+  {
+   "id": "RENT",
+   "en": "rent",
+   "n": "The periodic payment under the lease.",
+   "src": {
+    "fr": [
+     "loyer*"
+    ]
+   }
+  },
+  {
+   "id": "SERVICE_CHARGES",
+   "en": "service charges",
+   "n": "",
+   "src": {
+    "fr": [
+     "charges locatives",
+     "provisions pour charges"
+    ]
+   }
+  },
+  {
+   "id": "PROPERTY_TAX",
+   "en": "property tax",
+   "n": "",
+   "src": {
+    "fr": [
+     "impot foncier",
+     "impots fonciers",
+     "taxe fonciere"
+    ]
+   }
+  },
+  {
+   "id": "RENTAL_INCOME_TAX",
+   "en": "rental income tax",
+   "n": "",
+   "src": {
+    "fr": [
+     "impot sur les revenus locatifs",
+     "impot sur le revenu locatif",
+     "impot sur les loyers"
+    ]
+   }
+  },
+  {
+   "id": "OVERDUE_RENT",
+   "en": "overdue rent",
+   "n": "",
+   "src": {
+    "fr": [
+     "arrieres de loyer*",
+     "loyers impayes",
+     "loyer impaye"
+    ]
+   }
+  },
+  {
+   "id": "LATE_INTEREST",
+   "en": "late-payment interest",
+   "n": "",
+   "src": {
+    "fr": [
+     "interets de retard",
+     "interets moratoires"
+    ]
+   }
+  },
+  {
+   "id": "AS_IS",
+   "en": "as is",
+   "n": "Use the standard phrase \"as is\" (for example: leased \"as is\"); the rest of the sentence keeps its meaning.",
+   "src": {
+    "fr": [
+     "en l'etat",
+     "en l'etat actuel",
+     "donne a bail en l'etat",
+     "loue en l'etat"
+    ]
+   }
+  },
+  {
+   "id": "RESTORATION",
+   "en": "restoration",
+   "n": "Bringing the premises back to a good / original condition (works).",
+   "src": {
+    "fr": [
+     "remise en etat",
+     "remise en etat des lieux",
+     "remettre en etat"
+    ]
+   }
+  },
+  {
+   "id": "TACIT_RENEWAL",
+   "en": "tacit renewal",
+   "n": "",
+   "src": {
+    "fr": [
+     "tacite reconduction",
+     "reconduction tacite",
+     "reconduit tacitement",
+     "renouvellement tacite"
+    ]
+   }
+  },
+  {
+   "id": "FORMAL_NOTICE",
+   "en": "formal notice",
+   "n": "A formal demand to perform or to remedy a breach; keep any period given for it.",
+   "src": {
+    "fr": [
+     "mise en demeure",
+     "mettre en demeure"
+    ]
+   }
+  },
+  {
+   "id": "NOTICE",
+   "en": "notice",
+   "n": "'Préavis' = prior notice / notice period. Add 'written' only if the source says so (par écrit).",
+   "src": {
+    "fr": [
+     "preavis"
+    ]
+   }
+  },
+  {
+   "id": "NOTICE_OF_TERMINATION",
+   "en": "notice of termination",
+   "n": "In a lease: the notice by which a party ends the lease.",
+   "src": {
+    "fr": [
+     "donner conge",
+     "conge"
+    ]
+   }
+  },
+  {
+   "id": "TERMINATION",
+   "en": "termination",
+   "n": "Ending a contract for the future. Not 'cancellation' or 'rescission'.",
+   "src": {
+    "fr": [
+     "resiliation*",
+     "resilier",
+     "resilie*"
+    ]
+   }
+  },
+  {
+   "id": "TERMINATION_CLAUSE",
+   "en": "termination clause",
+   "n": "Clause under which the contract ends on a breach.",
+   "src": {
+    "fr": [
+     "clause resolutoire"
+    ]
+   }
+  },
+  {
+   "id": "ADDRESS_FOR_SERVICE",
+   "en": "address for service",
+   "n": "The address a party chooses for receiving notices.",
+   "src": {
+    "fr": [
+     "domicile elu",
+     "domiciles elus",
+     "election de domicile",
+     "elire domicile"
+    ]
+   }
+  },
+  {
+   "id": "NORMAL_WEAR",
+   "en": "normal wear and tear",
+   "n": "Standard legal phrase; not 'normal usage'.",
+   "src": {
+    "fr": [
+     "usure normale",
+     "vetuste"
+    ]
+   }
+  },
+  {
+   "id": "DAMAGE",
+   "en": "damage",
+   "n": "Physical damage to the property. 'Damages' (plural, compensation) only for 'dommages et intérêts'.",
+   "src": {
+    "fr": [
+     "degradations",
+     "degats"
+    ]
+   }
+  },
+  {
+   "id": "DAMAGES",
+   "en": "damages",
+   "n": "Monetary compensation.",
+   "src": {
+    "fr": [
+     "dommages et interets",
+     "dommages-interets",
+     "dommages interets"
+    ]
+   }
+  },
+  {
+   "id": "CONDITION_REPORT",
+   "en": "condition report",
+   "n": "Report on the condition of the premises (move-in / move-out: état des lieux d'entrée / de sortie).",
+   "src": {
+    "fr": [
+     "etat des lieux"
+    ]
+   }
+  },
+  {
+   "id": "BAILIFF",
+   "en": "bailiff",
+   "n": "Court officer who serves notices and records facts.",
+   "src": {
+    "fr": [
+     "huissier*"
+    ]
+   }
+  },
+  {
+   "id": "AMENDMENT",
+   "en": "amendment",
+   "n": "",
+   "src": {
+    "fr": [
+     "avenant*"
+    ]
+   }
+  },
+  {
+   "id": "POWER_OF_ATTORNEY",
+   "en": "power of attorney",
+   "n": "",
+   "src": {
+    "fr": [
+     "procuration*"
+    ]
+   }
+  },
+  {
+   "id": "AGENT",
+   "en": "authorized agent",
+   "n": "",
+   "src": {
+    "fr": [
+     "mandataire*"
+    ]
+   }
+  },
+  {
+   "id": "REGISTERED_OFFICE",
+   "en": "registered office",
+   "n": "",
+   "src": {
+    "fr": [
+     "siege social"
+    ]
+   }
+  },
+  {
+   "id": "MANAGING_DIRECTOR",
+   "en": "Managing Director",
+   "n": "Corporate title; the person's name stays as written.",
+   "src": {
+    "fr": [
+     "directeur general",
+     "directrice generale"
+    ]
+   }
+  },
+  {
+   "id": "CHAIRMAN_CEO",
+   "en": "Chairman and Chief Executive Officer",
+   "n": "Corporate title; the person's name stays as written.",
+   "src": {
+    "fr": [
+     "president-directeur general",
+     "president directeur general",
+     "pdg"
+    ]
+   }
+  },
+  {
+   "id": "MANAGER",
+   "en": "Manager",
+   "n": "Manager of an SARL / LLC; not 'general manager'.",
+   "src": {
+    "fr": [
+     "gerant*",
+     "gerante*"
+    ]
+   }
+  },
+  {
+   "id": "HONORIFIC_F",
+   "en": "Mrs.",
+   "n": "Titles are translated (Madame = Mrs.; Mademoiselle = Ms.); the person's name stays exactly as written.",
+   "src": {
+    "fr": [
+     "madame",
+     "mme",
+     "mademoiselle"
+    ]
+   }
+  },
+  {
+   "id": "HONORIFIC_M",
+   "en": "Mr.",
+   "n": "Titles are translated; the person's name stays exactly as written.",
+   "src": {
+    "fr": [
+     "monsieur"
+    ]
+   }
+  },
+  {
+   "id": "NEIGHBORHOOD",
+   "en": "Neighborhood",
+   "n": "In an address: 'Quartier Lumumba' = 'Lumumba Neighborhood'; the place name stays unchanged.",
+   "src": {
+    "fr": [
+     "quartier"
+    ]
+   }
+  }
+ ]
+}

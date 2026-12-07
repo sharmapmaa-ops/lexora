@@ -5586,7 +5586,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     const data = await v14ProxyJson({
       model: model,
       messages: [
-        { role: 'system', content: buildGroupTranslationPrompt(targetLanguage) + (useGlossary ? '\n\n@@G:lease@@' : '') },
+        { role: 'system', content: buildGroupTranslationPrompt(targetLanguage) + (useGlossary ? '\n\n@@G:lease:' + String(targetLanguage || '').replace(/[@\r\n]/g, ' ').slice(0, 60) + '@@' : '') },
         { role: 'user', content: 'ENTRIES:\n' + JSON.stringify(entries) + '\n\nGROUPS:\n' + JSON.stringify(groupsForBatch) }
       ],
       temperature: 0,
@@ -7503,13 +7503,31 @@ The translated document must preserve the legal/practical meaning, effect, struc
         });
         if (seenElsewhere) drop.add(m.b);
       });
+      // Stamp / seal text on a picture: dark, clearly coloured ink (blue / red / purple), set smaller than the typed text of the same page
+      // (the page's own text is black or grey). It belongs to the stamp picture, not to the typed text, so it is left exactly as it is.
+      let stampCount = 0;
+      (function () {
+        const rgb = function (b) { const c = String(b.color || '000000'); return [0, 2, 4].map(function (i) { return parseInt(c.substr(i, 2), 16) || 0; }); };
+        pageNumbers.forEach(function (pn) {
+          const boxes = [];
+          pageData.get(pn).pageRegions.forEach(function (r) { if (r.region_type === 'green') (r.blue_boxes || []).forEach(function (b) { if (b.pic && String(b.text || '').trim()) boxes.push(b); }); });
+          const plain = boxes.filter(function (b) { const v = rgb(b); return Math.max.apply(null, v) - Math.min.apply(null, v) <= 30 && b.fontSize > 0; }).map(function (b) { return b.fontSize; }).sort(function (a, b) { return a - b; });
+          if (plain.length < 3) return;
+          const body = plain[Math.floor((plain.length - 1) / 2)];
+          boxes.forEach(function (b) {
+            const v = rgb(b), sat = Math.max.apply(null, v) - Math.min.apply(null, v), lum = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
+            if (sat > 60 && lum < 170 && b.fontSize > 0 && b.fontSize <= 0.8 * body && !drop.has(b)) { drop.add(b); stampCount++; }
+          });
+        });
+      })();
       if (!drop.size) return;
       pageNumbers.forEach(function (pn) {
         const pd = pageData.get(pn);
         pd.pageRegions.forEach(function (r) { if (r.blue_boxes) r.blue_boxes = r.blue_boxes.filter(function (b) { return !drop.has(b); }); });
         pd.pageRegions = pd.pageRegions.filter(function (r) { return r.region_type === 'red' || (r.blue_boxes && r.blue_boxes.length > 0); });
       });
-      log(drop.size + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
+      if (drop.size - stampCount > 0) log((drop.size - stampCount) + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
+      if (stampCount) log(stampCount + ' stamp / seal text region(s) (coloured ink, smaller than the typed text) are left exactly as they are - not translated.');
     })();
     const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
     const pages = [];

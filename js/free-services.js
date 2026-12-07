@@ -666,7 +666,16 @@
     const host = document.getElementById('contentBody');
     const base = window.__lexoraBreadcrumb || '\ud83d\udee0\ufe0f Services / Free Services';
     const name = id === 'other-services' ? '' : titleOf(id);
-    const label = name ? base + ' / ' + name : base;
+    // Before login the page already has its own "Services" title bar above;
+    // drop it so only "Services / <tool>" shows, like a paid service does.
+    const outerBar = host && host.closest('#authScreen') ? host.closest('.auth-section-body') : null;
+    const preLogin = !!outerBar;
+    const label = preLogin ? '\ud83d\udee0\ufe0f Services' + (name ? ' / ' + name : '') : (name ? base + ' / ' + name : base);
+    if (outerBar) {
+      Array.prototype.slice.call(outerBar.children).forEach(function (el) {
+        if (el.classList && el.classList.contains('section-breadcrumb-bar')) el.remove();
+      });
+    }
     // Item 3/16 - drilling into an individual free-tool card used to
     // bypass updateContent() entirely (only the top-bar label updated
     // via setLexoraBreadcrumb), so these pages never had the same

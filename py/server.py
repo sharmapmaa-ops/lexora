@@ -1004,6 +1004,8 @@ def _expand_prompt_tokens(text):
 _lease_glossary = None
 _lease_glossary_lock = threading.Lock()
 _GLOSSARY_TOKEN = "@@G:lease@@"
+_GLOSSARY_TOKEN_RE = re.compile(r"@@G:lease(?::([^@\n]{0,60}))?@@")
+_lease_terms = None
 
 
 def _load_lease_glossary():
@@ -1039,7 +1041,70 @@ def _load_lease_glossary():
         return _lease_glossary
 
 
-def _lease_glossary_block(req_text, max_entries=35, max_chars=9000):
+def _fold(text):
+    """Lower case, no accents, plain apostrophes and single spaces: source terms are matched on this form, so a scan that lost
+    an accent ("garantie locative" / "garantie locative") or typed a curly apostrophe still matches."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(text or "")).replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
+    t = "".join(ch for ch in t if not unicodedata.combining(ch)).lower()
+    return re.sub(r"\s+", " ", t)
+
+
+def _load_lease_terms():
+    """py/private/lease_terms.json: universal source-term glossary. Each concept has ONE target wording (en) and the terms of any
+    source language (src.<code>) that map to it. A trailing * on a word allows endings (retenu* -> retenue, retenus)."""
+    global _lease_terms
+    with _lease_glossary_lock:
+        if _lease_terms is not None:
+            return _lease_terms
+        out = []
+        try:
+            with open(os.path.join(PRIVATE_DIR, "lease_terms.json"), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        for cpt in data.get("concepts", []):
+            pats = []
+            for lang, terms in (cpt.get("src") or {}).items():
+                for term in terms:
+                    words = _fold(term).split(" ")
+                    body = r"\s+".join(re.escape(w.rstrip("*")) + (r"\w*" if w.endswith("*") else "") for w in words if w.rstrip("*"))
+                    if body:
+                        pats.append((term, re.compile(r"(?<!\w)" + body + r"(?!\w)")))
+            if pats and cpt.get("en"):
+                out.append({"c": cpt, "p": pats})
+        _lease_terms = out
+        return _lease_terms
+
+
+def _lease_terms_block(req_text, max_lines=30, max_chars=4200):
+    """The source-language terms of THIS text (never the whole list), each with the one English wording to use."""
+    folded = _fold(req_text)
+    hits = []
+    for item in _load_lease_terms():
+        best = None
+        for term, rx in item["p"]:
+            if rx.search(folded):
+                if best is None or len(term) > len(best):
+                    best = term
+        if best:
+            hits.append((len(best), best, item["c"]))
+    if not hits:
+        return ""
+    hits.sort(key=lambda x: -x[0])
+    out = ["Source terms found in this text - for each, use exactly this English wording, the same one everywhere in the document "
+           "(proper names, numbers and codes stay as written; the meaning never changes):"]
+    used = len(out[0])
+    for _, term, cpt in hits[:max_lines]:
+        line = '- "%s" -> %s%s%s' % (term.rstrip("*"), cpt["en"], "" if cpt["en"].endswith(".") else ".", (" " + cpt["n"]) if cpt.get("n") else "")
+        if used + len(line) > max_chars:
+            break
+        out.append(line)
+        used += len(line)
+    return "\n".join(out)
+
+
+def _lease_glossary_block(req_text, max_entries=35, max_chars=9000, target_language=""):
     """The part of the lease glossary that matches THIS request's text (never the whole glossary): the legal-force
     controls, the abbreviations that occur, and the entries whose term or a variant occurs - the most specific first."""
     g = _load_lease_glossary()
@@ -1076,6 +1141,10 @@ def _lease_glossary_block(req_text, max_entries=35, max_chars=9000):
             break
         out.append(line)
         used += len(line)
+    if re.match(r"\s*english", target_language or "", re.I):
+        terms = _lease_terms_block(req_text)
+        if terms:
+            out.append(terms)
     return "\n".join(out)
 
 
@@ -5075,15 +5144,21 @@ class Handler(SimpleHTTPRequestHandler):
 
             def _expand_all(txt):
                 txt = _expand_prompt_tokens(txt)
-                if _GLOSSARY_TOKEN in txt:
-                    if "v" not in _glossary_text:
+                if "@@G:lease" in txt:
+                    if "src" not in _glossary_text:
                         # the glossary part that matches the text the model is given (everything but the system message)
-                        _glossary_text["v"] = _lease_glossary_block(" ".join(
+                        _glossary_text["src"] = " ".join(
                             _t for _mm in messages if isinstance(_mm, dict) and _mm.get("role") != "system"
                             for _t in ([_mm["content"]] if isinstance(_mm.get("content"), str) else
                                        [_p.get("text", "") for _p in (_mm.get("content") or []) if isinstance(_p, dict)])
-                            if isinstance(_t, str)))
-                    txt = txt.replace(_GLOSSARY_TOKEN, _glossary_text["v"])
+                            if isinstance(_t, str))
+
+                    def _g(_match):
+                        _lang = (_match.group(1) or "").strip()
+                        if _lang not in _glossary_text:
+                            _glossary_text[_lang] = _lease_glossary_block(_glossary_text["src"], target_language=_lang)
+                        return _glossary_text[_lang]
+                    txt = _GLOSSARY_TOKEN_RE.sub(_g, txt)
                 return txt
 
             for _m in messages:

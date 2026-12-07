@@ -13349,6 +13349,7 @@
                     })
                     .map(t => ({
                         type: 'paid',
+                        id: t[0],
                         label: (catalog[t[0]] && catalog[t[0]].name && catalog[t[0]].name.trim()) || t[1],
                         desc: t[2],
                         iconHtml: `<span class="auth-thumb-emoji">${nativeIconById[t[0]] || '🔧'}</span>`
@@ -13361,6 +13362,7 @@
                         if (entry && entry.type === 'Paid' && entry.visibility !== 'Hidden') {
                             paid.push({
                                 type: 'paid',
+                                id: t.id,
                                 label: (entry.name && entry.name.trim()) || t.label,
                                 desc: t.desc || '',
                                 iconHtml: `<span class="auth-thumb-emoji">${t.icon || '🔧'}</span>`
@@ -13375,6 +13377,8 @@
                         const emoji = (t && t.icon) || '';
                         free.push({
                             type: 'free',
+                            id: (t && t.id) || '',
+                            external: !!(t && t.external),
                             label: (t && (t.label || t)) || '',
                             desc: (t && t.desc) || c[0],
                             // Free tool ka apna emoji ho to wahi, warna category
@@ -13388,7 +13392,7 @@
 
             function authServiceCardHtml(s) {
                 return `
-                    <div class="auth-thumb-card" data-type="${s.type}" onclick="goToServicesWithSearch('${escapeHtml(s.label).replace(/'/g, "\\'")}')">
+                    <div class="auth-thumb-card" data-type="${s.type}" onclick="openAuthService('${s.type}','${escapeHtml(s.id || '').replace(/'/g, "\\'")}',${s.external ? 'true' : 'false'})">
                         <div class="auth-thumb-icon">${s.iconHtml}</div>
                         <div class="auth-thumb-text">
                             <div class="auth-thumb-title">${escapeHtml(s.label)}</div>
@@ -13396,6 +13400,19 @@
                         </div>
                     </div>`;
             }
+
+            // Home card click: a free service opens directly; a paid service (or one
+    // we cannot open directly) goes to the login screen.
+    window.openAuthService = function(type, id, external) {
+                const fs = window.FreeServices;
+                const free = type === 'free' && id && fs && !(fs.isPaidInCatalog && fs.isPaidInCatalog(id));
+                if (!free) { setAuthSection('login'); return; }
+                authActiveSection = 'services';
+                renderAuthScreen();
+                setTimeout(function () {
+                    if (external) lexoraNavigate('services', id); else fs.open(id);
+                }, 0);
+            };
 
             window.goToServicesWithSearch = function(serviceName) {
                 authActiveSection = 'services';
