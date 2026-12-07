@@ -4408,7 +4408,7 @@
                         const label = (x.e.name && x.e.name.trim()) || x.id;
                         const cur = String(x.e.currency || 'INR').toUpperCase();
                         const sym = CURRENCY_CODE_TO_SYMBOL[cur] || cur;
-                        return `<li>${tick}${escapeHtml(label)} (${escapeHtml(sym)} ${Number(v) || 0} ${escapeHtml(cur)}/${unitWord[x.e.billingUnit] || 'Document'})</li>`;
+                        return `<li>${tick}<span>${escapeHtml(label)}<br><span style="font-size:0.92em;opacity:0.75;">${escapeHtml(sym)} ${Number(v) || 0} ${escapeHtml(cur)}/${unitWord[x.e.billingUnit] || 'Document'}</span></span></li>`;
                     }).filter(Boolean);
                 return lines.join('');
             }
@@ -12174,7 +12174,7 @@
                         if (myPlan.monthlyPrice > 0) {
                             autoRenewFooterHtml = `
                                 <div class="auto-renew-footer-block">
-                                    <span>Your ${escapeHtml(myPlanName)} plan: <strong>Start date</strong> ${formatOrdinalDate(profileData.planStartDate)} &nbsp;|&nbsp; <strong>End date</strong> ${formatOrdinalDate(profileData.planEndDate)}</span>
+                                    <span style="white-space:nowrap;">Your ${escapeHtml(myPlanName)} plan: <strong>Start date</strong> ${formatOrdinalDate(profileData.planStartDate)} &nbsp;|&nbsp; <strong>End date</strong> ${formatOrdinalDate(profileData.planEndDate)}</span>
                                 </div>`;
                         }
                         return `
