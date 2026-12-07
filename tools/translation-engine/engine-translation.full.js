@@ -6937,12 +6937,64 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return await fresh.save({ useObjectStreams: false });
   }
 
+  // A scan that carries an old hidden OCR layer (invisible text drawn over one full-page picture). That layer
+  // was made by another tool and may not match how the picture is turned, so it is not trusted: such a page is
+  // reported here, its hidden text is cut out of the page, and the page then counts as a scanned page (fresh OCR).
+  async function pageIsImageWithHiddenText(jp) {
+    const OPS = pdfjsLib.OPS;
+    const ol = await jp.getOperatorList();
+    const view = jp.view, pageArea = Math.abs((view[2] - view[0]) * (view[3] - view[1]));
+    function mul(m1, m2) { return [m1[0]*m2[0]+m1[1]*m2[2], m1[0]*m2[1]+m1[1]*m2[3], m1[2]*m2[0]+m1[3]*m2[2], m1[2]*m2[1]+m1[3]*m2[3], m1[4]*m2[0]+m1[5]*m2[2]+m2[4], m1[4]*m2[1]+m1[5]*m2[3]+m2[5]]; }
+    let ctm = [1, 0, 0, 1, 0, 0], mode = 0;
+    const stack = [];
+    let hidden = 0, visible = 0, bigImage = false;
+    const showOps = [OPS.showText, OPS.showSpacedText, OPS.nextLineShowText, OPS.nextLineSetSpacingShowText];
+    const imgOps = [OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject, OPS.paintJpegXObject];
+    for (let i = 0; i < ol.fnArray.length; i++) {
+      const fn = ol.fnArray[i], a = ol.argsArray[i] || [];
+      if (fn === OPS.save) stack.push([ctm.slice(), mode]);
+      else if (fn === OPS.restore) { if (stack.length) { const t = stack.pop(); ctm = t[0]; mode = t[1]; } }
+      else if (fn === OPS.transform) ctm = mul(a, ctm);
+      else if (fn === (OPS.setTextRenderingMode !== undefined ? OPS.setTextRenderingMode : OPS.setTextRenderMode)) mode = a[0];
+      else if (showOps.indexOf(fn) >= 0) { if (mode === 3) hidden++; else visible++; }
+      else if (imgOps.indexOf(fn) >= 0) { if (pageArea > 0 && Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]) >= 0.6 * pageArea) bigImage = true; }
+    }
+    return hidden > 0 && visible === 0 && bigImage;
+  }
+  // drops every text block drawn in the invisible render mode (3 Tr) from the page's content streams
+  function stripHiddenText(doc, page) {
+    const ctx = doc.context, P = PDFLib;
+    const contents = page.node.Contents();
+    const streams = [];
+    if (contents instanceof P.PDFArray) { for (let i = 0; i < contents.size(); i++) streams.push(contents.lookup(i)); }
+    else if (contents) streams.push(contents);
+    let text = '';
+    streams.forEach(function (st) {
+      let bytes; try { bytes = P.decodePDFRawStream(st).decode(); } catch (e) { bytes = st.getContents ? st.getContents() : new Uint8Array(0); }
+      for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      text += '\n';
+    });
+    let mode = 0, removed = 0;
+    const out = text.replace(/\bBT\b[\s\S]*?\bET\b/g, function (blk) {
+      const m = blk.match(/(\d)\s+Tr\b/g);
+      if (m) mode = Number(m[m.length - 1].trim().charAt(0));
+      if (mode === 3) { removed++; return ''; }
+      return blk;
+    });
+    if (!removed) return 0;
+    const u8 = new Uint8Array(out.length);
+    for (let i = 0; i < out.length; i++) u8[i] = out.charCodeAt(i) & 255;
+    page.node.set(P.PDFName.of('Contents'), ctx.register(ctx.flateStream(u8)));
+    return removed;
+  }
+
   async function normalizePageRotation(buf) {
     const doc = await PDFLib.PDFDocument.load(buf);
     const pages = doc.getPages();
     // angle (clockwise, multiple of 90) at which most of the text is SHOWN on each page, measured with pdf.js
     // (its viewport already includes /Rotate). Text shown turned by theta is turned back by theta.
     const shown = [];
+    const stripped = new Set();   // pages that were a picture + old hidden OCR text: the text is removed, the page is turned the way it is DISPLAYED
     const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
     for (let i = 1; i <= jsDoc.numPages; i++) {
       const jp = await jsDoc.getPage(i);
@@ -6959,9 +7011,17 @@ The translated document must preserve the legal/practical meaning, effect, struc
         w[q % 360] += n;
       });
       let best = 0; [90, 180, 270].forEach(function (q) { if (w[q] > w[best]) best = q; });
+      // a picture + hidden text layer that is shown turned: the layer is not trusted (see pageIsImageWithHiddenText)
+      if (w[best] > 0 && best !== 0) {
+        let oldLayer = false;
+        try { oldLayer = await pageIsImageWithHiddenText(jp); } catch (e) { oldLayer = false; }
+        if (oldLayer) {
+          try { if (stripHiddenText(doc, pages[i - 1])) { stripped.add(i - 1); shown.push(0); log('Page ' + i + ': old hidden text layer removed (scan with an earlier OCR layer that does not match the picture) - it will be read again.'); continue; } } catch (e) {}
+        }
+      }
       shown.push(w[best] > 0 ? best : 0);
     }
-    let changed = 0;
+    let changed = stripped.size;
     pages.forEach(function (page, pi) {
       const ang = ((((page.getRotation().angle - shown[pi]) % 360) + 360) % 360);
       if (!ang && !page.getRotation().angle) return;
@@ -7813,11 +7873,12 @@ The translated document must preserve the legal/practical meaning, effect, struc
             // the joined address is written again even if the group was already in the output language (it would stay wrapped otherwise)
             if (g.status === 'skip') g.status = 'translate';
             g._rejoined = true;   // the text only differs by the removed line break, which the same-text check below must not read as "unchanged"
-            // closing tags left without an opening tag (the second line's tag) are dropped
-            ['b', 'i', 'u'].forEach(function (t) {
-              const o = (g.translated_text.match(new RegExp('<' + t + '>', 'g')) || []).length;
-              let c = (g.translated_text.match(new RegExp('<\\/' + t + '>', 'g')) || []).length;
-              while (c > o) { g.translated_text = g.translated_text.replace(new RegExp('<\\/' + t + '>(?![\\s\\S]*<\\/' + t + '>)'), ''); c--; }
+            // a closing tag that has no opening tag before it (the second line's tag) is dropped; every other tag stays where it is
+            const open = { b: 0, i: 0, u: 0 };
+            g.translated_text = g.translated_text.replace(/<(\/?)([biu])>/g, function (m, slash, t) {
+              if (!slash) { open[t]++; return m; }
+              if (open[t] > 0) { open[t]--; return m; }
+              return '';
             });
           }
         }
