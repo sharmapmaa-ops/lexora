@@ -4683,10 +4683,10 @@ class Handler(SimpleHTTPRequestHandler):
         user = auth_store.find_user_by_id(users, user_id) or {}
         user_email = user.get("email") or ""
         user_name = (" ".join(x for x in [user.get("firstName"), user.get("lastName")] if x)) or user_id
-        company = _load_company_info() or {}
-        to_email = os.environ.get("SUPPORT_EMAIL") or company.get("email") or (_primary_smtp_account().get("sender_email"))
+        # Every e-mail that goes TO the support team uses this one address (Render > Environment > SUPPORT_EMAIL).
+        to_email = (os.environ.get("SUPPORT_EMAIL") or "").strip()
         if not to_email:
-            raise ValueError("No support e-mail address is configured.")
+            raise ValueError("The support e-mail address is not configured (set SUPPORT_EMAIL).")
 
         ticket_id = body.get("ticketId") or "-"
         subject = str(body.get("subject") or "(no subject)")[:200]

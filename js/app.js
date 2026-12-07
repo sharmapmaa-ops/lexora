@@ -997,7 +997,7 @@
                     // server download nahi. Blob is session me ho to usse download.
                     const isSessionDl = file.sessionDownload && translationBlobStore[file.id];
                     // Translation only: a small ticket icon next to "Done" sends all of this file's files to support.
-                    const supportIcon = (downloadKind === 'translation' && translationSupportFiles[file.id])
+                    const supportIcon = (downloadKind === 'translation')
                         ? ` <a class="file-action-link" style="margin-left:6px;" onclick="sendFilesToSupport('${file.id}')" title="Send all files of this document to Support (creates a ticket)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;"><path d="M3 9a2 2 0 0 0 2-2V6h14v1a2 2 0 0 0 0 4v2a2 2 0 0 0 0 4v1H5v-1a2 2 0 0 0-2-2z" transform="translate(0 -1)"/><path d="M12 8v8" stroke-dasharray="2 2"/></svg></a>`
                         : '';
                     const actionLink = file.status === 'completed' ?
