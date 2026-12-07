@@ -1009,7 +1009,7 @@ VIRTUAL_TABLES = {
         "kind": "document",
         "resource": "plans",
         "fields": [
-            "id", "name", "icon", "frequency", "monthlyPrice",
+            "id", "name", "icon", "frequency", "monthlyPrice", "currency",
             "billingUnit",
             "paidFeature", "freeFeature", "supportFeature", "apiFeature",
         ],
@@ -1023,11 +1023,12 @@ VIRTUAL_TABLES = {
         # default instead of that cosmetic accident, the first time this
         # runs after the fields were added.
         "field_defaults": {
-            "frequency": "Monthly",
+            "frequency": "Monthly", "currency": "INR",
             "paidFeature": "Yes", "freeFeature": "Yes", "supportFeature": "Yes", "apiFeature": "No",
         },
         "select_options": {
             "frequency": ["Daily", "Monthly", "Yearly"],
+            "currency": ["INR", "USD", "AED"],
             # (value, label) pairs - the billing logic elsewhere in the
             # app checks the lowercase VALUE ('page'/'document'), so only
             # the DISPLAY label changes here, not what's actually stored.
@@ -1196,7 +1197,7 @@ VIRTUAL_TABLE_LABELS = {
                      "imageCleaningModel": "Image Cleaning Model (OpenRouter model id used to remove text from a page's background image, e.g. google/gemini-3.1-flash-image)",
                      "textExtractionModel": "Text Extraction Model (OpenRouter model id used to read/OCR text from a page image, e.g. google/gemini-2.5-flash)"},
     "doc_plans": {"id": "Plan ID", "name": "Plan Name", "icon": "Plan Icon",
-                  "monthlyPrice": "Plan Price",
+                  "monthlyPrice": "Plan Price", "currency": "Currency",
                   "billingUnit": "Paid Billing Unit", "paidFeature": "Paid Feature",
                   "freeFeature": "Free Feature", "supportFeature": "Support Feature",
                   "apiFeature": "API Feature"},

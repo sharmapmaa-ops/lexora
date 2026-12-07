@@ -3080,7 +3080,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
     };
   }
 
-  function detectTableCells(rects, textItems) {
+  function detectTableCells(rects, textItems, ruledOnly) {
     const thinH = rects.filter(function(r) { return r.h < 5 && r.w > 20; });
     const thinV = rects.filter(function(r) { return r.w < 5 && r.h > 20; });
 
@@ -3090,6 +3090,33 @@ Return ONLY this JSON shape, nothing else, no commentary:
         yPositions.push(line.yTop);
       }
     });
+    // On a scan the rules come from the pixels, so a stray stroke (the edge of a stamp, a signature) can add a row position of its own. A row
+    // border of a table is drawn along (nearly) the whole table, a stray piece is only a short stretch: on a picture page a row position
+    // whose rules are much shorter than the typical one is not used.
+    if (ruledOnly && yPositions.length >= 4) {
+      const lenAt = yPositions.map(function (y) {
+        const iv = thinH.filter(function (ln) { return Math.abs(ln.yTop - y) < 3; }).map(function (ln) { return [ln.x, ln.x + ln.w]; }).sort(function (p, q) { return p[0] - q[0]; });
+        let tot = 0, cs = 0, ce = -Infinity;
+        iv.forEach(function (v) { if (v[0] > ce) { if (ce > cs) tot += ce - cs; cs = v[0]; ce = v[1]; } else if (v[1] > ce) ce = v[1]; });
+        if (ce > cs) tot += ce - cs;
+        return tot;
+      });
+      const sortedLen = lenAt.slice().sort(function (p, q) { return p - q; });
+      const typical = sortedLen[Math.floor(sortedLen.length / 2)];
+      const typicalRows = lenAt.filter(function (v) { return v >= 0.25 * typical; }).length;   // a real table has several row borders; a few lines are no table to compare with
+      // ... and only when no vertical rule runs along the band between it and the row position above (the band is not part of the table)
+      const order = yPositions.map(function (y, k) { return { y: y, len: lenAt[k] }; }).sort(function (p, q) { return p.y - q.y; });
+      const kept = [];
+      order.forEach(function (o) {
+        if (typicalRows >= 5 && o.len < 0.25 * typical && kept.length) {
+          const above = kept[kept.length - 1];
+          const ruled = thinV.some(function (ln) { return Math.min(ln.yTop + ln.h, o.y) - Math.max(ln.yTop, above) >= 0.3 * (o.y - above); });
+          if (!ruled) return;
+        }
+        kept.push(o.y);
+      });
+      yPositions.length = 0; kept.forEach(function (y) { yPositions.push(y); });
+    }
     yPositions.sort(function(a, b) { return a - b; });
 
     const xPositions = [];
@@ -3518,12 +3545,42 @@ Return ONLY this JSON shape, nothing else, no commentary:
         gp.sort(function (x, y) { return x - y; });
         usualGap = gp[Math.floor((gp.length - 1) / 2)];
       }
+      // Justified text on a picture page: when most lines of a column run flush to the right margin, a line that stops clearly short of it
+      // is the last line of a paragraph - the next line starts a new one (there is no blank line between such paragraphs on a scan).
+      const paraEnd = new Set();
+      (function () {
+        const oneLine = function (b) { return b.pic && (b.direction || 'ltr') === 'ltr' && !(b._lines && b._lines.length > 1) && b.height <= 1.7 * Math.max(1, b.fontSize || 1) && !labelOf.has(b)
+          // a piece of a line that was cut at a gap (another box sits on the same text line) is not a whole line
+          && !order.some(function (o) { return o !== b && Math.min(o.yTop + o.height, b.yTop + b.height) - Math.max(o.yTop, b.yTop) >= 0.5 * Math.min(o.height, b.height); }); };
+        const lines = order.filter(oneLine);
+        lines.forEach(function (p) {
+          const tolL = Math.max(2, 0.5 * (p.fontSize || 10));
+          // the column run: the lines stacked above / below p with the same left edge and size (a block of text, not the whole band)
+          const col = [p], seen = new Set([p]);
+          for (let qi = 0; qi < col.length; qi++) {
+            const c = col[qi];
+            lines.forEach(function (b) {
+              if (seen.has(b)) return;
+              const vgap = Math.max(b.yTop - (c.yTop + c.height), c.yTop - (b.yTop + b.height));
+              const sr = Math.max(b.fontSize, c.fontSize) / Math.max(1, Math.min(b.fontSize, c.fontSize));
+              if (Math.abs(b.naturalLeft - p.naturalLeft) <= tolL && vgap <= 1.0 * Math.max(b.fontSize, c.fontSize) && sr <= 1.25) { seen.add(b); col.push(b); }
+            });
+          }
+          if (col.length < 5) return;
+          const maxR = Math.max.apply(null, col.map(function (b) { return b.naturalRight; }));
+          const width = maxR - Math.min.apply(null, col.map(function (b) { return b.naturalLeft; }));
+          if (!(width > 0)) return;
+          const flush = col.filter(function (b) { return b.naturalRight >= maxR - 0.03 * width; }).length;
+          if (flush >= 0.4 * col.length && p.naturalRight < maxR - 0.1 * width) paraEnd.add(p);
+        });
+      })();
       const nextOf = new Map(), hasPrev = new Set();
       order.forEach(function (q) {
         if (labelOf.has(q)) return;
-        let best = null, bestGap = Infinity;
+        let best = null, bestGap = Infinity, bestSmall = false;
         order.forEach(function (p) {
           if (p === q || nextOf.has(p) || p.yTop >= q.yTop) return;
+          if (paraEnd.has(p)) return;
           if ((p.direction || 'ltr') !== (q.direction || 'ltr')) return;
           // a line that opens with its own list number ("2.", "3)", "1-") begins a new item: it never continues the line above
           if (/^(?:\(?\d{1,3}[.)\-\u2013]|\(?[A-Za-z][.)])$/.test(String(q.text || '').trim().split(/\s+/)[0] || '') && String(q.text || '').trim().split(/\s+/).length > 1) return;
@@ -3534,11 +3591,15 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const sizeRatio = Math.max(p.fontSize, q.fontSize) / Math.min(p.fontSize, q.fontSize);
           const tightlyStacked = Math.abs(gap) <= 0.15 * fs && Math.abs(p.naturalLeft - q.naturalLeft) <= 0.3 * fs;
           const shortLast = String(q.text || '').trim().split(/\s+/).length <= 2;   // the last short line of a paragraph is a few words: its height is noisier
-          if (sizeRatio > (tightlyStacked ? 1.5 : (shortLast && p.pic && q.pic ? 1.4 : 1.15))) return;
+          // the last line of a picture paragraph that is one short word without tall letters ("procuration.") has an OCR box that is
+          // only as high as its x-height + descender: it reads much smaller than the real text, and its top is lower than the line's top
+          const smallTail = shortLast && p.pic && q.pic && q.fontSize < p.fontSize && String(q.text || '').trim().split(/\s+/).length === 1;
+          if (sizeRatio > (tightlyStacked ? 1.5 : (smallTail ? 2.3 : (shortLast && p.pic && q.pic ? 1.4 : 1.15)))) return;
+          const gapAdj = smallTail ? gap - 0.5 * Math.min(p.fontSize - q.fontSize, 0.6 * p.fontSize) : gap;
           // OCR text boxes of a picture are drawn tighter than the real letters, so the same line spacing leaves a larger gap
           const maxGap = (p.pic && q.pic) ? 0.85 : 0.5;
-          if (gap > maxGap * fs || gap < -0.5 * p.height) return;
-          if (usualGap !== null && gap > usualGap + 0.3 * fs) return;
+          if (gapAdj > maxGap * fs || gap < -0.5 * p.height) return;
+          if (usualGap !== null && gapAdj > usualGap + 0.3 * fs) return;
           const tol = Math.max(2, 0.5 * fs);
           const pLab = labelOf.get(p);
           // lines of one paragraph start at the same edge of the reading direction (right for RTL, left for LTR); the edge of a typeset
@@ -3562,9 +3623,13 @@ Return ONLY this JSON shape, nothing else, no commentary:
               ? (p.naturalRight < q.naturalRight && q.naturalRight - p.naturalRight <= 2 * fs && p.naturalLeft <= q.naturalLeft + tol)
               : (p.naturalLeft > q.naturalLeft && p.naturalLeft - q.naturalLeft <= 2 * fs && p.naturalRight >= q.naturalRight - tol));
           if (!aligned && !hanging && !indentedFirst) return;
-          if (gap < bestGap) { best = p; bestGap = gap; }
+          if (gap < bestGap) { best = p; bestGap = gap; bestSmall = smallTail; }
         });
-        if (best && !hasPrev.has(q)) { nextOf.set(best, q); hasPrev.add(q); }
+        if (best && !hasPrev.has(q)) {
+          nextOf.set(best, q); hasPrev.add(q);
+          // its stroke was measured against a wrongly small font size, so a 'bold' read from it is not trustworthy
+          if (bestSmall && !best.bold) { q.markupText = q.text; q.bold = false; }
+        }
       });
       const merged = new Set();
       // a label joins the text box it labels (put in front of its text), also when that text is a single line
@@ -3640,6 +3705,14 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const useGaps = (!lineHasRtl && wg.length < gs.length && wg.length >= 2) ? wg : gs;
         const gmin = Math.min.apply(null, useGaps), gmax = Math.max.apply(null, useGaps);
         isJustified = allWords && gmin > 0 && gmax / gmin <= 1.6 && gmin <= 2.5 * (bl.maxFontSize || 10);   // gaps of several font sizes are columns, not stretched word spaces
+        // A few word gaps can be much narrower than the rest (a comma, a thin word, noisy OCR boxes) without the line being columns:
+        // what makes columns is one gap much WIDER than the others. A line of at least 5 gaps whose widest gap is within 35 % of the
+        // middle one is a stretched line too.
+        if (!isJustified && allWords && useGaps.length >= 5 && gmin > 0) {
+          const sg = useGaps.slice().sort(function (x, y) { return x - y; });
+          const med = sg[Math.floor((sg.length - 1) / 2)];
+          if (med > 0 && gmax <= 1.35 * med && med <= 2.5 * (bl.maxFontSize || 10)) isJustified = true;
+        }
       }
       const segs = [];
       let cur = [items[0]];
@@ -4431,7 +4504,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       });
 
       // ===== PASS 1b: TABLE CELLS =====
-      const tableCells = detectTableCells(rects, textItems);
+      const tableCells = detectTableCells(rects, textItems, pagePicture);
       tableCells.forEach(function(cell) {
         totalBoxes++;
         pageRegions.push({
@@ -5467,7 +5540,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return true;
   }
 
-  async function callGroupTranslationOnce(model, targetLanguage, maxTokens, unitBatch) {
+  async function callGroupTranslationOnce(model, targetLanguage, maxTokens, unitBatch, useGlossary) {
     const keyByShort = {};
     const entries = unitBatch.map(function (u, i) {
       const shortId = 'g' + (i + 1);
@@ -5497,7 +5570,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     const data = await v14ProxyJson({
       model: model,
       messages: [
-        { role: 'system', content: buildGroupTranslationPrompt(targetLanguage) },
+        { role: 'system', content: buildGroupTranslationPrompt(targetLanguage) + (useGlossary ? '\n\n@@G:lease@@' : '') },
         { role: 'user', content: 'ENTRIES:\n' + JSON.stringify(entries) + '\n\nGROUPS:\n' + JSON.stringify(groupsForBatch) }
       ],
       temperature: 0,
@@ -5972,7 +6045,11 @@ The translated document must preserve the legal/practical meaning, effect, struc
     const groupStatusByUnit = new Map();   // unit key -> "multi" | "RTL" | "LTR" (as returned by the translator)
     const legalFlagByUnit = new Map();     // unit key -> short note when the translator itself said it could not keep the legal force (R22)
     const skipUnits = new Set();   // groups the model marked status "skip" (already in the target language)
-    const callOnce = function (batch, maxTokens) { return callGroupTranslationOnce(model, targetLanguage, maxTokens, batch); };
+    // The lease / legal glossary (kept on the server) is added to the translator's instructions for a lease or other legal document;
+    // the server puts in only the terms that occur in the text of that request.
+    const useGlossary = !!(domainInfo && (/real\s*estate|legal|lease|property/i.test(String(domainInfo.domain || '')) || /lease|tenan|rent|bail|contrat|agreement|licen[cs]e|deed|mortgage/i.test(String(domainInfo.docType || ''))));
+    if (useGlossary) log('Lease / legal glossary: matching terms are added to the translation instructions.', 'info');
+    const callOnce = function (batch, maxTokens) { return callGroupTranslationOnce(model, targetLanguage, maxTokens, batch, useGlossary); };
     const pageOrder = [];
     const unitsByPage = new Map();
     units.forEach(function (u) {
@@ -6668,7 +6745,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       const its = ln.items.slice().sort(function (a, b) { return a.x - b.x; });
       const sz = its.filter(function (it) { return it._rel > 0; }).map(function (it) { return it._rel; }).sort(function (a, b) { return a - b; });
       const lineRef = sz.length <= 4 ? sz.reduce(function (x, y) { return x + y; }, 0) / Math.max(1, sz.length) : sz[Math.floor((sz.length - 1) / 2)];
-      const lineBold = sz.length >= 2 && lineRef >= (sz.length <= 4 ? 1.15 : 1.25) && sz.filter(function (v) { return v >= 1.05; }).length >= 0.8 * sz.length;   // nearly every word is thick, not just a bold phrase   // a short line (a heading) needs less proof
+      const lineBold = sz.length >= 2 && lineRef >= 1.15 && sz.filter(function (v) { return v >= 1.05; }).length >= 0.8 * sz.length;   // nearly every word is thick, not just a bold phrase   // a short line (a heading) needs less proof
       its.forEach(function (it) { it._isUl = it._ul >= 0.93; });
       // a table border (the bottom edge of a short cell) crosses the underline zone too: it goes on past both ends of the line, an underline stops with the words
       if (its.some(function (it) { return it._isUl; })) {

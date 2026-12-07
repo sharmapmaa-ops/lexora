@@ -1001,6 +1001,84 @@ def _expand_prompt_tokens(text):
     return _PROMPT_TOKEN_RE.sub(sub, text)
 
 
+_lease_glossary = None
+_lease_glossary_lock = threading.Lock()
+_GLOSSARY_TOKEN = "@@G:lease@@"
+
+
+def _load_lease_glossary():
+    """py/private/lease_glossary.json (real-estate lease terminology): entries with a term, variants, meaning and a
+    translation control. Built once, with a compiled pattern per name."""
+    global _lease_glossary
+    with _lease_glossary_lock:
+        if _lease_glossary is not None:
+            return _lease_glossary
+        data = {}
+        try:
+            with open(os.path.join(PRIVATE_DIR, "lease_glossary.json"), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+
+        def pat(name):
+            # an acronym (all capitals, short) must match with the same capitals; a word or phrase ignores case
+            flags = 0 if (name == name.upper() and any(ch.isalpha() for ch in name) and len(name) <= 6) else re.I
+            return re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", flags)
+
+        entries = []
+        for e in data.get("entries", []):
+            names = []
+            for n in [e.get("t", "")] + list(e.get("v", [])):
+                n = (n or "").strip()
+                if len(n) >= 3 and n.lower() not in [x.lower() for x in names]:
+                    names.append(n)
+            if names:
+                entries.append({"e": e, "p": [(n, pat(n)) for n in names]})
+        abbr = [(a, pat(a["a"])) for a in data.get("abbr", []) if len(a.get("a", "")) >= 2]
+        _lease_glossary = {"entries": entries, "abbr": abbr, "controls": data.get("controls", [])}
+        return _lease_glossary
+
+
+def _lease_glossary_block(req_text, max_entries=35, max_chars=9000):
+    """The part of the lease glossary that matches THIS request's text (never the whole glossary): the legal-force
+    controls, the abbreviations that occur, and the entries whose term or a variant occurs - the most specific first."""
+    g = _load_lease_glossary()
+    if not g or not g["entries"]:
+        return ""
+    found = []
+    for item in g["entries"]:
+        best = 0
+        for name, rx in item["p"]:
+            if rx.search(req_text):
+                best = max(best, len(name) + (4 if " " in name else 0))
+        if best:
+            found.append((best, item["e"]))
+    found.sort(key=lambda x: -x[0])
+    lines = []
+    for control in g["controls"]:
+        lines.append("- %s (%s): %s" % (control["control"], control["signals"], control["rule"]))
+    out = ["LEASE / LEGAL TERMINOLOGY GLOSSARY. It guides the meaning and legal effect of the terms below; the source document's "
+           "own defined terms and governing law come first, and a term is never added to the text unless the source has it. "
+           "Keep every obligation, permission, prohibition, condition and exception exactly as written:"]
+    out.extend(lines)
+    ab = ["%s = %s" % (a["a"], a["e"]) for a, rx in g["abbr"] if rx.search(req_text)][:25]
+    if ab:
+        out.append("Abbreviations found (do not expand them in the translation, only understand them): " + "; ".join(ab))
+    if found:
+        out.append("Terms found in this text:")
+    used = sum(len(x) for x in out)
+    for _, e in found[:max_entries]:
+        var = [v for v in e.get("v", []) if v.lower() != e["t"].lower()]
+        line = "- %s%s: %s Control: %s" % (e["t"], (" (also: " + "; ".join(var) + ")") if var else "", e.get("m", ""), e.get("c", ""))
+        if len(line) > 520:
+            line = line[:517] + "..."
+        if used + len(line) > max_chars:
+            break
+        out.append(line)
+        used += len(line)
+    return "\n".join(out)
+
+
 def _response_echoes_prompt(content):
     """True when a model answer repeats a long stretch of a private prompt
     (someone asking the model to print its instructions)."""
@@ -4993,15 +5071,30 @@ class Handler(SimpleHTTPRequestHandler):
         if not isinstance(messages, list) or not messages:
             return 400, {"error": "messages[] required"}
         try:
+            _glossary_text = {}
+
+            def _expand_all(txt):
+                txt = _expand_prompt_tokens(txt)
+                if _GLOSSARY_TOKEN in txt:
+                    if "v" not in _glossary_text:
+                        # the glossary part that matches the text the model is given (everything but the system message)
+                        _glossary_text["v"] = _lease_glossary_block(" ".join(
+                            _t for _mm in messages if isinstance(_mm, dict) and _mm.get("role") != "system"
+                            for _t in ([_mm["content"]] if isinstance(_mm.get("content"), str) else
+                                       [_p.get("text", "") for _p in (_mm.get("content") or []) if isinstance(_p, dict)])
+                            if isinstance(_t, str)))
+                    txt = txt.replace(_GLOSSARY_TOKEN, _glossary_text["v"])
+                return txt
+
             for _m in messages:
                 if not isinstance(_m, dict):
                     continue
                 if isinstance(_m.get("content"), str):
-                    _m["content"] = _expand_prompt_tokens(_m["content"])
+                    _m["content"] = _expand_all(_m["content"])
                 elif isinstance(_m.get("content"), list):
                     for _part in _m["content"]:
                         if isinstance(_part, dict) and isinstance(_part.get("text"), str):
-                            _part["text"] = _expand_prompt_tokens(_part["text"])
+                            _part["text"] = _expand_all(_part["text"])
         except ValueError as _e:
             return 400, {"error": str(_e)}
         model = body.get("model") or orc.get("model") or "openai/gpt-4o"

@@ -2884,13 +2884,69 @@
                                 // fell back). Routine info-level progress chatter is
                                 // suppressed - the structured per-page rows above
                                 // already carry those numbers.
-                                const NOISE = /^(P\d+\b|Vision OCR:|Translation:|Translating|\[Final Call\]|Word document ready|Document type:)/;
+                                // COMPACT LOG: only a handful of short, meaningful rows
+                                // are written for the engine's work (scan result, OCR,
+                                // domain, translation, review, PDF written). Other
+                                // routine chatter is not logged. Warnings/errors are
+                                // ALWAYS kept as they are.
+                                const _fmtRange = (r) => String(r).split(',').map(x => x.trim()).filter(Boolean).map(x => {
+                                    const m = /^(\d+)\s*-\s*(\d+)$/.exec(x);
+                                    return m ? `p${m[1]}\u2013p${m[2]}` : `p${x}`;
+                                }).join(', ');
+                                const _trPages = [];
+                                let _scanTotal = 0, _writeLogged = false, _writingStarted = false;
+                                const _flushTranslation = () => {
+                                    if (!_trPages.length) return;
+                                    const nums = Array.from(new Set(_trPages)).sort((a, b) => a - b);
+                                    _trPages.length = 0;
+                                    // contiguous runs -> p1\u2013p5
+                                    const runs = []; let a = nums[0], b = nums[0];
+                                    for (let i = 1; i <= nums.length; i++) {
+                                        if (nums[i] === b + 1) { b = nums[i]; continue; }
+                                        runs.push(a === b ? `p${a}` : `p${a}\u2013p${b}`);
+                                        a = b = nums[i];
+                                    }
+                                    addActivity('translation', `${fl}Translation > ${runs.join(', ')}`, 'Success');
+                                };
                                 const onLog = (m, level) => {
                                     const isProblem = (level === 'warn' || level === 'error');
-                                    if (!isProblem && NOISE.test(m)) return;
-                                    if (m === lastLoggedMsg) return;
+                                    if (isProblem) {
+                                        if (m === lastLoggedMsg) return;
+                                        lastLoggedMsg = m;
+                                        addActivity('translation', `${fl}${m}`, 'Failed');
+                                        refreshServicePage('translation');
+                                        return;
+                                    }
+                                    let mm;
+                                    if ((mm = /^Pages: (\d+) total, (\d+) digital.*?(\d+) scanned/.exec(m))) {
+                                        _scanTotal = +mm[1];
+                                        addActivity('translation', `${fl}Pages > ${mm[1]} (Scanned ${mm[3]}, Digital ${mm[2]})`, 'Info');
+                                    } else if ((mm = /^All (\d+) page\(s\) already have a text layer/.exec(m))) {
+                                        _scanTotal = +mm[1];
+                                        addActivity('translation', `${fl}Pages > ${mm[1]} (Scanned 0, Digital ${mm[1]})`, 'Info');
+                                    } else if ((mm = /^Azure OCR for \d+ page\(s\) \(([^)]*)\)/.exec(m))) {
+                                        addActivity('translation', `${fl}OCR (Azure) > Sent > ${_fmtRange(mm[1])}`, 'Info');
+                                    } else if ((mm = /^Searchable PDF ready: (\d+) word/.exec(m))) {
+                                        addActivity('translation', `${fl}OCR (Azure) > Received > ${mm[1]} words`, 'Success');
+                                    } else if ((mm = /^Detected domain: (.+)$/.exec(m))) {
+                                        addActivity('translation', `${fl}Domain detected > ${mm[1]}`, 'Success');
+                                    } else if ((mm = /^API Call #\d+ > Received > Translation page (\d+)/.exec(m))) {
+                                        _trPages.push(+mm[1]);
+                                        return;
+                                    } else if (/^Final agent skipped/.test(m)) {
+                                        _flushTranslation();
+                                        addActivity('translation', `${fl}Agent Review > No pending groups`, 'Success');
+                                    } else if (/^Writing translated PDF/.test(m)) {
+                                        _flushTranslation();
+                                        _writingStarted = true;
+                                        return;
+                                    } else if (_writingStarted && !_writeLogged && /^Page \d+: \d+ original line/.test(m)) {
+                                        _writeLogged = true;
+                                        addActivity('translation', `${fl}Translated PDF written > ${_scanTotal ? _scanTotal + ' pages' : 'all pages'}`, 'Success');
+                                    } else {
+                                        return;   // routine chatter - not logged
+                                    }
                                     lastLoggedMsg = m;
-                                    addActivity('translation', `${fl}${m}`, isProblem ? 'Failed' : 'Info');
                                     refreshServicePage('translation');
                                 };
 
@@ -2954,7 +3010,7 @@
                                 offlineBlob = pdfjsResult.blob;
 
                                 _downloadBlobImmediately(offlineBlob, baseName + ' ' + translationOutputLabel(targetLanguage) + '.pdf');
-                                addActivity('translation', `${fl}System > Final Output file downloaded`, 'Info');
+                                addActivity('translation', `${fl}Output file downloaded`, 'Success');
                                 // Everything else is offered as a button in the
                                 // Activity Log (next to "Download Log").
                                 if (pdfjsResult.combinedResponse) {
@@ -3064,17 +3120,14 @@
                                     debit: totalCharged
                                 });
                             }
-                            addActivity('translation',
-                                `${fl}Page(All) > API Call(s) > JSON=${totalJsonCalls}, IMAGE=${totalImageCalls}`, 'Info');
-                            if (translationApiUsage) {
-                                addActivity('translation',
-                                    `${fl}Page(All) > API Usage > input ${translationApiUsage.inputTokens} tokens, output ${translationApiUsage.outputTokens} tokens` +
-                                    (translationApiUsage.reasoningTokens ? ` (of which reasoning ${translationApiUsage.reasoningTokens})` : '') +
-                                    `, OpenRouter cost ` + (translationApiUsage.cost != null ? `$${translationApiUsage.cost.toFixed(6)}` : 'not reported'), 'Info');
+                            {
+                                const _calls = totalJsonCalls + totalImageCalls;
+                                const _tok = translationApiUsage
+                                    ? ` | Tokens ${translationApiUsage.inputTokens} in / ${translationApiUsage.outputTokens} out` : '';
+                                addActivity('translation', `${fl}Usage > API calls ${_calls}${_tok}`, 'Info');
                             }
                             addActivity('translation',
-                                `${fl}Page(All) > Amount Deducted from Wallet=${currencySymbol()}${totalCharged.toFixed(2)}` +
-                                (perDocument ? ` (flat per-document rate, ${pagesCharged} page(s))` : ` (${pagesCharged} page(s) @ ${currencySymbol()}${perPageRate.toFixed(2)}/page)`), 'Info');
+                                `${fl}Wallet deducted > ${currencySymbol()}${totalCharged.toFixed(2)}`, 'Info');
 
                             file.docName = docName;
                             file.outputFormat = 'pdf';
@@ -12134,7 +12187,7 @@
                                     ${tier === 'is-free' ? '<div class="plan-free-tag">FREE</div>' : ''}
                                     <div class="plan-icon">${plan.icon || ''}</div>
                                     <div class="plan-name">${escapeHtml(plan.name)}</div>
-                                    <div class="plan-price">${currencySymbol()}${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
+                                    <div class="plan-price"><span style="margin-right:4px;">${escapeHtml(plan.currency || 'INR')}</span>${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
                                     <ul class="plan-features">
                                         ${buildPlanServiceLines(plan, tick)}
                                         ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : (freeServiceNames.length ? `<li>${tick}All Free Services</li>` : '')}
@@ -13159,7 +13212,7 @@
                                 ${tier === 'is-free' ? '<div class="plan-free-tag">FREE</div>' : ''}
                                 <div class="plan-icon">${plan.icon || ''}</div>
                                 <div class="plan-name">${escapeHtml(plan.name)}</div>
-                                <div class="plan-price">${currencySymbol()}${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
+                                <div class="plan-price"><span style="margin-right:4px;">${escapeHtml(plan.currency || 'INR')}</span>${plan.monthlyPrice}<span>/${planFrequencySuffix(plan.frequency)}</span></div>
                                 <ul class="plan-features">
                                     ${buildPlanServiceLines(plan, tick)}
                                     ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : ''}
