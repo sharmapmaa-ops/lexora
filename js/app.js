@@ -4398,7 +4398,7 @@
             // Plan cards: one line per Visible Paid service in the Services Catalog, with that plan's exact amount. A service moved to
             // Free (or hidden) in the catalog drops out of every plan; one moved to Paid appears here by itself.
             function buildPlanServiceLines(plan, tick) {
-                const unitWord = { page: 'page', document: 'file', process: 'process' };
+                const unitWord = { page: 'Page', document: 'Document', process: 'Process' };
                 const lines = Object.keys(SERVICES_CATALOG)
                     .map(id => ({ id, e: SERVICES_CATALOG[id] }))
                     .filter(x => x.e && x.e.type === 'Paid' && x.e.visibility !== 'Hidden')
@@ -4406,7 +4406,9 @@
                         const v = x.e[planAmountField(plan)];
                         if (v === undefined || v === null || String(v).trim() === '') return '';
                         const label = (x.e.name && x.e.name.trim()) || x.id;
-                        return `<li>${tick}${escapeHtml(label)} (${currencySymbol()}${Number(v) || 0} / ${unitWord[x.e.billingUnit] || 'file'})</li>`;
+                        const cur = String(x.e.currency || 'INR').toUpperCase();
+                        const sym = CURRENCY_CODE_TO_SYMBOL[cur] || cur;
+                        return `<li>${tick}${escapeHtml(label)} (${escapeHtml(sym)} ${Number(v) || 0} ${escapeHtml(cur)}/${unitWord[x.e.billingUnit] || 'Document'})</li>`;
                     }).filter(Boolean);
                 return lines.join('');
             }
@@ -12198,7 +12200,7 @@
                                     ${tier === 'is-free' ? '<div class="plan-free-tag">FREE</div>' : ''}
                                     <div class="plan-icon">${plan.icon || ''}</div>
                                     <div class="plan-name">${escapeHtml(plan.name)}</div>
-                                    <div class="plan-price">${escapeHtml(planCurrencySymbol(plan))} ${planPriceText(plan)}<span>${escapeHtml(plan.currency || 'INR')}/${planFrequencySuffix(plan.frequency)}</span></div>
+                                    <div class="plan-price">${escapeHtml(planCurrencySymbol(plan))} ${planPriceText(plan)}<span style="margin-left:6px;">${escapeHtml(plan.currency || 'INR')}/${planFrequencySuffix(plan.frequency)}</span></div>
                                     <ul class="plan-features">
                                         ${buildPlanServiceLines(plan, tick)}
                                         ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : (freeServiceNames.length ? `<li>${tick}All Free Services</li>` : '')}
@@ -13223,7 +13225,7 @@
                                 ${tier === 'is-free' ? '<div class="plan-free-tag">FREE</div>' : ''}
                                 <div class="plan-icon">${plan.icon || ''}</div>
                                 <div class="plan-name">${escapeHtml(plan.name)}</div>
-                                <div class="plan-price">${escapeHtml(planCurrencySymbol(plan))} ${planPriceText(plan)}<span>${escapeHtml(plan.currency || 'INR')}/${planFrequencySuffix(plan.frequency)}</span></div>
+                                <div class="plan-price">${escapeHtml(planCurrencySymbol(plan))} ${planPriceText(plan)}<span style="margin-left:6px;">${escapeHtml(plan.currency || 'INR')}/${planFrequencySuffix(plan.frequency)}</span></div>
                                 <ul class="plan-features">
                                     ${buildPlanServiceLines(plan, tick)}
                                     ${plan.freeFeature === 'Yes' ? `<li>${tick}All Free Services</li>` : ''}
