@@ -1092,8 +1092,8 @@ def _lease_terms_block(req_text, max_lines=30, max_chars=4200):
     if not hits:
         return ""
     hits.sort(key=lambda x: -x[0])
-    out = ["Source terms found in this text - for each, use exactly this English wording, the same one everywhere in the document "
-           "(proper names, numbers and codes stay as written; the meaning never changes):"]
+    out = ["REQUIRED wording - source terms found in this text. Use exactly this English wording for each, the same one in every sentence and every page "
+           "of the document; never a synonym (proper names, numbers and codes stay as written; the meaning never changes):"]
     used = len(out[0])
     for _, term, cpt in hits[:max_lines]:
         line = '- "%s" -> %s%s%s' % (term.rstrip("*"), cpt["en"], "" if cpt["en"].endswith(".") else ".", (" " + cpt["n"]) if cpt.get("n") else "")
@@ -1657,6 +1657,47 @@ def _send_email_with_attachment(to_email, subject, body, attachment_bytes, attac
             if username and password:
                 server.login(username, password)
             server.sendmail(sender, [to_email], mime_msg.as_string())
+
+
+def _send_email_with_attachments(to_email, subject, body, attachments, reply_to=None):
+    """Support tickets: mails the user's files straight to the support inbox. attachments = [(filename, bytes)].
+    Everything stays in memory - nothing is written to disk or kept on the server."""
+    account = _primary_smtp_account()
+    host = account["host"]
+    port = int(account.get("port", 465))
+    username = account.get("username")
+    password = account.get("password")
+    sender = account.get("sender_email", username)
+    use_tls = bool(account.get("use_tls", False))
+
+    mime_msg = MIMEMultipart("mixed")
+    mime_msg.attach(MIMEText(body, "plain", "utf-8"))
+    for name, data in attachments:
+        part = MIMEApplication(data, Name=name)
+        part.add_header("Content-Disposition", "attachment", filename=name)
+        mime_msg.attach(part)
+    mime_msg["Subject"] = subject
+    mime_msg["From"] = sender
+    mime_msg["To"] = to_email
+    if reply_to:
+        mime_msg["Reply-To"] = reply_to
+    raw = mime_msg.as_string()
+
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, context=ssl.create_default_context(), timeout=90) as server:
+            if username and password:
+                server.login(username, password)
+            server.sendmail(sender, [to_email], raw)
+    else:
+        with smtplib.SMTP(host, port, timeout=90) as server:
+            if use_tls:
+                server.starttls(context=ssl.create_default_context())
+            if username and password:
+                server.login(username, password)
+            server.sendmail(sender, [to_email], raw)
+
+
+SUPPORT_ATTACH_MAX_BYTES = 18 * 1024 * 1024   # most mail servers refuse more than ~25 MB per message (base64 adds a third)
 
 
 def _primary_twilio_account():
@@ -4222,6 +4263,7 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/upload-photo": self._handle_upload_photo,
             "/api/send-acknowledgement": self._handle_send_acknowledgement,
             "/api/send-ticket-update": self._handle_send_ticket_update,
+            "/api/support-attachments": self._handle_support_attachments,
             "/api/send-notification": self._handle_send_notification,
             "/api/lease/scan-template": self._handle_lease_scan_template,
             "/api/lease/upload-template": self._handle_lease_upload_template,
@@ -4610,6 +4652,55 @@ class Handler(SimpleHTTPRequestHandler):
             return 200, {"ok": True}
         _send_acknowledgement_email(email, user_name, ticket_id, msg_type, subject, body.get("message") or "")
         return 200, {"ok": True}
+
+    # ---- support ticket files: straight to the support inbox, never stored ----
+    def _handle_support_attachments(self, body):
+        user_id = self._resolve_user_id(body)
+        files = body.get("files") or []
+        if not isinstance(files, list) or not files:
+            raise ValueError("No files to send.")
+        if len(files) > 30:
+            raise ValueError("Too many files (maximum 30 per ticket).")
+        attachments = []
+        total = 0
+        used = set()
+        for item in files:
+            name = os.path.basename(str((item or {}).get("name") or "file").replace("\\", "/")).strip() or "file"
+            name = re.sub(r"[\r\n\"]", "_", name)[:150]
+            base, ext = os.path.splitext(name)
+            n = 1
+            while name.lower() in used:
+                n += 1
+                name = f"{base} ({n}){ext}"
+            used.add(name.lower())
+            data = base64.b64decode(str((item or {}).get("data") or ""), validate=False)
+            total += len(data)
+            if total > SUPPORT_ATTACH_MAX_BYTES:
+                raise ValueError("The files are too large to send together (limit about 18 MB in total).")
+            attachments.append((name, data))
+
+        users = auth_store.load_users()
+        user = auth_store.find_user_by_id(users, user_id) or {}
+        user_email = user.get("email") or ""
+        user_name = (" ".join(x for x in [user.get("firstName"), user.get("lastName")] if x)) or user_id
+        company = _load_company_info() or {}
+        to_email = os.environ.get("SUPPORT_EMAIL") or company.get("email") or (_primary_smtp_account().get("sender_email"))
+        if not to_email:
+            raise ValueError("No support e-mail address is configured.")
+
+        ticket_id = body.get("ticketId") or "-"
+        subject = str(body.get("subject") or "(no subject)")[:200]
+        text = (
+            f"Support ticket {ticket_id}\n"
+            f"From: {user_name} <{user_email}> (user id {user_id})\n"
+            f"Type: {body.get('type') or 'Query'}\n"
+            f"Subject: {subject}\n\n"
+            f"{body.get('message') or ''}\n\n"
+            f"Attached files ({len(attachments)}):\n" + "\n".join(f"- {n} ({len(d) // 1024} KB)" for n, d in attachments)
+        )
+        _send_email_with_attachments(to_email, f"[Ticket {ticket_id}] Files from {user_name}: {subject}", text, attachments,
+                                     reply_to=user_email or None)
+        return 200, {"ok": True, "sent": len(attachments)}
 
     # ---- generic notification email (tickets, api keys, profile, login alerts) ----
     def _handle_send_notification(self, body):

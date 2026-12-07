@@ -996,11 +996,15 @@
                     // Bug 4: translation output browser-only (session blob) —
                     // server download nahi. Blob is session me ho to usse download.
                     const isSessionDl = file.sessionDownload && translationBlobStore[file.id];
+                    // Translation only: a small ticket icon next to "Done" sends all of this file's files to support.
+                    const supportIcon = (downloadKind === 'translation' && translationSupportFiles[file.id])
+                        ? ` <a class="file-action-link" style="margin-left:6px;" onclick="sendFilesToSupport('${file.id}')" title="Send all files of this document to Support (creates a ticket)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;"><path d="M3 9a2 2 0 0 0 2-2V6h14v1a2 2 0 0 0 0 4v2a2 2 0 0 0 0 4v1H5v-1a2 2 0 0 0-2-2z" transform="translate(0 -1)"/><path d="M12 8v8" stroke-dasharray="2 2"/></svg></a>`
+                        : '';
                     const actionLink = file.status === 'completed' ?
                         (file.deliveredEmailTo
-                          ? `<span class="file-action-link done-label" title="Emailed to ${file.deliveredEmailTo}">Done</span>`
+                          ? `<span class="file-action-link done-label" title="Emailed to ${file.deliveredEmailTo}">Done</span>${supportIcon}`
                           : file.autoDelivered
-                          ? `<span class="file-action-link done-label" title="Downloaded to your computer">Done</span>`
+                          ? `<span class="file-action-link done-label" title="Downloaded to your computer">Done</span>${supportIcon}`
                           : (isSessionDl
                               ? `<a class="file-action-link" onclick="downloadSessionBlob('${file.id}', '${file._serviceOrigin || ''}')" title="Download"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>`
                               : `<a class="file-action-link" onclick="downloadFile('${dlFile}', '${docFolder.replace(/'/g, "\\'")}', '${downloadKind}')" title="Download"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>`)) :
@@ -1665,26 +1669,13 @@
                     previewUrl = `${base}?userId=${encodeURIComponent(CURRENT_USER_ID)}&${nameParam}=${encodeURIComponent(docFolder)}&fileName=Output.pdf&token=${encodeURIComponent(AUTH_TOKEN || '')}`;
                 }
 
-                const html = `
-                    <div class="admin-modal-overlay" id="filePreviewOverlay">
-                        <div class="file-preview-card">
-                            <div class="file-preview-header">
-                                <span class="file-preview-title">${escapeHtml(file.name)}</span>
-                                <button class="admin-modal-close" onclick="closeFilePreview()">✕</button>
-                            </div>
-                            ${previewUrl ?
-                                `<iframe src="${previewUrl}" class="file-preview-frame"></iframe>` :
-                                `<div class="file-preview-unavailable">This file is no longer available to preview in this session. If it's already completed, use the Download link in the Action column instead.</div>`
-                            }
-                        </div>
-                    </div>
-                `;
-                const existing = document.getElementById('filePreviewOverlay');
-                if (existing) existing.remove();
-                document.body.insertAdjacentHTML('beforeend', html);
-                if (previewUrl && blob) {
-                    document.getElementById('filePreviewOverlay')._objectUrl = previewUrl;
+                if (!previewUrl) {
+                    showWarning("This file is no longer available to preview in this session. If it's already completed, use the Download link in the Action column instead.");
+                    return;
                 }
+                // Opens in its own browser tab (not a card on the page).
+                window.open(previewUrl, '_blank');
+                if (blob) setTimeout(function () { URL.revokeObjectURL(previewUrl); }, 10 * 60 * 1000);
             };
 
             window.closeFilePreview = function() {
@@ -1736,6 +1727,7 @@
             let translationFileBlobs = {};
             // Bug 4: browser-only output blobs (session download, no server save)
             let translationBlobStore = {};
+            let translationSupportFiles = {};   // per file: the extra files (response JSON, With Box PDF, ...) kept in the browser for 'send to Support'
 
             function sleep(ms) {
                 return new Promise(resolve => setTimeout(resolve, ms));
@@ -3135,6 +3127,7 @@
                             const generateOutputId = addActivity('translation', `${fl}Generate Output > ${finalOutputName}`, 'Success');
                             const generateOutputEntry = translationActivityLog.find(e => e.id === generateOutputId);
                             if (generateOutputEntry) generateOutputEntry.links = _currentFileExtraIdx.slice();
+                            translationSupportFiles[file.id] = _currentFileExtraIdx.map(function (i) { return _translationExtraFiles[i]; }).filter(Boolean);
                             if (totalCharged > 0) {
                                 notifyProcessCompletion('Translation', file.name, totalCharged, fileTxnId);
                             }
@@ -3442,6 +3435,7 @@
                             translationActivityLog = translationActivityLog.filter(a => a.userId !== CURRENT_USER_ID);
                             translationFileBlobs = {};
                             _translationExtraFiles = [];
+                            translationSupportFiles = {};
                         } else {
                             leaseFiles = leaseFiles.filter(f => f.userId !== CURRENT_USER_ID);
                             leaseActivityLog = leaseActivityLog.filter(a => a.userId !== CURRENT_USER_ID);
@@ -5807,6 +5801,11 @@
                             <label>Message *</label>
                             <textarea id="contactMessage" rows="5" placeholder="Type your message here..."></textarea>
                         </div>
+                        <div class="form-group">
+                            <label>Attach files (optional)</label>
+                            <input type="file" id="contactFiles" multiple />
+                            <div style="font-size:0.8rem;opacity:0.7;margin-top:4px;">Any file type (json, txt, excel, zip, pdf ...), up to 15 MB in total. Files are e-mailed straight to our support team and are not stored on our system.</div>
+                        </div>
                         <div style="display:flex;gap:10px;">
                             <button class="submit-btn" onclick="submitContactForm()">➕ Create</button>
                         </div>
@@ -6028,8 +6027,16 @@
                     return;
                 }
 
+                const pickedFiles = Array.prototype.slice.call((document.getElementById('contactFiles') || {}).files || []);
+                const pickedBytes = pickedFiles.reduce(function (n, f) { return n + f.size; }, 0);
+                if (pickedBytes > SUPPORT_FILES_MAX_BYTES) {
+                    showWarning('The attached files are ' + (pickedBytes / 1048576).toFixed(1) + ' MB in total. Please keep them under 15 MB (or zip / remove some).');
+                    return;
+                }
+
                 const now = new Date();
                 const ticketId = generateNextSupportId();
+                const fileNote = pickedFiles.length ? '\n\n\ud83d\udcce Files e-mailed to Support: ' + pickedFiles.map(function (f) { return f.name; }).join(', ') : '';
                 contactSubmissions.push({
                     id: ticketId,
                     userId: CURRENT_USER_ID,
@@ -6037,13 +6044,16 @@
                     time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
                     type: type,
                     subject: subject,
-                    message: message,
+                    message: message + fileNote,
                     status: 'Pending',
                     response: '-'
                 });
 
                 closeMessagePopup();
                 persistContactSubmissions();
+                if (pickedFiles.length) {
+                    mailFilesToSupport(ticketId, type, subject, message, pickedFiles.map(function (f) { return { name: f.name, blob: f }; }));
+                }
                 sendContactAcknowledgementEmail(ticketId, type, subject, message);
                 addNotification(`Support ticket ${ticketId} ("${subject}") was created.`);
                 const tbody = document.getElementById('supportTableBody');
@@ -6073,6 +6083,79 @@
             // SMTP endpoint (credentials in .env). Failures are logged quietly -
             // the user has already seen the "Ticket Created" confirmation, and a
             // missing/unreachable SMTP server shouldn't block the submission.
+            const SUPPORT_FILES_MAX_BYTES = 15 * 1024 * 1024;
+
+            // Sends files to the Support inbox by e-mail. The server only passes them on - nothing is saved there.
+            async function mailFilesToSupport(ticketId, type, subject, message, files) {
+                try {
+                    const payload = [];
+                    for (const f of files) payload.push({ name: f.name, data: await blobToBase64(f.blob) });
+                    const res = await authFetch('/api/support-attachments', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ userId: CURRENT_USER_ID, ticketId: ticketId, type: type, subject: subject, message: message, files: payload })
+                    });
+                    if (!res.ok) {
+                        let msg = 'The files could not be e-mailed to Support.';
+                        try { msg = (await res.json()).error || msg; } catch (e) { /* keep default */ }
+                        throw new Error(msg);
+                    }
+                    return true;
+                } catch (err) {
+                    showWarning('Ticket ' + ticketId + ' was created, but its files could not be e-mailed to Support: ' + (err.message || err));
+                    return false;
+                }
+            }
+
+            // Translation > Action column: all files of one document (source PDF, final output and every supporting file)
+            // go into ONE zip, a ticket is created and the zip is e-mailed to Support.
+            window.sendFilesToSupport = function (fileId) {
+                const file = getMyTranslationFiles().find(function (f) { return String(f.id) === String(fileId); });
+                if (!file) return;
+                if (!window.JSZip) { showWarning('The zip tool is not loaded. Please refresh the page and try again.'); return; }
+                showConfirm('\ud83c\udfab Send files to Support',
+                    'A support ticket will be created and the source file, the final output and all supporting files of "' + escapeHtml(file.name) + '" will be e-mailed to our team as one zip. Continue?',
+                    async function (confirmed) {
+                        if (!confirmed) return;
+                        const zip = new JSZip();
+                        const used = {};
+                        const add = function (name, blob) {
+                            if (!blob) return;
+                            let n = name, i = 1;
+                            while (used[n.toLowerCase()]) { i++; n = name.replace(/(\.[^.]*)?$/, ' (' + i + ')$1'); }
+                            used[n.toLowerCase()] = true;
+                            zip.file(n, blob);
+                        };
+                        add(file.name, translationFileBlobs[file.id]);
+                        const out = translationBlobStore[file.id];
+                        if (out) add(out.name || 'Output.pdf', out.blob);
+                        (translationSupportFiles[file.id] || []).forEach(function (f) { add(f.name, f.blob); });
+                        if (!Object.keys(used).length) { showWarning('The files of this document are no longer available in this session.'); return; }
+                        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+                        if (zipBlob.size > SUPPORT_FILES_MAX_BYTES) {
+                            showWarning('The zip is ' + (zipBlob.size / 1048576).toFixed(1) + ' MB - too large to e-mail (limit 15 MB).');
+                            return;
+                        }
+                        const now = new Date();
+                        const ticketId = generateNextSupportId();
+                        const subject = 'Translation files: ' + file.name;
+                        const message = 'Files of this translation were sent from the Translation page (source, final output and supporting files in one zip).';
+                        contactSubmissions.push({
+                            id: ticketId, userId: CURRENT_USER_ID, date: localDateStr(now),
+                            time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+                            type: 'Query', subject: subject,
+                            message: message + '\n\n\ud83d\udcce Zip e-mailed to Support (' + Object.keys(used).length + ' files).',
+                            status: 'Pending', response: '-'
+                        });
+                        persistContactSubmissions();
+                        const base = String(file.name).replace(/\.[^.]+$/, '');
+                        const ok = await mailFilesToSupport(ticketId, 'Query', subject, message, [{ name: base + '_support_files.zip', blob: zipBlob }]);
+                        sendContactAcknowledgementEmail(ticketId, 'Query', subject, message);
+                        addNotification('Support ticket ' + ticketId + ' ("' + subject + '") was created.');
+                        if (ok) showMessage('\u2705 Sent to Support', 'Ticket <strong>' + ticketId + '</strong> was created and the zip was e-mailed to our team.', ['OK']);
+                    });
+            };
+
             function sendContactAcknowledgementEmail(ticketId, type, subject, message) {
                 const recipient = (profileData && profileData.email) || (COMPANY_INFO && COMPANY_INFO.email);
                 if (!recipient) return;

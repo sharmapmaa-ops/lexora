@@ -5,7 +5,7 @@
   {
    "id": "LANDLORD",
    "en": "Landlord",
-   "n": "The party that leases the property out. Use Landlord for every mention (not owner / renter / lessor), unless the contract itself defines a different short name for the party.",
+   "n": "The party that leases the property out. Always 'Landlord' in every sentence - never 'Lessor', 'owner' or 'renter' - unless the contract itself defines a different short name for the party.",
    "src": {
     "fr": [
      "bailleur*",
@@ -16,7 +16,7 @@
   {
    "id": "TENANT",
    "en": "Tenant",
-   "n": "The party that rents the property. Use Tenant for every mention; never alternate with lessee / renter / occupant, unless the contract itself defines a different short name.",
+   "n": "The party that rents the property. Always 'Tenant' in every sentence - never 'Lessee', 'renter' or 'occupant' - unless the contract itself defines a different short name for the party.",
    "src": {
     "fr": [
      "locataire*",
