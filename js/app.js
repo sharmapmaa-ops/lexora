@@ -2900,6 +2900,44 @@
                                     }
                                     addActivity('translation', `${fl}Translation > ${runs.join(', ')}`, 'Success');
                                 };
+                                // ---- Rows that show a running step ----
+                                // A step that takes time is first listed with the status "Processing"; when it ends the SAME row gets its
+                                // final text and the status "Success" (or "Failed"), so the user always sees what is running right now.
+                                const _procRows = {};          // key -> { id, t0 }
+                                const _procStart = (key, text) => {
+                                    const r = _procRows[key];
+                                    if (r && r.open) { updateActivity('translation', r.id, 'Processing', `${fl}${text}`); }
+                                    else _procRows[key] = { id: addActivity('translation', `${fl}${text}`, 'Processing'), t0: Date.now(), open: true };
+                                    refreshServicePage('translation');
+                                };
+                                const _procDone = (key, text, status) => {
+                                    const r = _procRows[key];
+                                    const took = r && r.open ? Math.max(0, Math.round((Date.now() - r.t0) / 1000)) : null;
+                                    const txt = `${fl}${text}` + (took != null && took >= 5 ? ` (${took >= 60 ? Math.floor(took / 60) + ' min ' + (took % 60) + ' s' : took + ' s'})` : '');
+                                    if (r && r.open) { updateActivity('translation', r.id, status || 'Success', txt); r.open = false; }
+                                    else addActivity('translation', txt, status || 'Success');
+                                    refreshServicePage('translation');
+                                };
+                                const _procCloseAll = (status) => {
+                                    Object.keys(_procRows).forEach((k) => {
+                                        const r = _procRows[k];
+                                        if (r && r.open) { updateActivity('translation', r.id, status, null); r.open = false; }
+                                    });
+                                };
+                                window.__lexoraProcCloseAll = _procCloseAll;
+                                const _pgList = (arr) => Array.from(new Set(arr)).sort((x, y) => x - y).join(', ');
+                                // Translation requests: pages sent / received / still awaited (several requests can be on their way at once)
+                                const _trSent = new Set(), _trRecv = new Set();
+                                const _trCall = {};            // call # -> pages
+                                const _updateTrWait = () => {
+                                    const pend = Array.from(_trSent).filter(x => !_trRecv.has(x)).sort((x, y) => x - y);
+                                    if (!_trSent.size) return;
+                                    if (!_trRecv.size) _procStart('trwait', 'Translation > Waiting for Response');
+                                    else if (pend.length) _procStart('trwait', `Translation > Received: Page ${_pgList(Array.from(_trRecv))} and Awaiting for pending response(s): ${pend.join(', ')}`);
+                                    else _procDone('trwait', `Translation > Received: Page ${_pgList(Array.from(_trRecv))}`);
+                                };
+                                // other waits (Azure OCR, domain, review ...): one waiting row per kind
+                                const _wait = {};
                                 const onLog = (m, level) => {
                                     const isProblem = (level === 'warn' || level === 'error');
                                     if (isProblem) {
@@ -2910,31 +2948,82 @@
                                         return;
                                     }
                                     let mm;
-                                    if ((mm = /^Pages: (\d+) total, (\d+) digital.*?(\d+) scanned/.exec(m))) {
+                                    if (/^Checking the pages/.test(m)) {
+                                        _procStart('pages', 'Pages > Checking text layer and page rotation');
+                                    } else if ((mm = /^Pages: (\d+) total, (\d+) digital.*?(\d+) scanned/.exec(m))) {
                                         _scanTotal = +mm[1];
-                                        addActivity('translation', `${fl}Pages > ${mm[1]} (Scanned ${mm[3]}, Digital ${mm[2]})`, 'Info');
+                                        _procDone('pages', `Pages > ${mm[1]} (Scanned ${mm[3]}, Digital ${mm[2]})`);
                                     } else if ((mm = /^All (\d+) page\(s\) already have a text layer/.exec(m))) {
                                         _scanTotal = +mm[1];
-                                        addActivity('translation', `${fl}Pages > ${mm[1]} (Scanned 0, Digital ${mm[1]})`, 'Info');
-                                    } else if ((mm = /^Azure OCR for \d+ page\(s\) \(([^)]*)\)/.exec(m))) {
-                                        addActivity('translation', `${fl}OCR (Azure) > Sent > ${_fmtRange(mm[1])}`, 'Info');
+                                        _procDone('pages', `Pages > ${mm[1]} (Scanned 0, Digital ${mm[1]})`);
+                                    } else if (/^Azure OCR > not used/.test(m)) {
+                                        addActivity('translation', `${fl}OCR (Azure) > Not used > every page already has a text layer (no pages sent, nothing billed)`, 'Info');
+                                    } else if ((mm = /^Azure OCR > Sent > (free|paid) > pages (.+)$/.exec(m))) {
+                                        addActivity('translation', `${fl}OCR (Azure) > Sent > ${mm[1]} tier > ${_fmtRange(mm[2])}`, 'Info');
+                                        _wait.azure = (_wait.azure || 0) + 1;
+                                        _procStart('azurewait', 'OCR (Azure) > Waiting for Response');
+                                    } else if ((mm = /^Azure OCR > Received > (free|paid) > pages (.*)$/.exec(m))) {
+                                        addActivity('translation', `${fl}OCR (Azure) > Received > ${mm[1]} tier > ${_fmtRange(mm[2])}`, 'Success');
+                                        _wait.azure = Math.max(0, (_wait.azure || 1) - 1);
+                                        if (!_wait.azure) _procDone('azurewait', 'OCR (Azure) > Response received');
+                                    } else if ((mm = /^Azure OCR > Pages read: (\d+) on the free tier, (\d+) on the paid tier/.exec(m))) {
+                                        addActivity('translation', `${fl}OCR (Azure) > Pages > Free ${mm[1]}, Paid ${mm[2]}`, 'Info');
                                     } else if ((mm = /^Searchable PDF ready: (\d+) word/.exec(m))) {
                                         addActivity('translation', `${fl}OCR (Azure) > Received > ${mm[1]} words`, 'Success');
+                                        addActivity('translation', `${fl}Searchable PDF > Ready > ${mm[1]} words added (listed under the Activity Log buttons)`, 'Success');
+                                    } else if (/^Detecting regions and layout/.test(m)) {
+                                        _procStart('layout', 'Layout Detection > Finding text boxes on every page');
+                                    } else if ((mm = /^Layout detected: (.+)$/.exec(m))) {
+                                        _procDone('layout', `Layout Detection > ${mm[1]}`);
+                                    } else if (/^Detecting document domain/.test(m)) {
+                                        _procStart('domain', 'Domain > Detecting the document type');
                                     } else if ((mm = /^Detected domain: (.+)$/.exec(m))) {
-                                        addActivity('translation', `${fl}Domain detected > ${mm[1]}`, 'Success');
-                                    } else if ((mm = /^API Call #\d+ > Received > Translation page (\d+)/.exec(m))) {
-                                        _trPages.push(+mm[1]);
+                                        _procDone('domain', `Domain detected > ${mm[1]}`);
+                                    } else if ((mm = /^API Call #(\d+) > Sent > Translation pages? ([\d,]+)/.exec(m))) {
+                                        const pg = mm[2].split(',').map(Number).filter(Boolean);
+                                        _trCall[mm[1]] = pg;
+                                        pg.forEach(x => _trSent.add(x));
+                                        addActivity('translation', `${fl}OpenRouter > Sent > Translation > Page ${_pgList(pg)}`, 'Info');
+                                        _updateTrWait();
+                                        refreshServicePage('translation');
                                         return;
+                                    } else if ((mm = /^API Call #(\d+) > Received > Translation pages? ([\d,]+)/.exec(m))) {
+                                        const pg = (_trCall[mm[1]] || mm[2].split(',').map(Number)).filter(Boolean);
+                                        pg.forEach(x => _trRecv.add(x));
+                                        addActivity('translation', `${fl}OpenRouter > Received > Translation > Page ${_pgList(pg)}`, 'Success');
+                                        _updateTrWait();
+                                        refreshServicePage('translation');
+                                        return;
+                                    } else if ((mm = /^API Call #\d+ > Sent > (.+?) \(model /.exec(m))) {
+                                        addActivity('translation', `${fl}OpenRouter > Sent > ${mm[1]}`, 'Info');
+                                        _wait.other = (_wait.other || 0) + 1;
+                                        _procStart('otherwait', `${mm[1]} > Waiting for Response`);
+                                    } else if ((mm = /^API Call #\d+ > Received > (.+?) \(model /.exec(m))) {
+                                        addActivity('translation', `${fl}OpenRouter > Received > ${mm[1]}`, 'Success');
+                                        _wait.other = Math.max(0, (_wait.other || 1) - 1);
+                                        if (!_wait.other) _procDone('otherwait', `${mm[1]} > Response received`);
+                                    } else if ((mm = /^Line wrap check: (\d+) pair\(s\) of lines/.exec(m))) {
+                                        _procStart('wrapcheck', `Line Wrap Check > Checking ${mm[1]} pair(s) of lines (wrapped text or separate items)`);
+                                    } else if ((mm = /^Line wrap check: (\d+) pair\(s\) are separate items, the other (\d+)/.exec(m))) {
+                                        _procDone('wrapcheck', `Line Wrap Check > ${mm[1]} separate item(s), ${mm[2]} wrapped line(s)`);
+                                    } else if (/^Detecting the layout again with the line wrap/.test(m)) {
+                                        addActivity('translation', `${fl}Layout Detection > Running again with the line wrap decisions`, 'Info');
+                                    } else if ((mm = /^Final agent quality review on (\d+) /.exec(m))) {
+                                        _procStart('review', `Agent Review > Quality review of ${mm[1]} translated group(s)`);
+                                    } else if ((mm = /^Final agent quality review: (.+)$/.exec(m))) {
+                                        _procDone('review', `Agent Review > Quality review > ${mm[1].replace(/\.$/, '')}`);
                                     } else if (/^Final agent skipped/.test(m)) {
-                                        _flushTranslation();
                                         addActivity('translation', `${fl}Agent Review > No pending groups`, 'Success');
+                                    } else if ((mm = /^Final agent on (\d+) pending/.exec(m))) {
+                                        addActivity('translation', `${fl}Agent Review > ${mm[1]} pending group(s) sent to the final agent`, 'Info');
                                     } else if (/^Writing translated PDF/.test(m)) {
-                                        _flushTranslation();
+                                        _procDone('trwait', `Translation > Received: Page ${_pgList(Array.from(_trRecv))}`);
                                         _writingStarted = true;
+                                        _procStart('write', 'Translated PDF > Writing every page');
                                         return;
                                     } else if (_writingStarted && !_writeLogged && /^Page \d+: \d+ original line/.test(m)) {
                                         _writeLogged = true;
-                                        addActivity('translation', `${fl}Translated PDF written > ${_scanTotal ? _scanTotal + ' pages' : 'all pages'}`, 'Success');
+                                        _procDone('write', `Translated PDF written > ${_scanTotal ? _scanTotal + ' pages' : 'all pages'}`);
                                     } else {
                                         return;   // routine chatter - not logged
                                     }
@@ -2997,6 +3086,7 @@
                                     targetLang: targetLanguage,
                                     onProgress: onEngineProgress
                                 }, onLog);
+                                _procCloseAll('Success');
                                 file.scanResult = '100';
                                 offlineBlob = pdfjsResult.blob;
 
@@ -3020,6 +3110,7 @@
                                 // Searchable PDF made by the OCR step (scanned uploads only).
                                 if (pdfjsResult.searchableBlob) {
                                     _addTranslationExtraFile('Searchable PDF', pdfjsResult.searchableBlob, baseName + ' Searchable.pdf');
+                                    addActivity('translation', `${fl}Searchable PDF > ${baseName} Searchable.pdf > available to download`, 'Success');
                                 }
                                 refreshServicePage('translation');
                                 // Every OpenRouter call this file made
@@ -3052,6 +3143,7 @@
                                 if (processState.stopped) return;
                                 // ERROR LINE: rehti hai (hatti nahi), aur File Processing
                                 // ki alag failed line bhi.
+                                if (typeof window.__lexoraProcCloseAll === 'function') window.__lexoraProcCloseAll('Failed');
                                 addActivity('translation', `${fl}Error > ${offErr.message}`, 'Failed');
                                 // Full-file billing: the file didn't finish, so
                                 // nothing is charged at all - not even for the

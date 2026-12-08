@@ -185,6 +185,49 @@
     return resp;
   }
 
+  // ---- line wrap check ----
+  // Two lines of text that sit one under the other at the same left edge may be one wrapped sentence / label ("Water Annual" + "Amount:")
+  // or two separate items ("Start date: 1 Nov 2013" + "End date: 31 Oct 2018"): the geometry is the same, only the meaning tells.
+  // While the boxes are built, every such pair whose upper line stops well short of the margin is collected (_wrapCandidates); one model call
+  // then judges them and the pairs it calls "separate" are not chained into one box when the layout is detected again.
+  let _wrapCandidates = [];
+  let _wrapDecisions = null;   // Map key -> 'separate'
+  const _wrapClean = function (t) { return String(t || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(); };
+  async function decideLineWraps(model, cands) {
+    const out = new Map();
+    const seen = new Set();
+    const list = [];
+    cands.forEach(function (c) { if (!seen.has(c.key)) { seen.add(c.key); list.push(c); } });
+    if (!list.length) return out;
+    const used = list.slice(0, 240);
+    log('Line wrap check: ' + used.length + ' pair(s) of lines (one under the other) could be one wrapped sentence or two separate items.');
+    const BATCH = 60;
+    for (let i = 0; i < used.length; i += BATCH) {
+      const part = used.slice(i, i + BATCH);
+      const pairs = part.map(function (c, k) { return { id: k + 1, line_a: c.a, line_b: c.b, room_left_after_a_pct: c.roomPct }; });
+      const prompt = 'Below are pairs of text lines read from a page (any language, OCR errors possible). In each pair line_b sits directly under line_a at the same left edge. ' +
+        'room_left_after_a_pct is how much of the width was still free after line_a (a line that was only wrapped usually has little free room; a line that stops early often ends its item).\n' +
+        'For each pair decide by MEANING:\n' +
+        '- "continues": line_b is the rest of the same sentence, phrase, name, address or label as line_a (line_a was cut only because the line was full), e.g. "Water Annual" / "Amount:", "Annual Rent for General" / "Services:", a sentence that is not finished at the end of line_a.\n' +
+        '- "separate": line_b is a different item: its own field or label with its own value (two dates, two names, two ids), a heading, a list item, or the start of a new sentence after line_a was complete.\n' +
+        'If you are not sure answer "continues". Return ONLY JSON: {"results":[{"id":1,"decision":"continues"},{"id":2,"decision":"separate"}]}\n\nPAIRS:\n' + JSON.stringify(pairs);
+      try {
+        const data = await v14ProxyJson({ model: model, temperature: 0, max_tokens: Math.min(8000, 400 + part.length * 40), messages: [{ role: 'user', content: prompt }] },
+          'Line wrap check ' + (Math.floor(i / BATCH) + 1) + '/' + Math.ceil(used.length / BATCH) + ' (' + part.length + ' pair(s))');
+        const raw = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+        const parsed = JSON.parse(v14CleanJsonResponse(raw || '{}'));
+        (parsed.results || []).forEach(function (r) {
+          const c = part[(r && r.id) - 1];
+          if (c && r.decision === 'separate') out.set(c.key, 'separate');
+        });
+      } catch (e) {
+        log('Line wrap check: batch ' + (Math.floor(i / BATCH) + 1) + ' skipped (' + (e && e.message || e) + ') - those lines stay as detected.', 'warn');
+      }
+    }
+    log('Line wrap check: ' + out.size + ' pair(s) are separate items, the other ' + (used.length - out.size) + ' are wrapped text.');
+    return out;
+  }
+
   // ---- proxy calls (OpenRouter direct nahi — server key lagata hai) ----
   // label (optional): what this call is for, shown in the per-call
   // "API Call #N > Sent / Received" Activity Log lines.
@@ -3280,9 +3323,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
       while (end > 0 && /\s/.test(chars[end - 1].ch)) end--;
       return chars.slice(0, end);
     }
-    function pushLine() { lines.push(trimTrailingSpace(current)); current = []; currentWidth = 0; }
+    function pushLine(hard) { const ln = trimTrailingSpace(current); if (hard) ln.hardEnd = true; lines.push(ln); current = []; currentWidth = 0; }
     for (const tok of tokens) {
-      if (tok.type === 'break') { pushLine(); continue; }
+      if (tok.type === 'break') { pushLine(true); continue; }
       const tokWidth = widthOf(tok.chars);
       if (tok.type === 'space') {
         if (currentWidth + tokWidth <= maxWidth) { current = current.concat(tok.chars); currentWidth += tokWidth; }
@@ -3308,10 +3351,10 @@ Return ONLY this JSON shape, nothing else, no commentary:
       while (end > 0 && /\s/.test(chars[end - 1].ch)) end--;
       return chars.slice(0, end);
     }
-    function pushLine() { lines.push(trimTrailingSpace(current)); current = []; currentWidth = 0; }
+    function pushLine(hard) { const ln = trimTrailingSpace(current); if (hard) ln.hardEnd = true; lines.push(ln); current = []; currentWidth = 0; }
     for (const tok of tokens) {
       const maxWidth = widthForLineFn(lines.length);
-      if (tok.type === 'break') { pushLine(); continue; }
+      if (tok.type === 'break') { pushLine(true); continue; }
       const tokWidth = widthOf(tok.chars);
       if (tok.type === 'space') {
         if (currentWidth + tokWidth <= maxWidth) { current = current.concat(tok.chars); currentWidth += tokWidth; }
@@ -3674,6 +3717,17 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (gap < bestGap) { best = p; bestGap = gap; bestSmall = smallTail; }
         });
         if (best && !hasPrev.has(q)) {
+          // a pair whose upper line stops well short of the margin may be two separate items: ask the line wrap check (see decideLineWraps)
+          const _rb = region.region_box;
+          if (_rb && _rb.w > 0) {
+            const _rtl = (best.direction || 'ltr') === 'rtl';
+            const _free = _rtl ? (best.naturalLeft - _rb.left) : ((_rb.left + _rb.w) - best.naturalRight);
+            if (_free > 0.12 * _rb.w) {
+              const _key = String(region.region_id || '') + '|' + _wrapClean(best.text) + '|' + _wrapClean(q.text);
+              if (_wrapDecisions && _wrapDecisions.get(_key) === 'separate') return;
+              if (!_wrapDecisions) _wrapCandidates.push({ key: _key, a: _wrapClean(best.text), b: _wrapClean(q.text), roomPct: Math.round(100 * _free / _rb.w) });
+            }
+          }
           nextOf.set(best, q); hasPrev.add(q);
           // its stroke was measured against a wrongly small font size, so a 'bold' read from it is not trustworthy
           if (bestSmall && !best.bold) { q.markupText = q.text; q.bold = false; }
@@ -5603,7 +5657,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
       'R22. LEGAL FORCE FLAG (only for legal text): if, in ' + targetLanguage + ', you could NOT keep the exact legal force of the source in an entry — an obligation, a permission, a prohibition, an exception, a condition, a reservation, or a "must be in writing" requirement was weakened, strengthened, merged or lost because the language has no equivalent or the sentence had to be restructured — add to that entry "legal_force_issue": "<one short sentence saying what>". If every one of these was kept exactly, do NOT add the field at all.',
       'R23. WORDING (meaning never changes): translate EVERY word of an entry into ' + targetLanguage + ' — also titles and honorifics (Madame / Monsieur / Mr / Mrs …), connecting words on a line of their own ("ET", "AND", "le", "on"), and descriptive words inside addresses (district, quarter, street, commune …). Only proper names (people, companies, streets, places, brands), codes, numbers and identifiers stay as written. For every term use the standard wording that is used in the country of ' + targetLanguage + ' for this kind of document (for example, a lease in US English: landlord / tenant / security deposit; in British English: landlord / tenant / deposit), and use ONE wording per source term in the whole document — never alternate between synonyms (for example lessor / landlord, lessee / tenant, guarantee / deposit). Never add, drop, soften or strengthen any meaning to make the wording sound better.',
       'R25. SCANNED (OCR) TEXT: an entry may come from the OCR of a scan and contain misread letters, digits or words. Repair a misread word only when the words around it make the intended word certain; never invent a name, number or word, and keep an unreadable piece as written. Two different roles side by side in the source (Lessor and Lessee, Landlord and Tenant, Seller and Buyer) stay two different roles in the translation - never write the same role twice ("the Tenant and the Tenant"). A number written in words AND in digits must agree: when they differ only because the OCR read the currency sign as an extra digit ("57 000 000" for "$7 000 000"), write the amount the words state, with its currency sign; in any other case translate both as written and change neither. Keep a qualifier attached to its noun ("semi-basement", "sub-lease", "half-year") - never drop it.',
-      'R26. SCANNED TEXT - REPAIR FROM THE REST OF THE REQUEST: when a name, company name, abbreviation, ID number, address, date or clause number is misread in one entry but the same item is written clearly in another entry of this request (for example "645 Secure Solutions" where another entry has "G4S Secure Solutions", "Ga. Ltda." beside "Cia. Ltda.", "S.A." read as "5 A", "Calle 80 8 47" beside "Calle 80 #47"), write the clear version. A year or number split by a space inside one number ("2 003", "7 451 399") is written as one number in the way the language writes it ("2003", "7,451,399" or "7.451.399" as the source style shows). A clause number read as "2 1)" or "5 2)" right after "2)" or "5)" is the sub-number "2.1)" / "5.2)". Do this only when the clear form is visible in this request; otherwise keep what is written.',
+      'R26. SCANNED TEXT - REPAIR FROM THE REST OF THE REQUEST: when a name, company name, abbreviation, ID number, address, date or clause number is misread in one entry but the same item is written clearly in another entry of this request (for example "645 Secure Solutions" where another entry has "G4S Secure Solutions", "Ga. Ltda." beside "Cia. Ltda.", "S.A." read as "5 A", "Calle 80 8 47" beside "Calle 80 #47"), write the clear version. A year or number split by a space inside one number ("2 003", "7 451 399") is written as one number in the way the language writes it ("2003", "7,451,399" or "7.451.399" as the source style shows). A clause number read as "2 1)" or "5 2)" right after "2)" or "5)" is the sub-number "2.1)" / "5.2)". Do this only when the clear form is visible in this request; otherwise keep what is written. The sign "#" (number) is often read as "4", "8", "H" or "tt": a single such character standing between a word and a number where a number sign belongs (a contract / agreement number "AGREEMENT 4 874", an address "Calle 80 8 47" or "Calle 80 4 47 - 05", "No." / "N°" style) is written "#" ("AGREEMENT # 874", "Calle 80 # 47 - 05"), as the same text is written with "#" elsewhere or as such an address / number is normally written.',
+      'R28. CASE AND FULL STOPS: keep the letter case of the source. A word, heading, party name or clause ordinal written in CAPITAL letters in the source ("PRIMERA", "EL ARRENDADOR", "CONTRATO DE ...") is written in capital letters in the translation ("FIRST", "THE LANDLORD", "... AGREEMENT"); a word written in ordinary case stays in ordinary case, with a capital only at the start of a sentence and for proper names; never turn a sentence into all capitals or all capitals into a sentence. Where a sentence is complete in the source it ends with a full stop in the translation, also when the OCR lost the full stop; a heading, label, name, address line, figure or an entry that goes on in the next entry gets no full stop of its own.',
       'R27. SCANNED TEXT - STRAY PIECES: lines of a scanned paragraph are sometimes joined in a wrong order or a few words are copied twice. Keep every real word, in the source order, but when a short piece (up to 4 words) is only a stray copy of words that stand right next to it, or a role / party word that makes no sentence ("THE LANDLORD to a third party who LANDLORD", "5.3) In the event of THE LANDLORD, in THE TENANT"), write the sentence once the way the surrounding words make certain, and never write the same defined term twice in a row.',
       ...dateAndDuplicateRuleLines(targetLanguage),
       'R16. Do NOT repeat the source text in your output — we already have it. Return only id, status, groupstatus and translated_text per entry (plus legal_force_issue only when R22 applies), nothing else.',
@@ -6263,6 +6318,54 @@ The translated document must preserve the legal/practical meaning, effect, struc
         log('Final agent could not complete (' + agentErr.message + ') - pending groups kept as they are.', 'warn');
       }
     }
+
+    // ---- Quality review: the final agent reads EVERY translated group once more, against the source ----
+    // The pending-groups call above only catches what is missing / untranslated. This pass checks the quality of the rest: the wording
+    // against the terminology glossary and the translation rules, the translation itself (meaning, grammar), upper / lower case and full
+    // stops, OCR slips, stray pieces. A correction is taken only when numbers and formatting tags stay exactly as they were.
+    await (async function qualityReview() {
+      const cand = units.filter(function (u) {
+        if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return false;
+        const t = String(textByUnit.get(u.region_id) || '').replace(/<[^>]*>/g, '').trim();
+        return t.length >= 25;
+      });
+      if (!cand.length) { onLog('Final agent quality review skipped - no translated group long enough to review.'); return; }
+      onLog('Final agent quality review on ' + cand.length + ' translated group(s).');
+      const rules = finalAgentRulesBlock(targetLanguage, targetCountry, domainInfo) + (learnedRulesBlock || '') +
+        (useGlossary ? '\n\n@@G:lease:' + String(targetLanguage || '').replace(/[@\r\n]/g, ' ').slice(0, 60) + '@@' : '') +
+        '\n\nQUALITY REVIEW - for EVERY entry compare the source with the current translation and correct it ONLY where one of these is wrong: ' +
+        '(1) meaning: a word, sentence, condition or exception that is missing, added, or changed; ' +
+        '(2) terminology: a term that does not follow the terminology glossary / required wording above, or the same term written in different ways in different entries (the same defined party name, e.g. THE LANDLORD / THE TENANT, is always written the same way); ' +
+        '(3) grammar and fluency of the ' + targetLanguage + ' text; ' +
+        '(4) upper / lower case: a word written in capitals in the source (a heading, a party name, a clause ordinal such as PRIMERA / SEGUNDA) is in capitals in the translation, ordinary words keep ordinary case and every sentence starts with a capital; ' +
+        '(5) full stops: a sentence that ends in the source ends with a full stop in the translation (also when the OCR lost the full stop); do NOT add a full stop to a heading, a label, a name or a line of figures; ' +
+        '(6) OCR slips that are certain from the rest of the text (a name, an ID, a clause number such as "2 1)" for "2.1)", "#" read as a digit); ' +
+        '(7) a stray piece or a duplicated word / party name that makes no sentence. ' +
+        'Do not re-phrase text that is already correct, do not change numbers, dates or amounts, keep the <b> <i> <u> tags exactly where they are. Return an entry ONLY when you change it.';
+      let fixed = 0, refused = 0;
+      for (let at = 0; at < cand.length; at += 25) {
+        const part = cand.slice(at, at + 25);
+        try {
+          const reviewed = await v14ReviewTranslation(model,
+            part.map(function (u) { return { id: u.region_id, text: u.blue_boxes[0].markupText || u.blue_boxes[0].text }; }),
+            part.map(function (u) { return { id: u.region_id, translated_text: textByUnit.get(u.region_id) }; }),
+            targetLanguage, targetCountry, domainInfo, { extraRulesBlock: rules, collect: {}, label: 'Quality review (' + part.length + ' group(s))' });
+          const byId = new Map(); (reviewed || []).forEach(function (t) { if (t && t.id) byId.set(t.id, t.translated_text); });
+          part.forEach(function (u) {
+            const id = u.region_id, old = textByUnit.get(id), nw = byId.get(id);
+            if (typeof nw !== 'string' || !nw.trim() || nw === old) return;
+            if (digitSignature(nw) !== digitSignature(old) || tagSignature(nw) !== tagSignature(old) || nw.length > 1.5 * old.length + 20 || nw.length < 0.6 * old.length - 10) {
+              refused++; return;
+            }
+            textByUnit.set(id, nw); fixed++;
+          });
+        } catch (e) {
+          if (_abort && _abort.signal && _abort.signal.aborted) throw e;
+          onLog('Final agent quality review could not complete a batch (' + e.message + ') - those groups are kept as they are.', 'warn');
+        }
+      }
+      onLog('Final agent quality review: ' + fixed + ' group(s) corrected' + (refused ? ', ' + refused + ' correction(s) not taken (numbers / tags / length changed)' : '') + '.');
+    })();
 
     // ---- Meaning check (local test, then the reviewer ONLY on the groups at risk) ----
     await (async function semanticPass() {
@@ -7414,6 +7517,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
   // Reads the given pages with Azure. The free resource (if the server has one) takes them two pages at a time - that is all
   // its tier gives per file; when it refuses (monthly pages used up, too many calls, not set up) the rest goes in ONE file to the
   // paid resource. Every page that comes back is handed to onPages at once, so a failure later does not lose the earlier pages.
+  const _azurePages = { free: 0, paid: 0 };   // pages Azure read in this run: on the free resource / on the paid one
   async function azureReadPages(buf, pagesList, cfg, onPages) {
     const FREE_CHUNK = 2;
     let remaining = pagesList.slice();
@@ -7423,6 +7527,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       const chunk = freeOn ? remaining.slice(0, FREE_CHUNK) : remaining.slice();
       const tier = freeOn ? 'free' : 'paid';
       log('Sending page(s) ' + pagesParam(chunk) + ' to Azure (' + (tier === 'free' ? 'free tier, 2 pages at a time' : 'paid tier, one file') + ')...');
+      log('Azure OCR > Sent > ' + tier + ' > pages ' + pagesParam(chunk));
       const mini = await miniPdf(buf, chunk);
       let result;
       try {
@@ -7443,6 +7548,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
         pg.pageNumber = orig; got.push(pg);
       });
       onPages(got);
+      _azurePages[tier] += got.length;
+      log('Azure OCR > Received > ' + tier + ' > pages ' + pagesParam(got.map(function (g) { return g.pageNumber; })));
       remaining = remaining.filter(function (n) { return chunk.indexOf(n) < 0; });   // a page Azure left out of its answer is not asked again: Tesseract takes it
       if (tier === 'paid') break;   // the paid call carried every remaining page: whatever it did not return goes to Tesseract
     }
@@ -7512,6 +7619,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     const out = await buildSearchablePdf(buf, { pages: ocrPages });
     let textBlob = null;
     if (cfg.textOnlyCopy) textBlob = (await buildSearchablePdf(buf, { pages: ocrPages }, { textOnly: true })).blob;
+    if (_azurePages.free + _azurePages.paid > 0) log('Azure OCR > Pages read: ' + _azurePages.free + ' on the free tier, ' + _azurePages.paid + ' on the paid tier (billed).');
     log('Searchable PDF ready: ' + out.words + ' word(s) added. Engines: ' + Object.keys(engines).map(function (k) { return 'p' + k + '=' + engines[k]; }).join(', '));
     return { blob: out.blob, textBlob: textBlob, pagesOcred: sc.scanned, numPages: sc.numPages, words: out.words, engines: engines };
   }
@@ -7660,13 +7768,17 @@ The translated document must preserve the legal/practical meaning, effect, struc
       if (drop.size - stampCount - noiseCount > 0) log((drop.size - stampCount - noiseCount) + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
       if (stampCount) log(stampCount + ' stamp / seal text region(s) (coloured ink, smaller than the typed text) are left exactly as they are - not translated.');
     })();
-    // The With_Box file shows what is really used: when marks were left out above, draw it again without their boxes.
-    if (droppedKeys.size) {
+    log('Layout detected: ' + pageNumbers.length + ' page(s), ' + pageNumbers.reduce(function (n, pn) { return n + pageData.get(pn).pageRegions.reduce(function (m, r) { return m + (r.blue_boxes || []).length; }, 0); }, 0) + ' text box(es).');
+    // The With_Box file shows what is really used: when marks were left out above, it is drawn again without their boxes. That second drawing
+    // takes as long as the detection itself, so it is done AFTER the translation (see translateDocument), not before it.
+    const redrawWithBox = async function () {
+      if (!droppedKeys.size) return withBoxBlob;
       try {
         const base2 = await buildBasePdf(buf, { downloadBase: false, boxMode: 'with', skipIds: droppedKeys });
         withBoxBlob = new Blob([await base2.pdfDoc.save()], { type: 'application/pdf' });
       } catch (e) { log('With_Box redraw skipped: ' + (e && e.message)); }
-    }
+      return withBoxBlob;
+    };
     const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
     const pages = [];
     for (const pageNum of pageNumbers) {
@@ -7701,7 +7813,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         ' complex path(s), ' + annots.length + ' annotation(s), ' + red.length + ' rect/table-cell region(s), ' + green.length +
         ' text region(s), ' + (rotReg.length ? rotReg.length + ' rotated text line(s) (' + rotReg.map(function (r) { return r.rot.angle + ' deg'; }).join(', ') + '), ' : '') + textBoxes + ' text line(s).');
     }
-    return { pageData: pageData, pageNumbers: pageNumbers, fontForChar: base.fontForChar, withBoxBlob: withBoxBlob, pages: pages };
+    return { pageData: pageData, pageNumbers: pageNumbers, fontForChar: base.fontForChar, withBoxBlob: withBoxBlob, redrawWithBox: redrawWithBox, pages: pages };
   }
 
   // ---------------- STEP 3: translate (project's agent flow) + write translated PDF ----------------
@@ -7880,10 +7992,19 @@ The translated document must preserve the legal/practical meaning, effect, struc
       else if (p.align === 'center') x0 = p.x + (p.w - width) / 2;
       else {
         x0 = p.x + ind + firstOff;
-        if (p.align === 'both' && li < lines.length - 1) {
+        // A justified line is stretched to both margins only when the sentence goes on in the next line of the SAME paragraph. The last line of
+        // a paragraph (a hard line break follows, or the next line opens a list item) stays as it is; the very last line of the text is
+        // stretched only when it stops in the middle of a sentence (the paragraph goes on in the next box / page).
+        const nextLine = lines[li + 1];
+        const nextOpensItem = !!nextLine && /^\s*(?:\(?\d{1,3}(?:\.\d{1,3})*[.)\-\u2013]|\(?[A-Za-z][.)])(?:\s|$)/.test(nextLine.map(function (rc) { return rc.ch; }).join(''));
+        const endsSentence = /[.!?;:\u2026\u3002\u061F]["'\u201D\u2019)\]]*\s*$/.test(lineChars.map(function (rc) { return rc.ch; }).join(''));
+        const hardEnd = lineChars.hardEnd === true;
+        const lastLine = li === lines.length - 1;
+        const stretch = lastLine ? (lines.length >= 2 && !endsSentence) : (!hardEnd && !(nextOpensItem && endsSentence));
+        if (p.align === 'both' && stretch) {
           const spaces = lineChars.filter(function (rc) { return rc.ch === ' '; }).length;
           const extra = (p.w - ind - firstOff) - width;
-          if (spaces > 0 && extra > 0 && (!runWise || extra / spaces <= fs)) gap = extra / spaces;
+          if (spaces > 0 && extra > 0 && (!runWise || extra / spaces <= fs) && (!lastLine || extra / spaces <= 2.5 * fs)) gap = extra / spaces;
           else if (isRtl) x0 = p.x + p.w - width;
         } else if (p.align === 'both' && isRtl) {
           x0 = p.x + p.w - width;   // last line of a justified right-to-left paragraph stands at the right edge
@@ -8237,6 +8358,22 @@ The translated document must preserve the legal/practical meaning, effect, struc
   }
 
   // One call for the whole job: straighten turned pages -> OCR the scanned pages -> detect -> translate -> write the PDF.
+  // detectContent, then the line wrap check on the ambiguous line pairs; when it finds separate items the layout is detected once more
+  async function detectContentWithWraps(buf, model) {
+    _wrapCandidates = []; _wrapDecisions = null;
+    let detection = await detectContent(buf.slice(0));
+    if (_wrapCandidates.length) {
+      const decided = await decideLineWraps(model, _wrapCandidates);
+      if (decided.size) {
+        _wrapDecisions = decided;
+        log('Detecting the layout again with the line wrap decisions...');
+        detection = await detectContent(buf.slice(0));
+      }
+    }
+    _wrapDecisions = null; _wrapCandidates = [];
+    return detection;
+  }
+
   async function translateDocument(file, opts, onLog) {
     opts = opts || {};
     _progressCb = (typeof opts.onProgress === 'function') ? opts.onProgress : null;
@@ -8245,6 +8382,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     if (typeof PDFLib === 'undefined') throw new Error('pdf-lib failed to load');
     _newAbort();
     resetApiCalls();
+    _azurePages.free = 0; _azurePages.paid = 0;
     const targetLang = opts.targetLang || 'English';
     const keepOriginal = !targetLang || String(targetLang).toLowerCase() === 'original';
     const model = opts.model || (window.COMPANY_INFO && window.COMPANY_INFO.textExtractionModel) || '';   // empty: server default
@@ -8254,17 +8392,23 @@ The translated document must preserve the legal/practical meaning, effect, struc
       const turned = await normalizePageRotation(work.slice(0));
       if (turned) { work = turned; log('Turned page(s) were set upright first (page rotation / sideways text baked into the page).'); }
     } catch (x) { log('Could not straighten rotated pages: ' + (x && x.message || x), 'warn'); }
+    log('Checking the pages (text layer, rotation)...');
     const sc = await findScannedPages(work);
     let searchableBlob = null;   // the OCR result (only when the file had scanned pages)
+    if (!sc.scanned.length) {
+      log('Pages: ' + sc.numPages + ' total, ' + sc.numPages + ' digital (no OCR), 0 scanned (-).');
+      log('Azure OCR > not used: every page already has a text layer.');
+    }
     if (sc.scanned.length) {
       log(sc.scanned.length + ' of ' + sc.numPages + ' page(s) are scanned (no text layer) - reading them with OCR first...');
       const r = await ocrSearchablePdf(work.slice(0), { azure: true, detectLanguages: true, model: model, tessLangs: 'eng', threshold: 70 });
       if (r.blob) { searchableBlob = r.blob; work = await r.blob.arrayBuffer(); }
     }
     if (keepOriginal) return { blob: new Blob([work], { type: 'application/pdf' }), combinedResponse: null, withBoxPdfBlob: null, searchableBlob: searchableBlob, detectionReport: null, usage: getApiCalls() };
-    const detection = await detectContent(work.slice(0));
+    const detection = await detectContentWithWraps(work.slice(0), model);
     const r = await translateToPdf(work.slice(0), detection, { model: model, targetLang: targetLang });
-    return { blob: r.blob, combinedResponse: r.combinedResponse, withBoxPdfBlob: detection.withBoxBlob, searchableBlob: searchableBlob, detectionReport: detection.pages, usage: r.usage };
+    const withBoxFinal = detection.redrawWithBox ? await detection.redrawWithBox() : detection.withBoxBlob;
+    return { blob: r.blob, combinedResponse: r.combinedResponse, withBoxPdfBlob: withBoxFinal, searchableBlob: searchableBlob, detectionReport: detection.pages, usage: r.usage };
   }
 
   // OCR service entry point: scanned pages -> Azure (server) -> Tesseract for the pages Azure did not give.
@@ -8301,7 +8445,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     resetPipelineApiCounters: resetApiCalls,
     getPipelineApiCounters: getApiCalls,
     // lower-level steps (used by the tests)
-    _steps: { normalizePageRotation: normalizePageRotation, findScannedPages: findScannedPages, ocrSearchablePdf: ocrSearchablePdf, detectContent: detectContent, translateToPdf: translateToPdf, setLogHandler: setLogHandler, setBackupModel: setBackupModel, setRetryDelays: setRetryDelays, newAbort: _newAbort }
+    _steps: { normalizePageRotation: normalizePageRotation, findScannedPages: findScannedPages, ocrSearchablePdf: ocrSearchablePdf, detectContent: detectContent, detectContentWithWraps: detectContentWithWraps, translateToPdf: translateToPdf, setLogHandler: setLogHandler, setBackupModel: setBackupModel, setRetryDelays: setRetryDelays, newAbort: _newAbort }
   };
   /*@END*/
 
