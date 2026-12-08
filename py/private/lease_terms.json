@@ -10,6 +10,9 @@
     "fr": [
      "bailleur*",
      "bailleresse*"
+    ],
+    "es": [
+     "arrendador*"
     ]
    }
   },
@@ -23,6 +26,10 @@
      "preneur*",
      "preneuse*",
      "preneur a bail"
+    ],
+    "es": [
+     "arrendatario*",
+     "inquilino*"
     ]
    }
   },
@@ -46,6 +53,10 @@
      "sous-location*",
      "sous-louer",
      "sous-loue*"
+    ],
+    "es": [
+     "subarrend*",
+     "subarriendo*"
     ]
    }
   },
@@ -98,6 +109,10 @@
      "garanties locatives",
      "depot de garantie",
      "depot de securite"
+    ],
+    "es": [
+     "deposito en garantia",
+     "deposito de garantia"
     ]
    }
   },
@@ -140,6 +155,10 @@
    "src": {
     "fr": [
      "loyer*"
+    ],
+    "es": [
+     "canon de arrendamiento",
+     "canon*"
     ]
    }
   },
@@ -151,6 +170,10 @@
     "fr": [
      "charges locatives",
      "provisions pour charges"
+    ],
+    "es": [
+     "cuotas de administracion",
+     "gastos de administracion"
     ]
    }
   },
@@ -236,6 +259,11 @@
      "reconduction tacite",
      "reconduit tacitement",
      "renouvellement tacite"
+    ],
+    "es": [
+     "reconduccion tacita",
+     "renovacion tacita",
+     "prorroga tacita"
     ]
    }
   },
@@ -314,6 +342,10 @@
     "fr": [
      "usure normale",
      "vetuste"
+    ],
+    "es": [
+     "desgaste normal",
+     "deterioro normal"
     ]
    }
   },
@@ -463,6 +495,108 @@
    "src": {
     "fr": [
      "quartier"
+    ],
+    "es": [
+     "barrio"
+    ]
+   }
+  },
+  {
+   "id": "TAX_ID",
+   "en": "Tax Identification Number (TIN)",
+   "n": "Colombian NIT (and similar company tax numbers): write 'Tax Identification Number (TIN)' followed by the number, with the number's digits and separators exactly as written.",
+   "src": {
+    "es": [
+     "nit"
+    ]
+   }
+  },
+  {
+   "id": "THIRD_NOTARY",
+   "en": "Third Notary",
+   "n": "An ordinal notary office: 'Notario Tercero' = 'Third Notary', 'Notaria Quinta' = 'Fifth Notary Office' - ordinal BEFORE the noun, never 'Notary Third'.",
+   "src": {
+    "es": [
+     "notario tercero",
+     "notaria tercera",
+     "notario quinto",
+     "notaria quinta"
+    ]
+   }
+  },
+  {
+   "id": "RIGHT_INDEX",
+   "en": "Right index finger",
+   "n": "Label next to a fingerprint box.",
+   "src": {
+    "es": [
+     "indice derecho",
+     "huella indice derecho"
+    ]
+   }
+  },
+  {
+   "id": "LEGAL_CURRENCY",
+   "en": "legal currency",
+   "n": "'M/L' or 'M.L.' after an amount in pesos = 'legal currency'.",
+   "src": {
+    "es": [
+     "moneda legal",
+     "m/l"
+    ]
+   }
+  },
+  {
+   "id": "PUBLIC_UTILITIES",
+   "en": "public utility services",
+   "n": "'servicios publicos domiciliarios' = 'public utility services' (not 'domiciliary' or 'home').",
+   "src": {
+    "es": [
+     "servicios publicos domiciliarios",
+     "servicios publicos"
+    ]
+   }
+  },
+  {
+   "id": "KEY_MONEY",
+   "en": "key money",
+   "n": "'prima' / 'prima de local' / 'derecho de llave' paid for a commercial lease = 'key money'. Always translate it into English words.",
+   "src": {
+    "es": [
+     "prima de local",
+     "derecho de llave"
+    ]
+   }
+  },
+  {
+   "id": "CLEARANCE_CERT",
+   "en": "clearance certificates",
+   "n": "'paz y salvo' = clearance certificate (a document proving there is no debt). Translate it; do not keep the Spanish term as the only wording.",
+   "src": {
+    "es": [
+     "paz y salvo*",
+     "paz y salvos"
+    ]
+   }
+  },
+  {
+   "id": "AFFIDAVIT",
+   "en": "out-of-court declaration",
+   "n": "'declaracion extraproceso' = 'out-of-court declaration'.",
+   "src": {
+    "es": [
+     "declaracion extraproceso",
+     "declaracion extrajuicio"
+    ]
+   }
+  },
+  {
+   "id": "FEES_NOTARY",
+   "en": "Fees",
+   "n": "On a notarial act 'derechos' (next to an amount) = 'Fees'; 'IVA' = 'VAT'.",
+   "src": {
+    "es": [
+     "derechos notariales"
     ]
    }
   }

@@ -1612,12 +1612,18 @@ Return ONLY this JSON shape, nothing else, no commentary:
       // The project lets a BIG item pull in everything within half of ITS size above/below it
       // (a huge title swallowed the small banner text next to it). When the sizes differ 2x or
       // more, the tolerance is taken from the SMALLER size instead. Similar sizes: unchanged.
+      // Words of one line share a BASELINE, not a top edge: on a scanned page (OCR words) a word drawn in a smaller size (OCR gives
+      // capitals and short words a smaller size than the lowercase words next to them) has its top edge lower than its neighbours
+      // although it stands on the same line. OCR lines are therefore matched on the baseline (top + size); real text keeps the top edge.
+      const itemBase = item.yTop + item.fontSize;
       let line = lines.find(function(ln) {
         const lo = Math.min(item.fontSize, ln.minFs), hi = Math.max(item.fontSize, ln.maxFs);
         const tol = (hi / lo >= 2) ? Math.max(3, lo * 0.5) : Math.max(3, item.fontSize * 0.5);
+        if (item.pic && ln.allPic) return Math.abs(ln.base - itemBase) <= tol;
         return Math.abs(ln.yTop - item.yTop) <= tol;
       });
-      if (!line) { line = { yTop: item.yTop, items: [], minFs: item.fontSize, maxFs: item.fontSize }; lines.push(line); }
+      if (!line) { line = { yTop: item.yTop, base: itemBase, allPic: !!item.pic, items: [], minFs: item.fontSize, maxFs: item.fontSize }; lines.push(line); }
+      if (!item.pic) line.allPic = false;
       line.items.push(item);
       line.minFs = Math.min(line.minFs, item.fontSize);
       line.maxFs = Math.max(line.maxFs, item.fontSize);
@@ -2500,7 +2506,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
             });
           });
           const roomPt = (nextTop - 0.4 * Math.max.apply(null, boxes.map(function (b) { return b.fontSize || 10; }))) * pd.sy - yTopPt;   // leave a little air above the next text
-          if (roomPt > hPt) hPt = Math.min(roomPt, 1.6 * hPt + 4);
+          // with no text below, the room ends at the foot of the page (a 6 % margin kept) - never past it
+          const pageFloorPt = pd.ph > 0 ? pd.ph * 0.94 - yTopPt : Infinity;
+          if (roomPt > hPt) hPt = Math.max(hPt, Math.min(roomPt, 1.6 * hPt + 4, pageFloorPt));
         }
         const styledSpans = buildStyledSpansFromMarkup(text, fmt);
         // A single word / e-mail address / number (no whitespace) that is
@@ -3548,7 +3556,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       const labelBoxes = new Set(Array.from(labelOf.values()));
       const order = list.filter(function (b) { return !labelBoxes.has(b); }).sort(function (a, b) { return a.yTop - b.yTop; });
       // Picture pages: lines of one paragraph sit at the page's usual line pitch; a clearly bigger gap above a line is a paragraph / heading break
-      let usualGap = null;
+      let usualGap = null, usualPitch = null;
       let wideColumn = false;
       if (order.length >= 8) {   // a text column has many lines as wide as the column itself (a table band of narrow cells does not)
         const x0 = Math.min.apply(null, order.map(function (b) { return b.naturalLeft; })), x1 = Math.max.apply(null, order.map(function (b) { return b.naturalRight; }));
@@ -3559,6 +3567,14 @@ Return ONLY this JSON shape, nothing else, no commentary:
         for (let i = 1; i < order.length; i++) gp.push(order[i].yTop - (order[i - 1].yTop + order[i - 1].height));
         gp.sort(function (x, y) { return x - y; });
         usualGap = gp[Math.floor((gp.length - 1) / 2)];
+        // OCR boxes of a scan can overlap each other (the box is taller than the line spacing): the usual gap is then negative and says
+        // nothing about where a paragraph ends. The distance from top to top of two lines does not depend on the box heights.
+        if (usualGap < 0) {
+          const pt = [];
+          for (let i = 1; i < order.length; i++) { const d = order[i].yTop - order[i - 1].yTop; if (d > 0) pt.push(d); }
+          pt.sort(function (x, y) { return x - y; });
+          if (pt.length) usualPitch = pt[Math.floor((pt.length - 1) / 2)];
+        }
       }
       // Justified text on a picture page: when most lines of a column run flush to the right margin, a line that stops clearly short of it
       // is the last line of a paragraph - the next line starts a new one (there is no blank line between such paragraphs on a scan).
@@ -3566,7 +3582,16 @@ Return ONLY this JSON shape, nothing else, no commentary:
       (function () {
         const oneLine = function (b) { return b.pic && (b.direction || 'ltr') === 'ltr' && !(b._lines && b._lines.length > 1) && b.height <= 1.7 * Math.max(1, b.fontSize || 1) && !labelOf.has(b)
           // a piece of a line that was cut at a gap (another box sits on the same text line) is not a whole line
-          && !order.some(function (o) { return o !== b && Math.min(o.yTop + o.height, b.yTop + b.height) - Math.max(o.yTop, b.yTop) >= 0.5 * Math.min(o.height, b.height); }); };
+          // (a one or two letter speck of the OCR - a stamp stroke read as a letter - that is not next to the line does not make it a piece of a line)
+          && !order.some(function (o) {
+            if (o === b || !(Math.min(o.yTop + o.height, b.yTop + b.height) - Math.max(o.yTop, b.yTop) >= 0.5 * Math.min(o.height, b.height))) return false;
+            const t = String(o.text || '').trim();
+            if (o.pic && t.length <= 3 && (t.match(/\p{L}/gu) || []).length <= 2 && !/\p{N}/u.test(t)) {
+              const side = Math.max(o.naturalLeft - b.naturalRight, b.naturalLeft - o.naturalRight);
+              if (!(side >= -2 && side <= 3 * Math.max(o.fontSize || 10, b.fontSize || 10))) return false;
+            }
+            return true;
+          }); };
         const lines = order.filter(oneLine);
         lines.forEach(function (p) {
           const tolL = Math.max(2, 0.5 * (p.fontSize || 10));
@@ -3596,6 +3621,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
         order.forEach(function (p) {
           if (p === q || nextOf.has(p) || p.yTop >= q.yTop) return;
           if (paraEnd.has(p)) return;
+          // a line filled up to the margin with a leader (a run of dashes / dots / underscores) ends its sentence there: the next line is a new one
+          if (p.pic && /(?:[-_=.\u2013\u2014\u2015]\s*){6,}$/.test(String(p.text || '').trim())) return;
           if ((p.direction || 'ltr') !== (q.direction || 'ltr')) return;
           // a line that opens with its own list number ("2.", "3)", "1-") begins a new item: it never continues the line above
           if (/^(?:\(?\d{1,3}[.)\-\u2013]|\(?[A-Za-z][.)])$/.test(String(q.text || '').trim().split(/\s+/)[0] || '') && String(q.text || '').trim().split(/\s+/).length > 1) return;
@@ -3603,18 +3630,24 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (!(fs > 0)) return;
           const gap = q.yTop - (p.yTop + p.height);
           // text sizes of a scanned / OCR page vary from line to line: lines that touch and start at the same left edge may differ more
-          const sizeRatio = Math.max(p.fontSize, q.fontSize) / Math.min(p.fontSize, q.fontSize);
+          // (on a picture the size a line is read at is judged by the size most of its words have: one word read too tall does not count)
+          const pSz = (p.pic && q.pic && p.typFs > 0 && q.typFs > 0) ? p.typFs : p.fontSize, qSz = (p.pic && q.pic && p.typFs > 0 && q.typFs > 0) ? q.typFs : q.fontSize;
+          const sizeRatio = Math.max(pSz, qSz) / Math.min(pSz, qSz);
           const tightlyStacked = Math.abs(gap) <= 0.15 * fs && Math.abs(p.naturalLeft - q.naturalLeft) <= 0.3 * fs;
           const shortLast = String(q.text || '').trim().split(/\s+/).length <= 2;   // the last short line of a paragraph is a few words: its height is noisier
           // the last line of a picture paragraph that is one short word without tall letters ("procuration.") has an OCR box that is
           // only as high as its x-height + descender: it reads much smaller than the real text, and its top is lower than the line's top
           const smallTail = shortLast && p.pic && q.pic && q.fontSize < p.fontSize && String(q.text || '').trim().split(/\s+/).length === 1;
-          if (sizeRatio > (tightlyStacked ? 1.5 : (smallTail ? 2.3 : (shortLast && p.pic && q.pic ? 1.4 : 1.15)))) return;
+          // two picture lines that start AND end on the same edges (justified text) are one block of text even when their OCR sizes differ:
+          // the OCR reads the size line by line (up to ~1.4x apart in one paragraph), but a justified paragraph keeps both margins
+          const flushBoth = p.pic && q.pic && Math.abs(p.naturalLeft - q.naturalLeft) <= 0.3 * fs && Math.abs(p.naturalRight - q.naturalRight) <= 0.3 * fs && gap <= 0.5 * fs;
+          if (sizeRatio > ((tightlyStacked || flushBoth) ? 1.5 : (smallTail ? 2.3 : (shortLast && p.pic && q.pic ? 1.4 : 1.15)))) return;
           const gapAdj = smallTail ? gap - 0.5 * Math.min(p.fontSize - q.fontSize, 0.6 * p.fontSize) : gap;
           // OCR text boxes of a picture are drawn tighter than the real letters, so the same line spacing leaves a larger gap
           const maxGap = (p.pic && q.pic) ? 0.85 : 0.5;
           if (gapAdj > maxGap * fs || gap < -0.5 * p.height) return;
-          if (usualGap !== null && gapAdj > usualGap + 0.3 * fs) return;
+          if (usualGap !== null && usualGap >= 0 && gapAdj > usualGap + 0.3 * fs) return;
+          if (usualPitch !== null && (q.yTop - p.yTop) > usualPitch + 0.5 * fs) return;
           const tol = Math.max(2, 0.5 * fs);
           const pLab = labelOf.get(p);
           // lines of one paragraph start at the same edge of the reading direction (right for RTL, left for LTR); the edge of a typeset
@@ -3684,6 +3717,23 @@ Return ONLY this JSON shape, nothing else, no commentary:
         chain.slice(1).forEach(function (c) { merged.add(c); });
       });
       if (merged.size) region.blue_boxes = list.filter(function (b) { return !merged.has(b); });
+      // An OCR speck lying INSIDE a paragraph of a picture (a few characters of a stamp / watermark read as text, between or across the
+      // lines of the paragraph) is not a line of it and not text of its own: real words inside a paragraph always join their line.
+      // Such a piece is taken out here, so the paragraph stays ONE box and the speck is not translated or written over the text.
+      (function () {
+        const paras = region.blue_boxes.filter(function (b) { return b.pic && b._lines && b._lines.length >= 3 && (b.direction || 'ltr') === 'ltr'; });
+        if (!paras.length) return;
+        const specks = new Set();
+        region.blue_boxes.forEach(function (b) {
+          if (!b.pic || (b._lines && b._lines.length > 1)) return;
+          const t = String(b.text || '').replace(/<[^>]*>/g, '').trim();
+          if (!t || t.length > 24 || t.split(/\s+/).length > 3 || /\p{L}{4,}/u.test(t)) return; // a real word (4+ letters in a row) is never a speck
+          const cx = (b.naturalLeft + b.naturalRight) / 2, cy = b.yTop + b.height / 2;
+          const inside = paras.some(function (p) { return p !== b && cx > p.naturalLeft && cx < p.naturalRight && cy > p.yTop && cy < p.yTop + p.height; });
+          if (inside) specks.add(b);
+        });
+        if (specks.size) region.blue_boxes = region.blue_boxes.filter(function (b) { return !specks.has(b); });
+      })();
   }
 
   function addBlueBoxesToRegion(targetPage, region, textItems, sx, sy, ph, rgb, fixMode, consumedItems, boxMode) {
@@ -3731,17 +3781,28 @@ Return ONLY this JSON shape, nothing else, no commentary:
       }
       const segs = [];
       let cur = [items[0]];
+      let runRight = items[0].x + items[0].width;
       for (let i = 1; i < items.length; i++) {
-        const gap = items[i].x - (items[i - 1].x + items[i - 1].width);
+        // the gap is measured from the furthest right edge so far: a small item lying INSIDE a wider word (an OCR speck) must not make the
+        // space between that word and the next one look like a column gap
+        const gap = items[i].x - Math.max(runRight, items[i - 1].x + items[i - 1].width);
+        runRight = Math.max(runRight, items[i].x + items[i].width);
         // also a split where the text size changes a lot (>=1.5x) across a real gap
         // (e.g. a small side note sitting on the same line as a big heading)
         const fa = items[i - 1].fontSize || 0, fb = items[i].fontSize || 0;
-        const sizeJump = fa > 0 && fb > 0 && Math.max(fa, fb) / Math.min(fa, fb) >= 1.5 && gap > 0.3 * Math.min(fa, fb);
+        // (picture OCR gives capitals and short words ("EL", "LA") a much smaller size than the lowercase words beside them, up to ~1.7x on the
+        // same line, so on a picture a jump has to be bigger than that to count as a different text)
+        // (on a picture a speck of the OCR - an item hardly wider than a stroke - is read at a tiny size; it says nothing about the text size
+        // beside it and must not cut the word that follows it away from its line)
+        const speckNear = picLine && ((items[i - 1].width || 0) < 0.4 * fa || (items[i].width || 0) < 0.4 * fb);
+        const sizeJump = !speckNear && fa > 0 && fb > 0 && Math.max(fa, fb) / Math.min(fa, fb) >= (picLine ? 2.2 : 1.5) && gap > 0.3 * Math.min(fa, fb);
         // a bullet or list number stays its own piece (it labels the paragraph that follows) also in a justified line
         const markerCut = i === 1 && gap > 0.25 * (bl.maxFontSize || 10) && /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(items[0].str || '').trim()) && !/[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(items[0].str || ''));
         const gutterCut = !!bl._gutters && !items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); }) && bl._gutters.some(function (g) { return items[i - 1].x + items[i - 1].width <= g[0] + 1 && items[i].x >= g[1] - 1 && !(g[2] && g[2].some(function (y) { return Math.abs(y - bl.yTop) < 2; })); });
         const looseGap = picLine && RTL_CH.test(String(items[i].str || '')) === RTL_CH.test(String(items[i - 1].str || ''));   // picture OCR: word gaps are noisy, but never join Arabic with Latin
-        if ((gap > (looseGap ? 1.6 : 1) * gapLimit && !isJustified && !bl._para) || markerCut || gutterCut || sizeJump) { segs.push(cur); cur = []; }
+        // two columns of different scripts (English beside Arabic) share a baseline: a wide gap between an Arabic and a Latin word is a column edge even in a paragraph block
+        const scriptCut = picLine && RTL_CH.test(String(items[i].str || '')) !== RTL_CH.test(String(items[i - 1].str || '')) && gap > 1.6 * gapLimit;
+        if ((gap > (looseGap ? 1.6 : 1) * gapLimit && !isJustified && !bl._para) || markerCut || gutterCut || sizeJump || scriptCut) { segs.push(cur); cur = []; }
         cur.push(items[i]);
       }
       segs.push(cur);
@@ -3749,6 +3810,11 @@ Return ONLY this JSON shape, nothing else, no commentary:
         return {
           items: segItems,
           fs: Math.max.apply(null, segItems.map(function (it) { return it.fontSize || 0; })) || (bl.maxFontSize || 10),
+          // the size most words of the piece have (median): one word read too tall by the OCR does not change it
+          typ: (function () {
+            const sz = segItems.map(function (it) { return it.fontSize || 0; }).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
+            return sz.length ? sz[Math.floor(sz.length / 2)] : 0;
+          })(),
           left: Math.min.apply(null, segItems.map(function (it) { return it.x; })),
           right: Math.max.apply(null, segItems.map(function (it) { return it.x + it.width; }))
         };
@@ -3845,6 +3911,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
           text: reconstructLogicalText(sg.items, sgDir, sg.fs),
           markupText: reconstructLogicalTextWithMarkup(sg.items, sgDir, sg.fs),
           fontSize: sg.fs,
+          typFs: sg.typ,
           pic: sg.items.every(function (it) { return it.pic; }),
           direction: sgDir,
           color: lineFormat.color,
@@ -4977,6 +5044,11 @@ Return ONLY this JSON shape, nothing else, no commentary:
         });
       });
       pd.pageRegions = pd.pageRegions.filter(function (r) { return r.blue_boxes.length > 0; });
+      // (second build for the With_Box file only: the boxes the page-level checks decided to leave as they are are not drawn either)
+      if (opts && opts.skipIds && opts.skipIds.size) {
+        pd.pageRegions.forEach(function (r) { r.blue_boxes = r.blue_boxes.filter(function (b) { return !opts.skipIds.has(pageNum + '|' + b.id); }); });
+        pd.pageRegions = pd.pageRegions.filter(function (r) { return r.region_type === 'red' || r.blue_boxes.length > 0; });
+      }
 
       // Rotated text lines: region outline (green) and text box (lime) drawn in the private layout, turned back into place
       if (boxMode === 'with') {
@@ -5530,6 +5602,9 @@ The translated document must preserve the legal/practical meaning, effect, struc
       'R21. LEGAL REGISTER (only when the entry is part of a contract or other legal text): write it the way a lawyer drafts in ' + targetLanguage + ', not word for word. In English: "shall" for an obligation, "may" for a permission, "may not" / "shall not" for a prohibition, "entered into by and between", "represented by", "hereinafter referred to as". A long chain of conditions is written as clear, parallel conditions, but who must do what, who may do what, every exception ("except", "unless"), every condition ("if", "provided that") and every reservation ("without prejudice to") stays exactly as in the source: never add, drop, soften or strengthen one. Not legal text: ignore this rule.',
       'R22. LEGAL FORCE FLAG (only for legal text): if, in ' + targetLanguage + ', you could NOT keep the exact legal force of the source in an entry — an obligation, a permission, a prohibition, an exception, a condition, a reservation, or a "must be in writing" requirement was weakened, strengthened, merged or lost because the language has no equivalent or the sentence had to be restructured — add to that entry "legal_force_issue": "<one short sentence saying what>". If every one of these was kept exactly, do NOT add the field at all.',
       'R23. WORDING (meaning never changes): translate EVERY word of an entry into ' + targetLanguage + ' — also titles and honorifics (Madame / Monsieur / Mr / Mrs …), connecting words on a line of their own ("ET", "AND", "le", "on"), and descriptive words inside addresses (district, quarter, street, commune …). Only proper names (people, companies, streets, places, brands), codes, numbers and identifiers stay as written. For every term use the standard wording that is used in the country of ' + targetLanguage + ' for this kind of document (for example, a lease in US English: landlord / tenant / security deposit; in British English: landlord / tenant / deposit), and use ONE wording per source term in the whole document — never alternate between synonyms (for example lessor / landlord, lessee / tenant, guarantee / deposit). Never add, drop, soften or strengthen any meaning to make the wording sound better.',
+      'R25. SCANNED (OCR) TEXT: an entry may come from the OCR of a scan and contain misread letters, digits or words. Repair a misread word only when the words around it make the intended word certain; never invent a name, number or word, and keep an unreadable piece as written. Two different roles side by side in the source (Lessor and Lessee, Landlord and Tenant, Seller and Buyer) stay two different roles in the translation - never write the same role twice ("the Tenant and the Tenant"). A number written in words AND in digits must agree: when they differ only because the OCR read the currency sign as an extra digit ("57 000 000" for "$7 000 000"), write the amount the words state, with its currency sign; in any other case translate both as written and change neither. Keep a qualifier attached to its noun ("semi-basement", "sub-lease", "half-year") - never drop it.',
+      'R26. SCANNED TEXT - REPAIR FROM THE REST OF THE REQUEST: when a name, company name, abbreviation, ID number, address, date or clause number is misread in one entry but the same item is written clearly in another entry of this request (for example "645 Secure Solutions" where another entry has "G4S Secure Solutions", "Ga. Ltda." beside "Cia. Ltda.", "S.A." read as "5 A", "Calle 80 8 47" beside "Calle 80 #47"), write the clear version. A year or number split by a space inside one number ("2 003", "7 451 399") is written as one number in the way the language writes it ("2003", "7,451,399" or "7.451.399" as the source style shows). A clause number read as "2 1)" or "5 2)" right after "2)" or "5)" is the sub-number "2.1)" / "5.2)". Do this only when the clear form is visible in this request; otherwise keep what is written.',
+      'R27. SCANNED TEXT - STRAY PIECES: lines of a scanned paragraph are sometimes joined in a wrong order or a few words are copied twice. Keep every real word, in the source order, but when a short piece (up to 4 words) is only a stray copy of words that stand right next to it, or a role / party word that makes no sentence ("THE LANDLORD to a third party who LANDLORD", "5.3) In the event of THE LANDLORD, in THE TENANT"), write the sentence once the way the surrounding words make certain, and never write the same defined term twice in a row.',
       ...dateAndDuplicateRuleLines(targetLanguage),
       'R16. Do NOT repeat the source text in your output — we already have it. Return only id, status, groupstatus and translated_text per entry (plus legal_force_issue only when R22 applies), nothing else.',
       'R17. FORMATTING MARKUP: source text may contain <b></b> (bold), <i></i> (italic), <u></u> (underline) tags around specific words/phrases. In translated_text, wrap the CORRESPONDING translated words with the SAME tags — same meaning, not necessarily the same word order or word count. Do not add tags where the source had none, and do not drop tags that were present.',
@@ -7445,8 +7520,9 @@ The translated document must preserve the legal/practical meaning, effect, struc
   async function detectContent(buf) {
     log('Detecting regions and layout...');
     const base = await buildBasePdf(buf, { downloadBase: false, boxMode: 'with' });
-    const withBoxBlob = new Blob([await base.pdfDoc.save()], { type: 'application/pdf' });
+    let withBoxBlob = new Blob([await base.pdfDoc.save()], { type: 'application/pdf' });
     const pageData = base.pageData;
+    const droppedKeys = new Set();
     const pageNumbers = Array.from(pageData.keys()).sort(function (a, b) { return a - b; });
     // Marks that repeat on every page of a scanned document (a logo, a letterhead, a stamp seen through the paper) are part of the
     // picture, not text to translate: a short text box (3 words or fewer) that sits at the same place with the same text on two or
@@ -7474,9 +7550,13 @@ The translated document must preserve the legal/practical meaning, effect, struc
         const others = [];
         pageData.get(m.page).pageRegions.forEach(function (r) { (r.blue_boxes || []).forEach(function (b) { if (b !== m.b && b.pic && String(b.text || '').trim()) others.push(b); }); });
         const h = m.b.height || 0;
+        // (a real piece of a line stands right next to the rest of its line: side by side and within about 3 font sizes - a speck lying inside
+        // another box's width, or far away from it, only happens to share its row)
         const sameRow = others.some(function (o) {
           const top = Math.max(o.yTop, m.b.yTop), bot = Math.min(o.yTop + (o.height || 0), m.b.yTop + h);
-          return bot - top >= 0.5 * Math.min(o.height || 0, h || 1);
+          if (!(bot - top >= 0.5 * Math.min(o.height || 0, h || 1))) return false;
+          const side = Math.max(o.naturalLeft - m.b.naturalRight, m.b.naturalLeft - o.naturalRight);
+          return side >= -2 && side <= 3 * Math.max(m.b.fontSize || 10, o.fontSize || 10);
         });
         const aligned = others.filter(function (o) { return Math.abs(o.naturalLeft - m.b.naturalLeft) <= 6; }).length >= 2;
         return sameRow || aligned;
@@ -7520,15 +7600,73 @@ The translated document must preserve the legal/practical meaning, effect, struc
           });
         });
       })();
+      // OCR noise from a big stamp / watermark / handwriting: the OCR reads its strokes as a few short "words" set much LARGER than the typed text
+      // of the page ("I 4 &~Mrs", "0%4l8404WI%"). Such a piece has no real word (no run of 4 letters), is at least 1.5x the page's body size and
+      // sits on top of a real text box. It is not text to translate (and written over the real line it would hide it): it is left as it is.
+      let noiseCount = 0;
+      (function () {
+        const plainText = function (t) { return String(t || '').replace(/<[^>]*>/g, ''); };
+        pageNumbers.forEach(function (pn) {
+          const all = [];
+          pageData.get(pn).pageRegions.forEach(function (r) { (r.blue_boxes || []).forEach(function (b) { if (b.pic && plainText(b.text).trim()) all.push(b); }); });
+          const sizes = all.filter(function (b) { return b.fontSize > 0 && words(b.text) >= 3; }).map(function (b) { return b.fontSize; }).sort(function (a, b) { return a - b; });
+          if (sizes.length < 3) return;
+          const body = sizes[Math.floor((sizes.length - 1) / 2)];
+          all.forEach(function (b) {
+            const t = plainText(b.text).trim();
+            if (drop.has(b) || !(b.fontSize >= 1.5 * body) || t.length > 24 || words(t) > 3) return;
+            if (/\p{L}{4,}/u.test(t)) return;
+            const h = b.height || 0;
+            const onText = all.some(function (o) {
+              if (o === b || words(o.text) < 3) return false;
+              return Math.min(o.yTop + (o.height || 0), b.yTop + h) - Math.max(o.yTop, b.yTop) > 0;
+            });
+            if (onText) { drop.add(b); noiseCount++; }
+          });
+        });
+      })();
+      // OCR garbage of the picture (a stroke, a stamp edge, handwriting read as letters), whatever its size: a SHORT piece that has a symbol
+      // no ordinary text has in it ("S %swsaa", "~wwaw", "DE»84 O") or a few one/two-letter "words" without a digit ("ww w- a"), and no
+      // real word (no run of 4 letters). It is not text to translate; it is left as it is.
+      let garbageCount = 0;
+      (function () {
+        const plainText = function (t) { return String(t || '').replace(/<[^>]*>/g, ''); };
+        pageNumbers.forEach(function (pn) {
+          pageData.get(pn).pageRegions.forEach(function (r) {
+            (r.blue_boxes || []).forEach(function (b) {
+              if (drop.has(b) || !b.pic) return;
+              const t = plainText(b.text).trim();
+              if (!t || t.length > 16 || /\p{L}{4,}/u.test(t)) return;
+              if (!/\p{L}/u.test(t) || /^[+\-\u2212]?[\d.,\s]+%?$/.test(t)) return;   // a number / percentage is real text
+              const toks = t.split(/\s+/);
+              const symbol = /[%~\u00AB\u00BB\u00B9\u00A4|\\^<>_=]/.test(t);
+              const noWord = toks.length >= 3 && t.length <= 8 && !/\d/.test(t) && !/\p{L}{3,}/u.test(t);
+              if (symbol || noWord) { drop.add(b); garbageCount++; }
+            });
+          });
+        });
+      })();
+      if (garbageCount) log(garbageCount + ' OCR garbage piece(s) (symbols / strokes read as letters, no real word) are left as they are - not translated.');
       if (!drop.size) return;
+      pageNumbers.forEach(function (pn) {
+        pageData.get(pn).pageRegions.forEach(function (r) { (r.blue_boxes || []).forEach(function (b) { if (drop.has(b)) droppedKeys.add(pn + '|' + b.id); }); });
+      });
       pageNumbers.forEach(function (pn) {
         const pd = pageData.get(pn);
         pd.pageRegions.forEach(function (r) { if (r.blue_boxes) r.blue_boxes = r.blue_boxes.filter(function (b) { return !drop.has(b); }); });
         pd.pageRegions = pd.pageRegions.filter(function (r) { return r.region_type === 'red' || (r.blue_boxes && r.blue_boxes.length > 0); });
       });
-      if (drop.size - stampCount > 0) log((drop.size - stampCount) + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
+      if (noiseCount) log(noiseCount + ' oversized OCR fragment(s) lying on text (stamp / watermark / handwriting read as letters) are left as they are - not translated.');
+      if (drop.size - stampCount - noiseCount > 0) log((drop.size - stampCount - noiseCount) + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
       if (stampCount) log(stampCount + ' stamp / seal text region(s) (coloured ink, smaller than the typed text) are left exactly as they are - not translated.');
     })();
+    // The With_Box file shows what is really used: when marks were left out above, draw it again without their boxes.
+    if (droppedKeys.size) {
+      try {
+        const base2 = await buildBasePdf(buf, { downloadBase: false, boxMode: 'with', skipIds: droppedKeys });
+        withBoxBlob = new Blob([await base2.pdfDoc.save()], { type: 'application/pdf' });
+      } catch (e) { log('With_Box redraw skipped: ' + (e && e.message)); }
+    }
     const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
     const pages = [];
     for (const pageNum of pageNumbers) {
