@@ -1,7 +1,7 @@
 /* ocr-service.js — Lexora "OCR" service (PAID).
  *
- * Turns a PDF into an editable Word document with its LAYOUT PRESERVED.
- * Three-way routed by py/ocr_router.py's analysis (tables/background
+ * Turns a PDF into a SEARCHABLE PDF (the original pages plus an invisible OCR text layer).
+ * (The Word routing helpers below are no longer used by the OCR flow.) Earlier: three-way routed by py/ocr_router.py's analysis (tables/background
  * color -> Aspose.Words Cloud; real text layer, no tables/colors ->
  * client-side pdf.js text-layer extraction, buildOfflineDocxBlob;
  * genuinely scanned/no text layer -> vision-LLM OCR, buildHybridDocxBlob).
@@ -225,6 +225,67 @@
   }
 
   // ── processing ─────────────────────────────────────────────────────
+  // Same flow and log wording as the Translation service: File Processing, Service Name, Plan & Service
+  // Charge, Wallet check, Charge Reserved, Pages, OCR (Azure) Sent / Received, Searchable PDF, Usage, Wallet deducted.
+  // A row that takes time is listed as "Processing" and the SAME row gets its final text and status when it ends.
+  function addRow(text, status) { const e = log(text, status); rerender(); return e; }
+  function setRow(e, text, status) { if (!e) return; if (text != null) e.activity = text; if (status) e.status = status; rerender(); }
+
+  function azRange(set) {
+    const n = Array.from(set).sort(function (x, y) { return x - y; }), runs = [];
+    let a = n[0], b = n[0];
+    for (let i = 1; i <= n.length; i++) {
+      if (n[i] === b + 1) { b = n[i]; continue; }
+      runs.push(a === b ? 'p' + a : 'p' + a + '–p' + b); a = b = n[i];
+    }
+    return runs.join(', ');
+  }
+  function azNums(str) {
+    const out = [];
+    String(str).split(',').forEach(function (x) {
+      const r = /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(x);
+      if (r) { for (let i = +r[1]; i <= +r[2]; i++) out.push(i); } else if (/\d/.test(x)) out.push(parseInt(x, 10));
+    });
+    return out;
+  }
+
+  // Turns the engine's messages into the Activity Log rows (one Sent and one Received row for all Azure requests).
+  function makeEngineLog(label) {
+    const az = { sent: new Set(), recv: new Set(), sentRow: null, recvRow: null }, rows = {};
+    const L = function (t) { return label + ' > ' + t; };
+    const handler = function (m, level) {
+      if (level === 'warn' || level === 'error') { addRow(L(m), 'Failed'); return; }
+      let mm;
+      if (/^Checking the pages/.test(m)) {
+        rows.pages = addRow(L('Pages > Checking text layer and page rotation'), 'Processing');
+      } else if ((mm = /^All (\d+) page\(s\) already have a text layer/.exec(m))) {
+        const t = L('Pages > ' + mm[1] + ' (Scanned 0, Digital ' + mm[1] + ')');
+        if (rows.pages) setRow(rows.pages, t, 'Success'); else addRow(t, 'Success');
+      } else if ((mm = /^Pages: (\d+) total, (\d+) digital.*?(\d+) scanned/.exec(m))) {
+        const t = L('Pages > ' + mm[1] + ' (Scanned ' + mm[3] + ', Digital ' + mm[2] + ')');
+        if (rows.pages) setRow(rows.pages, t, 'Success'); else addRow(t, 'Success');
+      } else if ((mm = /^Azure OCR > Sent > (free|paid) > pages (.+)$/.exec(m))) {
+        azNums(mm[2]).forEach(function (x) { az.sent.add(x); });
+        const t = L('OCR (Azure) > Sent > ' + azRange(az.sent));
+        if (!az.sentRow) az.sentRow = addRow(t, 'Processing'); else setRow(az.sentRow, t, 'Processing');
+      } else if ((mm = /^Azure OCR > Received > (free|paid) > pages (.*)$/.exec(m))) {
+        azNums(mm[2]).forEach(function (x) { az.recv.add(x); });
+        const pend = Array.from(az.sent).filter(function (x) { return !az.recv.has(x); });
+        const t = L('OCR (Azure) > Received > ' + azRange(az.recv) + (pend.length ? ' | Awaiting pending response(s): ' + azRange(new Set(pend)) : ''));
+        if (!az.recvRow) az.recvRow = addRow(t, 'Processing'); else setRow(az.recvRow, t, 'Processing');
+      } else if ((mm = /^Azure OCR > Pages read: (\d+) on the free tier, (\d+) on the paid tier/.exec(m))) {
+        if (az.sentRow) setRow(az.sentRow, null, 'Info');
+        if (az.recvRow) setRow(az.recvRow, L('OCR (Azure) > Received > ' + azRange(az.recv) + ' (Free ' + mm[1] + ', Paid ' + mm[2] + ')'), 'Success');
+      } else if ((mm = /^Searchable PDF ready: (\d+) word/.exec(m))) {
+        addRow(L('Searchable PDF > Ready > ' + mm[1] + ' words added'), 'Success');
+      }
+    };
+    handler.closeAll = function (status) {
+      [az.sentRow, az.recvRow, rows.pages].forEach(function (r) { if (r && r.status === 'Processing') setRow(r, null, status); });
+    };
+    return handler;
+  }
+
   async function start() {
     if (STATE.running) return;
     const selected = STATE.files.filter(function (f) { return f.selected !== false; });
@@ -232,129 +293,101 @@
 
     const billing = window.LexoraBilling;
     if (!billing) return setStatus('Billing is unavailable - please reload the page.', 'error');
-    if (!window.__ocrEngine || !window.__ocrEngine.buildOfflineDocxBlob) {
-      // ENHANCED per real reported case: the generic message alone gave
-      // no way to tell WHY window.__ocrEngine was missing at this exact
-      // moment - was engine-ocr.js never loaded at all this session, did
-      // it load but throw partway through (so early markers like
-      // __ocrEngineBuildTag exist but the final export never ran), or
-      // something else? This captures the real, live diagnostic state
-      // AT THE EXACT MOMENT this check fires, so the next report already
-      // has the answer instead of needing a separate admin-panel check
-      // that might reflect a different page load's state entirely.
-      const diag = {
-        ocrEngineExists: !!window.__ocrEngine,
-        buildOfflineDocxBlobExists: !!(window.__ocrEngine && window.__ocrEngine.buildOfflineDocxBlob),
-        buildTag: window.__ocrEngineBuildTag || '(not set - engine-ocr.js may not have started executing at all)',
-        textBoxXmlSourcePresent: !!window.__ocrTextBoxXmlSource,
-      };
-      try { console.error('OCR engine diagnostic at failure time:', JSON.stringify(diag)); } catch (e) {}
-      return setStatus(
-        'The document engine failed to load - please reload the page. [diag: engine=' + diag.ocrEngineExists +
-        ', buildFn=' + diag.buildOfflineDocxBlobExists + ', tag=' + diag.buildTag + ']',
-        'error'
-      );
-    }
+    if (!window.__loadPrivateEngine) return setStatus('The OCR engine failed to load - please reload the page.', 'error');
 
-    if (window.__ocrEngine && window.__ocrEngine.setVisionAuthToken) window.__ocrEngine.setVisionAuthToken(window.__lexoraAuthToken || '');
     const rate = billing.perPageRate('ocr');
     const perDocument = billing.isPerDocument('ocr');
-    const minNeeded = rate * selected.length;
-    log(`System > Checking Wallet Balance > ${CURRENCY_SYMBOL}${minNeeded.toFixed(2)} required for ${selected.length} file(s) (${billing.planName()} plan: OCR ${CURRENCY_SYMBOL}${rate}${perDocument ? '/document' : '/page'})`, 'Info');
-    if (minNeeded > 0 && billing.balance() < minNeeded) {
-      log(`System > Process Aborted > Insufficient balance - you have ${CURRENCY_SYMBOL}${billing.balance().toFixed(2)}`, 'Failed');
-      rerender();
-      return setStatus(`Insufficient balance. At least ${CURRENCY_SYMBOL}${minNeeded.toFixed(2)} is needed.`, 'error');
-    }
+    const cs = CURRENCY_SYMBOL;
+    const unit = perDocument ? 'Document' : 'Page';
 
     STATE.running = true;
     STATE.stopped = false;
     setStatus('');
-    log('System > OCR: Azure OCR, Tesseract for missing pages -> searchable PDF + editable Word', 'Success');
     rerender();
 
     const runCtx = window.createStandaloneRunCtx ? await window.createStandaloneRunCtx('ocr') : null;
 
     for (let i = 0; i < selected.length; i++) {
+      if (STATE.stopped) break;
       const entry = selected[i];
-      const label = `File(${i + 1}/${selected.length})`;
+      const label = 'File(' + (i + 1) + '/' + selected.length + ')';
+      const L = function (t) { return label + ' > ' + t; };
       entry.status = 'Processing';
       entry.scanProgress = 0;
       entry.progress = 5;
-      log(`${label} > File Processing > ${entry.file.name}`, 'Info');
-      rerender();
+      const fileRow = addRow(L('File Processing > ' + entry.file.name), 'Info');
+      addRow(L('System > Service Name: OCR'), 'Info');
+      addRow(L('System > Plan & Service Charge: ' + rate + '/' + unit + ' (' + billing.planName() + ')'), 'Info');
 
+      // Charge hold: the amount is reserved before the work starts, so several paid services running together
+      // cannot spend the same balance. It is released if the file fails and deducted when it succeeds.
+      const need = rate;   // per-page plans: held for one page, the real page count is charged at the end
+      const holdKey = 'ocr:' + entry.uid;
+      if (need > 0 && !billing.hold(holdKey, need)) {
+        addRow(L('System > Checking Wallet vs Service Charge = Insufficient Balance (' + cs + need.toFixed(2) + ' required, ' + cs + Math.max(0, billing.available()).toFixed(2) + ' available)'), 'Failed');
+        entry.status = 'Failed';
+        entry.error = 'Insufficient balance';
+        setRow(fileRow, null, 'Failed');
+        continue;
+      }
+      addRow(L('System > Checking Wallet vs Service Charge = Sufficient Balance Available (' + cs + need.toFixed(2) + ' required)'), 'Info');
+      addRow(L('System > Charge Reserved > ' + cs + need.toFixed(2) + ' on hold (released if the process fails, deducted when it succeeds)'), 'Info');
+
+      const engLog = makeEngineLog(label);
       let charged = 0, pagesDone = 0;
       try {
-        const fl = function (m, level) { log(`${label} > ${m}`, level === 'error' ? 'Failed' : 'Info'); rerender(); };
-        // 1) Word upload -> PDF first.
         let pdfFile = entry.file;
         if (/\.docx$/i.test(entry.file.name)) {
-          log(`${label} > System > Converting Word document to PDF`, 'Info');
-          pdfFile = await docxToPdfFile(entry.file, fl);
+          const cr = addRow(L('System > Converting Word document to PDF'), 'Processing');
+          pdfFile = await docxToPdfFile(entry.file, function () {});
+          setRow(cr, null, 'Success');
         }
-        // 2) Azure OCR for pages without text, Tesseract for pages Azure did not return.
-        log(`${label} > OCR > Azure OCR (Tesseract for any page Azure does not return)`, 'Info');
-        const ocr = await ocrToSearchablePdf(pdfFile, fl);
-        const pdfBlob = ocr.blob;
-        const scanned = (ocr.scannedPages || []).length;
+        addRow(L('Scanning > 100%'), 'Success');
+
+        const eng = await window.__loadPrivateEngine('/api/ocr/azure-engine.js', '__ocrAzureEngine');
+        eng.setVisionAuthToken(window.__lexoraAuthToken || '');
+        const ocr = await eng.ocrDocument(pdfFile, { textOnlyCopy: false }, engLog);
+        engLog.closeAll('Success');
+        if (STATE.stopped) throw new Error('Stopped');
         pagesDone = ocr.numPages || 0;
         entry.pageCount = pagesDone;
-        entry.progress = 60;
-        log(`${label} > OCR > ${scanned} of ${pagesDone} page(s) needed OCR` +
-            (ocr.engines ? ' (' + JSON.stringify(ocr.engines) + ')' : ''), 'Info');
-        rerender();
-
-        // 3) Editable Word file. Digital PDFs keep the existing routing
-        //    (Aspose for tables/colours, otherwise the client text-layer engine);
-        //    OCR'd pages are rebuilt from a text-only copy of the PDF (the OCR words on blank pages),
-        //    so the Word file has editable text and no scan picture behind it.
-        const baseName = entry.file.name.replace(/\.[^.]+$/, '') + ' OCR';
-        let wordResult;
-        const wordSource = new File([ocr.textBlob || pdfBlob], baseName + ' text.pdf', { type: 'application/pdf' });
-        if (scanned > 0) {
-          wordResult = await runOcrRouter(wordSource, fl, { forceClient: true });
-        } else {
-          wordResult = await runOcrRouter(pdfFile, fl);
-        }
         entry.progress = 90;
-        log(`${label} > Strategy > ${wordResult.strategyUsed}`, 'Info');
-        const wordExt = wordResult.strategyUsed === 'vision_ocr_fallback' ? '.doc' : '.docx';
-        const outputs = [
-          { blob: pdfBlob, name: baseName + '.pdf' },
-          { blob: wordResult.blob, name: baseName + wordExt }
-        ];
+
+        const baseName = entry.file.name.replace(/\.[^.]+$/, '');
+        const outName = baseName + ' Searchable.pdf';
+        const outputs = [{ blob: ocr.blob, name: outName }];
         STATE.blobs[entry.uid] = { outputs: outputs };
-        for (let oi = 0; oi < outputs.length; oi++) {
-          if (runCtx) await runCtx.download(outputs[oi].blob, outputs[oi].name);
-        }
-        const name = outputs.map(function (o) { return o.name; }).join(' + ');
+        if (runCtx) await runCtx.download(ocr.blob, outName);
+        addRow(L('Searchable PDF > ' + outName + ' > available to download'), 'Success');
 
         entry.status = 'Success';
         entry.progress = 100;
 
-        // Per-document plans: one flat charge for the whole file.
-        // Per-page plans: rate x pages actually extracted.
+        // Per-document plans: one flat charge for the whole file. Per-page plans: rate x pages.
         charged = perDocument ? (pagesDone > 0 ? rate : 0) : (rate * pagesDone);
+        const u = ocr.usage || {};
+        addRow(L('Usage > Tokens ' + (u.inputTokens || 0) + ' in / ' + (u.outputTokens || 0) + ' out'), 'Info');
+        addRow(L('Usage > OpenRouter API calls ' + ((u.json || 0) + (u.image || 0)) + ', Azure API calls ' + (u.azure || 0)), 'Info');
 
-        // Charge once, only now that the file has fully succeeded.
+        billing.release(holdKey);
         const txnId = billing.charge(billing.chargeDescription('ocr', 'OCR', pagesDone), charged);
-        log(`${label} > Page(All) > Amount Deducted from Wallet=${CURRENCY_SYMBOL}${charged.toFixed(2)}` +
-            (perDocument ? ' (flat per-document rate)' : ` (${pagesDone} page(s) @ ${CURRENCY_SYMBOL}${rate}/page)`), 'Info');
-        log(`${label} > Generate Output > ${name}`, 'Success');
-        if (charged > 0 && window.notifyProcessCompletion) {
-          window.notifyProcessCompletion('OCR', entry.file.name, charged, txnId);
-        }
+        addRow(L('System > Wallet deducted: ' + cs + charged.toFixed(2) +
+          (perDocument ? ' (flat per-document rate)' : ' (' + pagesDone + ' page(s) @ ' + cs + rate + '/page)')), 'Info');
+        addRow(L('Generate Output > ' + outName), 'Success');
+        if (charged > 0 && window.notifyProcessCompletion) window.notifyProcessCompletion('OCR', entry.file.name, charged, txnId);
       } catch (e) {
+        engLog.closeAll('Failed');
         entry.status = 'Failed';
         entry.error = e.message || 'Processing failed';
-        log(`${label} > Error > ${entry.error}`, 'Failed');
-        log(`${label} > System > No charge - file did not finish processing`, 'Info');
+        addRow(L('Error > ' + entry.error), 'Failed');
+        addRow(L('System > Charge Released > No charge - file did not finish processing'), 'Info');
+        setRow(fileRow, null, 'Failed');
+      } finally {
+        billing.release(holdKey);
       }
       rerender();
     }
 
-    if (window.__ocrEngine && window.__ocrEngine.setPipelineEventHandler) window.__ocrEngine.setPipelineEventHandler(null);
     if (runCtx) await runCtx.finalize();
     STATE.running = false;
     rerender();
@@ -393,6 +426,7 @@
   }
   function stop() {
     STATE.stopped = true;
+    try { if (window.__ocrAzureEngine && window.__ocrAzureEngine.abortVision) window.__ocrAzureEngine.abortVision(); } catch (e) {}
     log('System > Stop requested', 'Info');
     rerender();
   }
@@ -477,8 +511,8 @@
               ${window.buildStandaloneSystemConfigHtml ? window.buildStandaloneSystemConfigHtml('ocr') : ''}
               <div class="setup-group">
                 <div style="font-size:0.84rem;color:rgba(0,0,0,0.6);">
-                  Rebuilds your PDF as an editable Word document with the original
-                  layout kept - text sits in positioned boxes over the page background.
+                  Turns scanned or photographed pages into a searchable PDF. The pages stay
+                  exactly as they are; an invisible text layer is added so the text can be searched and copied.
                 </div>
               </div>
 

@@ -195,7 +195,7 @@
                     },
                     "post": {
                         "endpoint": "POST /api/v1/ocr",
-                        "description": "Submit a PDF or image for OCR. The layout is preserved and an editable Word file is returned.",
+                        "description": "Submit a PDF for OCR. A searchable PDF (the original pages plus an invisible text layer) is returned.",
                         "example": "{\n  \"fileUrl\": \"https://files.lexora.support/uploads/scanned_contract.pdf\",\n  \"withOcr\": true\n}"
                     }
                 },
@@ -12133,7 +12133,7 @@
                 const nativeSvcs = (window.FreeServices && FreeServices.nativePaidServices) || [
                     { id: 'lease-abstraction', icon: '📄', label: 'Lease Abstraction', desc: 'Extract key terms and clauses from lease documents.' },
                     { id: 'translation', icon: '🌐', label: 'Translation', desc: 'Translate documents into 60+ languages, layout preserved.' },
-                    { id: 'ocr', icon: '🔍', label: 'OCR', desc: 'Turn scanned or photographed pages into editable Word.' },
+                    { id: 'ocr', icon: '🔍', label: 'OCR', desc: 'Turn scanned or photographed pages into a searchable PDF.' },
                     { id: 'data-extraction', icon: '📊', label: 'Data Extraction', desc: 'Define your own fields and get a clean structured table.' },
                     { id: 'bai2', icon: '🏦', label: 'BAI2', desc: 'Convert bank statements into BAI2, CSV, or JSON.' },
                     { id: 'content-writing-tool', icon: '✍️', label: 'Content Writing Tool', desc: 'Generate blog posts, captions, product descriptions and more.' },
@@ -12759,7 +12759,7 @@
                             ['Billing & Payments', 'Wallet top-ups are charged per document, and every transaction shows up in Transaction History with its receipt.'],
                             ['Account & Access', 'Use Forgot Password on the login screen to reset access. Two-factor authentication can be switched on from your Profile.'],
                             ['Data & Security', "Files are processed for your job and are not used to train models. Only you and your account's admins can see your documents."],
-                            ['OCR & Data Extraction', 'OCR rebuilds scanned or photographed pages into editable Word. Data Extraction lets you define your own fields and returns a clean table.'],
+                            ['OCR & Data Extraction', 'OCR turns scanned or photographed pages into a searchable PDF. Data Extraction lets you define your own fields and returns a clean table.'],
                             ['Translation Services', 'Over 60 languages, with the original page layout preserved. Choose Word or PDF output in the Setup card.'],
                             ['API & Integrations', 'Generate a key under Profile \u203a API Documentation, then call the REST endpoints listed there with a Bearer token.']
                         ];
@@ -12893,6 +12893,9 @@
                 planName: function () { return getMyPlan().name; },
                 currencySymbol: function () { return currencySymbol(); },
                 balance: function () { return getCurrentBalance(); },
+                available: function () { return getAvailableBalance(); },
+                hold: function (key, amount) { return holdCharge(key, amount); },
+                release: function (key) { releaseCharge(key); },
                 charge: function (description, amount) {
                     if (!amount || amount <= 0) return null; // Free-override or already-zero rate - nothing to record
                     const now = new Date();
@@ -13358,7 +13361,7 @@
             const AUTH_PAID_TOOLS = [
                 ['translation', 'Document Translation', '60+ languages, layout preserved exactly',
                  '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 3 2.6 15 0 18M12 3c-2.6 3-2.6 15 0 18"/>'],
-                ['ocr', 'OCR Conversion', 'Scanned or photographed pages rebuilt into editable Word',
+                ['ocr', 'OCR Conversion', 'Scanned or photographed pages turned into a searchable PDF',
                  '<path d="M4 8V6a2 2 0 0 1 2-2h2M20 8V6a2 2 0 0 0-2-2h-2M4 16v2a2 2 0 0 0 2 2h2M20 16v2a2 2 0 0 1-2 2h-2"/><path d="M7 12h10"/>'],
                 ['data-extraction', 'Data Extraction', 'Define your own fields, get a clean table from every file',
                  '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18M9 10v10"/>'],

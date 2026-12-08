@@ -2330,7 +2330,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
         // OCR polygon heights are noisy (one line with tall glyphs/dots reads bigger), and the project's
         // max-of-lines then blew one paragraph up. Use the lower median of the lines' sizes instead.
         const fontSizeRaw = (function () {
-          const a = boxes.map(function (b) { return b.fontSize || 10; }).sort(function (x, y) { return x - y; });
+          // a fragment cut off a line (id ends in _S1, _S2 ...) is a few words of that line: its own height is not a reliable size, the whole line's is
+          const whole = boxes.filter(function (b) { return !/_S\d+$/.test(String(b.id)); });
+          const a = (whole.length ? whole : boxes).map(function (b) { return b.fontSize || 10; }).sort(function (x, y) { return x - y; });
           const own = a[Math.floor((a.length - 1) / 2)];
           // snap to the median of the boxes of the SAME size class (within about 15 % of this one), not to the median of the whole page:
           // a page with body text, a heading and small table / address text has several real sizes, and one page median would pull
@@ -2538,6 +2540,12 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const cellBottom = (region.region_box.top + region.region_box.h) * pd.sy - 1;
           if (cellBottom - yTopPt > hPt) hPt = cellBottom - yTopPt;
         }
+        // Text inside a table cell never touches or crosses the cell's own side borders (2 pt of air on each side)
+        if (region.region_type === 'red' && region.region_box && region.region_box.w * pd.sx > 20) {
+          const cL = region.region_box.left * pd.sx + 2, cR = (region.region_box.left + region.region_box.w) * pd.sx - 2;
+          if (xPt < cL) { wPt -= cL - xPt; xPt = cL; }
+          if (xPt + wPt > cR) wPt = Math.max(10, cR - xPt);
+        }
         // Picture page, a free-text paragraph: the translation may use the empty space under it (up to the next text below),
         // so a longer English text is not shrunk to the height of the Arabic lines it replaces.
         if (region.region_type === 'green') {
@@ -2546,6 +2554,16 @@ Return ONLY this JSON shape, nothing else, no commentary:
           let nextTop = Infinity;
           pageRegions.forEach(function (r2) {
             if (r2.region_type === 'rotated') return;
+            // a table cell / coloured bar that starts below the paragraph also ends the free space (its own text can sit lower than its edge)
+            if (r2 !== region && r2.region_type === 'red' && r2.region_box) {
+              const cx0 = r2.region_box.left, cx1 = r2.region_box.left + r2.region_box.w;
+              if (r2.region_box.top >= gBottom - 0.3 * (gBottom - top) && r2.region_box.top > top + 1 && Math.min(gx1, cx1) - Math.max(gx0, cx0) > 0.3 * Math.min(gx1 - gx0, cx1 - cx0)) {
+                // the cell's own text starts a little lower than its edge: half of that padding may still be used
+                const firstTop = Math.min.apply(null, (r2.blue_boxes || []).map(function (o) { return o.yTop; }).concat([Infinity]));
+                const pad = isFinite(firstTop) && firstTop > r2.region_box.top ? 0.5 * (firstTop - r2.region_box.top) : 0;
+                nextTop = Math.min(nextTop, r2.region_box.top + pad);
+              }
+            }
             (r2.blue_boxes || []).forEach(function (o) {
               if ((group.source_box_ids || []).indexOf(o.id) >= 0) return;   // the group's own lines (other groups of the same region below it do count)
               const ox0 = o.naturalLeft != null ? o.naturalLeft : o.left, ox1 = o.naturalRight != null ? o.naturalRight : o.right;
@@ -7280,12 +7298,12 @@ The translated document must preserve the legal/practical meaning, effect, struc
         w[q % 360] += n;
       });
       let best = 0; [90, 180, 270].forEach(function (q) { if (w[q] > w[best]) best = q; });
-      // a picture + hidden text layer that is shown turned: the layer is not trusted (see pageIsImageWithHiddenText)
-      if (w[best] > 0 && best !== 0) {
+      // a picture + hidden text layer (turned or not): the layer was made by another tool and is not trusted (see pageIsImageWithHiddenText)
+      if (w[best] > 0) {
         let oldLayer = false;
         try { oldLayer = await pageIsImageWithHiddenText(jp); } catch (e) { oldLayer = false; }
         if (oldLayer) {
-          try { if (stripHiddenText(doc, pages[i - 1])) { stripped.add(i - 1); shown.push(0); log('Page ' + i + ': old hidden text layer removed (scan with an earlier OCR layer that does not match the picture) - it will be read again.'); continue; } } catch (e) {}
+          try { if (stripHiddenText(doc, pages[i - 1])) { stripped.add(i - 1); shown.push(0); log('Page ' + i + ': old hidden text layer removed (a scan carrying an earlier OCR layer, which is not trusted) - it will be read again with OCR.'); continue; } } catch (e) {}
         }
       }
       shown.push(w[best] > 0 ? best : 0);
@@ -8231,6 +8249,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     log('Translating ' + allRegions.length + ' region(s) to ' + targetLang + ' (v18 rules R1-R17 + domain glossary + reviewer agent)...');
     _newAbort();
     const responseByRegionId = await translateRegionsV18(model, allRegions, targetLang);
+    splitDistantScriptBoxes(responseByRegionId, allRegions, targetLang);
     normalizeNumericDates(responseByRegionId, allRegions, targetLang);
     rejoinWrappedEmails(responseByRegionId, allRegions);
     const combinedResponse = { regions: Array.from(responseByRegionId.entries()).map(function (e) { return { region_id: e[0], translation_groups: e[1] }; }) };
@@ -8283,6 +8302,45 @@ The translated document must preserve the legal/practical meaning, effect, struc
       });
     });
     if (n) log(n + ' e-mail address(es) that the original wrapped over two lines were joined again.');
+    return n;
+  }
+
+  // A group that holds boxes of two different scripts that sit far apart from each other (e.g. an English label on the left of a table row and its Arabic
+  // twin on the right, with other cells in between) is one translation written in ONE place. Its boxes that are already in the output script are not
+  // part of that translation: they become their own "skip" group (left untouched), so the translated text is placed where the foreign-script text was.
+  function splitDistantScriptBoxes(responseByRegionId, allRegions, targetLanguage) {
+    const RTL_LETTER = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/g, LAT_LETTER = /[A-Za-z\u00C0-\u024F]/g;
+    const plain = function (t) { return String(t || '').replace(/<\/?[a-zA-Z][^>]*>/g, ''); };
+    let n = 0;
+    allRegions.forEach(function (region) {
+      const groups = responseByRegionId.get(region.region_id);
+      if (!groups || !groups.length) return;
+      const byId = new Map((region.blue_boxes || []).map(function (b) { return [b.id, b]; }));
+      const rw = (region.region_box && region.region_box.w) || 0;
+      if (!(rw > 0)) return;
+      const out = [];
+      groups.forEach(function (g) {
+        out.push(g);
+        if (!g || g.status === 'skip' || !g.source_box_ids || g.source_box_ids.length < 2) return;
+        const info = g.source_box_ids.map(function (id) {
+          const b = byId.get(id); if (!b) return null;
+          const t = plain(b.text), rl = (t.match(RTL_LETTER) || []).length, ll = (t.match(LAT_LETTER) || []).length;
+          return { id: id, b: b, kind: (rl > 0 && ll <= 3) ? 'foreign' : (ll > 3 && rl === 0 ? 'latin' : 'mixed'), left: b.left, right: b.naturalRight != null ? b.naturalRight : b.right };
+        });
+        if (info.some(function (x) { return !x; })) return;
+        const foreign = info.filter(function (x) { return x.kind === 'foreign'; }), latin = info.filter(function (x) { return x.kind === 'latin'; });
+        if (!foreign.length || !latin.length || foreign.length + latin.length !== info.length) return;
+        // every Latin box must be far (more than a fifth of the region width) from every foreign-script box
+        const far = latin.every(function (l) { return foreign.every(function (f) { return Math.max(l.left - f.right, f.left - l.right) > 0.2 * rw; }); });
+        if (!far) return;
+        g.source_box_ids = foreign.map(function (x) { return x.id; });
+        out.push({ group_order: (g.group_order || 1) + 1, source_box_ids: latin.map(function (x) { return x.id; }), status: 'skip', groupstatus: g.groupstatus || '', translated_text: latin.map(function (x) { return plain(x.b.text); }).join(' ') });
+        n++;
+      });
+      out.forEach(function (g, i) { g.group_order = i + 1; });
+      responseByRegionId.set(region.region_id, out);
+    });
+    if (n) log(n + ' group(s) held text of two scripts far apart - the text already in the output script was split off and left in place.');
     return n;
   }
 
@@ -8399,13 +8457,15 @@ The translated document must preserve the legal/practical meaning, effect, struc
       const turned = await normalizePageRotation(work.slice(0));
       if (turned) { work = turned; log('Turned page(s) were set upright first.'); }
     } catch (x) { log('Could not straighten rotated pages: ' + (x && x.message || x), 'warn'); }
+    _azurePages.free = 0; _azurePages.paid = 0;
+    log('Checking the pages (text layer, rotation)...');
     const sc = await findScannedPages(work);
     if (!sc.scanned.length) {
       log('All ' + sc.numPages + ' page(s) already have a text layer - nothing to OCR.');
-      return { blob: new Blob([work], { type: 'application/pdf' }), scannedPages: [], numPages: sc.numPages, engines: {}, words: 0 };
+      return { blob: new Blob([work], { type: 'application/pdf' }), scannedPages: [], numPages: sc.numPages, engines: {}, words: 0, usage: getApiCalls() };
     }
     const r = await ocrSearchablePdf(work.slice(0), { azure: true, detectLanguages: opts.detectLanguages !== false, model: model, tessLangs: 'eng', threshold: 70, textOnlyCopy: opts.textOnlyCopy !== false });
-    return { blob: r.blob || new Blob([work], { type: 'application/pdf' }), textBlob: r.textBlob || null, scannedPages: sc.scanned, numPages: sc.numPages, engines: r.engines || {}, words: r.words || 0 };
+    return { blob: r.blob || new Blob([work], { type: 'application/pdf' }), textBlob: r.textBlob || null, scannedPages: sc.scanned, numPages: sc.numPages, engines: r.engines || {}, words: r.words || 0 , usage: getApiCalls() };
   }
 
   /*@EXPORT:translation*/
