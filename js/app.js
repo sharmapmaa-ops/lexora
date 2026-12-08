@@ -2952,6 +2952,8 @@
                                     if (r && r.open > 0) {
                                         r.open++;
                                         if (r.text !== text) { r.text = text; updateActivity('translation', r.id, 'Processing', `${fl}${text}`); }
+                                    } else if (r && r.text === text) {
+                                        r.open = 1;   // a later call of the same kind (next batch): the one existing "Sent" row is kept, no second row
                                     } else _apiRows[kind] = { id: addActivity('translation', `${fl}${text}`, 'Processing'), open: 1, text: text };
                                     refreshServicePage('translation');
                                 };
@@ -2968,6 +2970,7 @@
                                         const r = _apiRows[k];
                                         if (r && r.open > 0) { updateActivity('translation', r.id, status, null); r.open = 0; }
                                     });
+                                    [_azSentId, _azRecvId].forEach((id) => { const e = id != null && translationActivityLog.find(x => x.id === id); if (e && e.status === 'Processing') updateActivity('translation', id, status, null); });
                                 };
                                 window.__lexoraProcCloseAll = _procCloseAll;
                                 const _pgList = (arr) => Array.from(new Set(arr)).sort((x, y) => x - y).join(', ');
@@ -3001,6 +3004,20 @@
                                     const nm = what.replace(/\s*\(.*$/, '');
                                     return { k: 'other:' + nm, s: `API > Request Sent(${nm})`, r: `API > Request Received(${nm})` };
                                 };
+                                // Azure OCR: pages sent / received over all its small requests
+                                const _azSent = new Set(), _azRecv = new Set();
+                                let _azSentId = null, _azRecvId = null;
+                                const _azNums = (str) => { const out = []; String(str).split(',').forEach(x => { const r = /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(x); if (r) { for (let i = +r[1]; i <= +r[2]; i++) out.push(i); } else if (/\d/.test(x)) out.push(parseInt(x, 10)); }); return out; };
+                                const _azRange = (set) => {
+                                    const n = Array.from(set).sort((x, y) => x - y), runs = []; let a = n[0], b = n[0];
+                                    for (let i = 1; i <= n.length; i++) { if (n[i] === b + 1) { b = n[i]; continue; } runs.push(a === b ? `p${a}` : `p${a}\u2013p${b}`); a = b = n[i]; }
+                                    return runs.join(', ');
+                                };
+                                const _azSentText = () => `OCR (Azure) > Sent > ${_azRange(_azSent)}`;
+                                const _azRecvText = (fin) => {
+                                    const pend = Array.from(_azSent).filter(x => !_azRecv.has(x));
+                                    return `OCR (Azure) > Received > ${_azRange(_azRecv)}` + (!fin && pend.length ? ` | Awaiting pending response(s): ${_azRange(new Set(pend))}` : '');
+                                };
                                 // other waits (Azure OCR, domain, review ...): one waiting row per kind
                                 const _wait = {};
                                 const _recvShown = {};
@@ -3028,14 +3045,18 @@
                                     } else if (/^Azure OCR > not used/.test(m)) {
                                         return;   // no pages went to Azure: nothing to show
                                     } else if ((mm = /^Azure OCR > Sent > (free|paid) > pages (.+)$/.exec(m))) {
-                                        _apiSent('azure', `OCR (Azure) > Sent > ${mm[1]} tier > ${_fmtRange(mm[2])}`);
+                                        // Azure takes the pages in small groups (2 at a time on the free tier): ONE "Sent" row and ONE "Received" row for all of them
+                                        _azNums(mm[2]).forEach(x => _azSent.add(x));
+                                        if (_azSentId == null) _azSentId = addActivity('translation', `${fl}${_azSentText()}`, 'Processing');
+                                        else updateActivity('translation', _azSentId, 'Processing', `${fl}${_azSentText()}`);
                                     } else if ((mm = /^Azure OCR > Received > (free|paid) > pages (.*)$/.exec(m))) {
-                                        _apiDone('azure', 'Info');
-                                        addActivity('translation', `${fl}OCR (Azure) > Received > ${mm[1]} tier > ${_fmtRange(mm[2])}`, 'Success');
+                                        _azNums(mm[2]).forEach(x => _azRecv.add(x));
+                                        if (_azRecvId == null) _azRecvId = addActivity('translation', `${fl}${_azRecvText()}`, 'Processing');
+                                        else updateActivity('translation', _azRecvId, 'Processing', `${fl}${_azRecvText()}`);
                                     } else if ((mm = /^Azure OCR > Pages read: (\d+) on the free tier, (\d+) on the paid tier/.exec(m))) {
-                                        addActivity('translation', `${fl}OCR (Azure) > Pages > Free ${mm[1]}, Paid ${mm[2]}`, 'Info');
+                                        if (_azSentId != null) updateActivity('translation', _azSentId, 'Info', `${fl}${_azSentText()}`);
+                                        if (_azRecvId != null) updateActivity('translation', _azRecvId, 'Success', `${fl}${_azRecvText(true)} (Free ${mm[1]}, Paid ${mm[2]})`);
                                     } else if ((mm = /^Searchable PDF ready: (\d+) word/.exec(m))) {
-                                        addActivity('translation', `${fl}OCR (Azure) > Received > ${mm[1]} words`, 'Success');
                                         addActivity('translation', `${fl}Searchable PDF > Ready > ${mm[1]} words added (listed under the Activity Log buttons)`, 'Success');
                                     } else if (/^Detecting regions and layout/.test(m)) {
                                         if (_layoutRuns.n++ === 0) _procStart('layout', 'System > Creating box layout');
