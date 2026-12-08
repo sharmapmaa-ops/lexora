@@ -12,12 +12,12 @@
   function log(m, level) { _log(m, level || 'info'); }
   function setLogHandler(fn) { _log = (typeof fn === 'function') ? fn : _log; }
 
-  let _apiCalls = { json: 0, image: 0 };
+  let _apiCalls = { json: 0, image: 0, azure: 0 };
   let _apiUsage = { cost: 0, costKnown: false, input: 0, output: 0, reasoning: 0 };
   let _apiCallSeq = 0;
-  function resetApiCalls() { _apiCalls = { json: 0, image: 0 }; _apiUsage = { cost: 0, costKnown: false, input: 0, output: 0, reasoning: 0 }; _apiCallSeq = 0; }
+  function resetApiCalls() { _apiCalls = { json: 0, image: 0, azure: 0 }; _apiUsage = { cost: 0, costKnown: false, input: 0, output: 0, reasoning: 0 }; _apiCallSeq = 0; }
   function getApiCalls() {
-    return { json: _apiCalls.json, image: _apiCalls.image,
+    return { json: _apiCalls.json, image: _apiCalls.image, azure: _apiCalls.azure,
       cost: _apiUsage.costKnown ? _apiUsage.cost : null,
       inputTokens: _apiUsage.input, outputTokens: _apiUsage.output, reasoningTokens: _apiUsage.reasoning };
   }
@@ -190,6 +190,11 @@
   // or two separate items ("Start date: 1 Nov 2013" + "End date: 31 Oct 2018"): the geometry is the same, only the meaning tells.
   // While the boxes are built, every such pair whose upper line stops well short of the margin is collected (_wrapCandidates); one model call
   // then judges them and the pairs it calls "separate" are not chained into one box when the layout is detected again.
+  // What the page analysis found (page picture, text items, rotated text) is kept for the length of ONE translation run: the layout is built
+  // up to three times (first look, again with the line wrap decisions, the With_Box picture) and only the box building differs between them.
+  let _pageCache = null;
+  const PAGE_CACHE_IMAGE_MAX_PAGES = 12;   // the page pictures are big: a longer document keeps only the text items
+  function cacheClone(v) { try { return structuredClone(v); } catch (e) { return null; } }
   let _wrapCandidates = [];
   let _wrapDecisions = null;   // Map key -> 'separate'
   const _wrapClean = function (t) { return String(t || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(); };
@@ -4378,6 +4383,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       const sx = pw / viewport.width, sy = ph / viewport.height;
       const ops = await page.getOperatorList();
       const pageH = viewport.height;
+      const pc = _pageCache ? (_pageCache.get(pageNum) || _pageCache.set(pageNum, {}).get(pageNum)) : null;
 
       // Render the page once (at a higher, independent resolution) to sample
       // real pixel colors for text — see sampleTextColorFromPixels. The
@@ -4391,7 +4397,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
       // per glyph for that voting to be reliable.
       const colorSampleScale = 3;
       let pageImgData = null, pageImgWidth = 0, pageImgHeight = 0, colorSampleRatio = 1;
-      try {
+      if (pc && pc.img) {
+        pageImgData = pc.img.data; pageImgWidth = pc.img.w; pageImgHeight = pc.img.h; colorSampleRatio = pc.img.ratio;
+      } else try {
         const sampleViewport = page.getViewport({ scale: colorSampleScale });
         const renderCanvas = document.createElement('canvas');
         renderCanvas.width = Math.ceil(sampleViewport.width);
@@ -4402,6 +4410,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
         pageImgHeight = renderCanvas.height;
         pageImgData = renderCtx.getImageData(0, 0, pageImgWidth, pageImgHeight).data;
         colorSampleRatio = colorSampleScale / scale;
+        if (pc && pdf.numPages <= PAGE_CACHE_IMAGE_MAX_PAGES) pc.img = { data: pageImgData, w: pageImgWidth, h: pageImgHeight, ratio: colorSampleRatio };
       } catch (renderErr) {
         console.warn('Page render for color sampling failed, falling back to black text:', renderErr);
         pageImgData = null;
@@ -4412,7 +4421,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
       // ===== PATCH (standalone, not in project): rectangles from the picture of an image-only page =====
       if (rectsRaw.length === 0 && pageImgData && pageIsImageOnly(ops, viewport.width / scale, pageH / scale)) {
         pagePicture = true;
-        const earlyText = await extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+        let earlyText = pc && pc.early ? cacheClone(pc.early) : null;
+        if (!earlyText) { earlyText = await extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio); if (pc) pc.early = cacheClone(earlyText); }
         rectsRaw = rasterRectsForPage(pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio, earlyText).filter(function(r) { return !isNearWhite(r.color); });
         // a rectangle with no text inside is not made at all
         const rasterLines = rasterLinesForPage(pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio, earlyText);
@@ -4551,7 +4561,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
         return true;
       });
 
-      const textItems = await extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+      let textItems = pc && pc.items ? cacheClone(pc.items) : null;
+      if (!textItems) { textItems = await extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio); if (pc) pc.items = cacheClone(textItems); }
       if (pagePicture) textItems.forEach(function (it) { it.pic = true; });
       if (pagePicture && pageImgData) markPictureStyles(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
       // A small shape that sits inside one wide piece of text (a few letters' worth of a larger word, found in a picture) is not a frame around
@@ -4754,7 +4765,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
 
       // Text at any other angle (vertical, upside-down, diagonal): one region per line, see extractRotatedLineRegions
       try {
-        const rotRegions = await extractRotatedLineRegions(page, pageNum, scale, pageH, sx, sy, ph, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+        let rotRegions = pc && pc.rot ? cacheClone(pc.rot) : null;
+        if (!rotRegions) { rotRegions = await extractRotatedLineRegions(page, pageNum, scale, pageH, sx, sy, ph, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio); if (pc) pc.rot = cacheClone(rotRegions); }
         rotRegions.forEach(function (r) { totalBoxes++; pageRegions.push(r); });
       } catch (rotErr) { console.warn('Rotated text capture failed for page', pageNum, rotErr); }
 
@@ -6034,45 +6046,52 @@ The translated document must preserve the legal/practical meaning, effect, struc
     // Domain classification + glossary persona (same matching as v14TranslateAllPages).
     const sampleText = [];
     maskedRegions.forEach(function (r) { r.blue_boxes.forEach(function (b) { if (sampleText.length < 25 && b.text) sampleText.push(b.text); }); });
-    log('Detecting document domain for terminology matching...', 'info');
-    const domainInfo = await v14ClassifyTranslationDomain(model, sampleText.join('\n').slice(0, 1500));
-    let matchedDomainKey = null;
-    const dynamicDomains = await v14FetchDynamicDomains();
-    const knownDomainNames = Object.keys(TRANSLATION_DOMAIN_EXPERTS).concat(Object.keys(dynamicDomains));
-    for (const d of knownDomainNames) {
-      if (d.toLowerCase() === domainInfo.domain.toLowerCase()) { matchedDomainKey = d; break; }
-    }
-    if (!matchedDomainKey) {
+    // The domain call does not depend on the grouping (and the grouping does not depend on the domain): both are sent at the same time.
+    const domainPromise = (async function () {
+      log('Detecting document domain for terminology matching...', 'info');
+      const domainInfo = await v14ClassifyTranslationDomain(model, sampleText.join('\n').slice(0, 1500));
+      let matchedDomainKey = null;
+      const dynamicDomains = await v14FetchDynamicDomains();
+      const knownDomainNames = Object.keys(TRANSLATION_DOMAIN_EXPERTS).concat(Object.keys(dynamicDomains));
       for (const d of knownDomainNames) {
-        if (domainInfo.domain.toLowerCase().includes(d.toLowerCase()) || d.toLowerCase().includes(domainInfo.domain.toLowerCase())) {
-          matchedDomainKey = d; break;
+        if (d.toLowerCase() === domainInfo.domain.toLowerCase()) { matchedDomainKey = d; break; }
+      }
+      if (!matchedDomainKey) {
+        for (const d of knownDomainNames) {
+          if (domainInfo.domain.toLowerCase().includes(d.toLowerCase()) || d.toLowerCase().includes(domainInfo.domain.toLowerCase())) {
+            matchedDomainKey = d; break;
+          }
         }
       }
-    }
-    if (matchedDomainKey) {
-      if (!TRANSLATION_DOMAIN_EXPERTS[matchedDomainKey] && dynamicDomains[matchedDomainKey]) {
-        TRANSLATION_DOMAIN_EXPERTS[matchedDomainKey] = dynamicDomains[matchedDomainKey];
+      if (matchedDomainKey) {
+        if (!TRANSLATION_DOMAIN_EXPERTS[matchedDomainKey] && dynamicDomains[matchedDomainKey]) {
+          TRANSLATION_DOMAIN_EXPERTS[matchedDomainKey] = dynamicDomains[matchedDomainKey];
+        }
+        domainInfo.domain = matchedDomainKey;
+        log(`Detected domain: ${domainInfo.domain} (${domainInfo.docType})`, 'info');
+      } else {
+        log(`Detected a new domain not seen before: "${domainInfo.domain}" - generating a matching expert profile...`, 'info');
+        try {
+          const newProfile = await v14GenerateAndSaveDomainExpert(model, domainInfo.domain, domainInfo.docType, sampleText.join('\n').slice(0, 1500));
+          TRANSLATION_DOMAIN_EXPERTS[domainInfo.domain] = newProfile;
+          log(`New domain profile created and saved for future documents: "${domainInfo.domain}"`, 'info');
+        } catch (genErr) {
+          log('Could not generate a new domain profile (' + genErr.message + ') - continuing with General Business terminology instead.', 'warn');
+          domainInfo.domain = 'General Business';
+        }
       }
-      domainInfo.domain = matchedDomainKey;
-      log(`Detected domain: ${domainInfo.domain} (${domainInfo.docType})`, 'info');
-    } else {
-      log(`Detected a new domain not seen before: "${domainInfo.domain}" - generating a matching expert profile...`, 'info');
-      try {
-        const newProfile = await v14GenerateAndSaveDomainExpert(model, domainInfo.domain, domainInfo.docType, sampleText.join('\n').slice(0, 1500));
-        TRANSLATION_DOMAIN_EXPERTS[domainInfo.domain] = newProfile;
-        log(`New domain profile created and saved for future documents: "${domainInfo.domain}"`, 'info');
-      } catch (genErr) {
-        log('Could not generate a new domain profile (' + genErr.message + ') - continuing with General Business terminology instead.', 'warn');
-        domainInfo.domain = 'General Business';
-      }
-    }
+      return domainInfo;
+    })();
+    const learnedRulesPromise = v14FetchTranslationRules();
+    domainPromise.catch(function () {}); learnedRulesPromise.catch(function () {});
     const targetCountry = window.getSetupPref ? window.getSetupPref('translation', 'targetCountry', '') : '';
-    const learnedRulesBlock = await v14FetchTranslationRules();
-    const PAGE_CONCURRENCY = 4;
+    const PAGE_CONCURRENCY = 10;   // the pages are translated at the same time (up to 10 requests on their way)
 
     // ---- Call 1: grouping, whole document in ONE call ----
     onLog('Grouping: sending ' + maskedRegions.length + ' region(s)...');
     const rangesByRegion = await callGroupingChunked(model, maskedRegions, onLog);
+    const domainInfo = await domainPromise;
+    const learnedRulesBlock = await learnedRulesPromise;
     let invalid = maskedRegions.filter(function (r) { return !rangesByRegion.has(r.region_id); });
     if (invalid.length) {
       onLog('Grouping: ' + invalid.length + ' region(s) invalid or missing — retrying them once...');
@@ -6277,64 +6296,33 @@ The translated document must preserve the legal/practical meaning, effect, struc
       stillBad = units.filter(unitLooksUntranslated);
     }
 
-    // ---- Call 3: final agent, ONLY on pending groups ----
-    // Pending = still missing, or still looks untranslated, after the
-    // retries. One call with the selected Lexora rules + domain persona +
-    // target country + learned rules. Nothing pending -> no call.
-    const pending = units.filter(function (u) { return !textByUnit.has(u.region_id) || unitLooksUntranslated(u); });
-    if (!pending.length) {
-      onLog('Final agent skipped - no pending (missing/untranslated) groups.');
-    } else {
-      onLog('Final agent on ' + pending.length + ' pending group(s) only.');
-      const finalRules = finalAgentRulesBlock(targetLanguage, targetCountry, domainInfo) + (learnedRulesBlock || '');
-      const collect = {};
-      try {
-        const reviewed = await v14ReviewTranslation(model,
-          pending.map(function (u) { return { id: u.region_id, text: u.blue_boxes[0].markupText || u.blue_boxes[0].text }; }),
-          pending.map(function (u) { return { id: u.region_id, translated_text: textByUnit.get(u.region_id) || '' }; }),
-          targetLanguage, targetCountry, domainInfo, { extraRulesBlock: finalRules, collect: collect, label: 'Final agent (' + pending.length + ' pending group(s))' });
-        (reviewed || []).forEach(function (t) {
-          if (t && t.id && typeof t.translated_text === 'string' && t.translated_text.trim()) textByUnit.set(t.id, t.translated_text);
-        });
-        const scores = collect.scores || [];
-        const codeIssues = collect.codeIssues || [];
-        const learnedRules = collect.learnedRules || [];
-        log('Final agent: ' + (collect.applied || 0) + ' correction(s) applied' +
-          (codeIssues.length ? (', ' + codeIssues.length + ' possible code-level issue(s) flagged for review') : '') +
-          (learnedRules.length ? (', ' + learnedRules.length + ' possible new rule(s) suggested for review') : '') + '.', 'info');
-        if (scores.length) log('Faithfulness score (pending groups): ' + scores[0] + '/100', scores[0] >= 90 ? 'info' : 'warn');
-        if (codeIssues.length) {
-          v14SaveCodeIssues(codeIssues, domainInfo).catch(function (e) {
-            log('Could not save flagged code issue(s): ' + e.message, 'warn');
-          });
-        }
-        if (learnedRules.length) {
-          v14SaveLearnedRules(learnedRules, domainInfo).catch(function (e) {
-            log('Could not save learned rule(s): ' + e.message, 'warn');
-          });
-        }
-      } catch (agentErr) {
-        try { console.error('Final agent failed:', agentErr.message); } catch (e) {}
-        log('Final agent could not complete (' + agentErr.message + ') - pending groups kept as they are.', 'warn');
-      }
-    }
-
-    // ---- Quality review: the final agent reads EVERY translated group once more, against the source ----
-    // The pending-groups call above only catches what is missing / untranslated. This pass checks the quality of the rest: the wording
-    // against the terminology glossary and the translation rules, the translation itself (meaning, grammar), upper / lower case and full
-    // stops, OCR slips, stray pieces. A correction is taken only when numbers and formatting tags stay exactly as they were.
-    await (async function qualityReview() {
-      const cand = units.filter(function (u) {
-        if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return false;
-        const t = String(textByUnit.get(u.region_id) || '').replace(/<[^>]*>/g, '').trim();
-        return t.length >= 25;
+    // ---- Reviewer: ONE call over the translated groups (missing translation, glossary, rules, meaning, quality, terminology) ----
+    // Replaces the three separate passes (final agent on pending groups, quality review, meaning check). Groups that are still missing /
+    // untranslated, groups the local meaning test or the translator flagged, and every group long enough to need a second look go to the
+    // reviewer together with the selected Lexora rules, the domain persona, the target country, the learned rules and the glossary.
+    // A document of up to REVIEW_BATCH groups is ONE call; a bigger one is cut into batches that are sent at the same time.
+    await (async function reviewerPass() {
+      const REVIEW_BATCH = 80;
+      const pendingIds = new Set(units.filter(function (u) { return !textByUnit.has(u.region_id) || unitLooksUntranslated(u); }).map(function (u) { return u.region_id; }));
+      function localRisks(u) { return targetCode === 'en' ? semanticRisks(u.blue_boxes[0].markupText || u.blue_boxes[0].text, textByUnit.get(u.region_id)) : []; }
+      const riskById = new Map();
+      units.forEach(function (u) {
+        if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return;
+        const r = localRisks(u).slice();
+        if (legalFlagByUnit.has(u.region_id)) r.push('the translator reports: ' + legalFlagByUnit.get(u.region_id));
+        if (r.length) riskById.set(u.region_id, r);
       });
-      if (!cand.length) { onLog('Final agent quality review skipped - no translated group long enough to review.'); return; }
-      onLog('Final agent quality review on ' + cand.length + ' translated group(s).');
-      const rules = finalAgentRulesBlock(targetLanguage, targetCountry, domainInfo) + (learnedRulesBlock || '') +
+      const cand = units.filter(function (u) {
+        if (pendingIds.has(u.region_id) || riskById.has(u.region_id)) return true;
+        if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return false;
+        return String(textByUnit.get(u.region_id) || '').replace(/<[^>]*>/g, '').trim().length >= 25;
+      });
+      if (!cand.length) { onLog('Reviewer skipped - no group to review.'); return; }
+      onLog('Reviewer on ' + cand.length + ' group(s): ' + pendingIds.size + ' missing / untranslated, ' + riskById.size + ' flagged for meaning, the rest for quality.');
+      const baseRules = finalAgentRulesBlock(targetLanguage, targetCountry, domainInfo) + (learnedRulesBlock || '') +
         (useGlossary ? '\n\n@@G:lease:' + String(targetLanguage || '').replace(/[@\r\n]/g, ' ').slice(0, 60) + '@@' : '') +
-        '\n\nQUALITY REVIEW - for EVERY entry compare the source with the current translation and correct it ONLY where one of these is wrong: ' +
-        '(1) meaning: a word, sentence, condition or exception that is missing, added, or changed; ' +
+        '\n\nREVIEW - for EVERY entry compare the source with the current translation. An entry whose translation is empty or still in the source language must be translated. Otherwise correct it ONLY where one of these is wrong: ' +
+        '(1) meaning: a word, sentence, condition or exception that is missing, added, or changed; an obligation ("shall"), a permission ("may"), a prohibition ("may not"), an exception, a condition or a reservation ("without prejudice") that the source has must be in the translation, and the translation must not forbid, allow or oblige anything the source does not; ' +
         '(2) terminology: a term that does not follow the terminology glossary / required wording above, or the same term written in different ways in different entries (the same defined party name, e.g. THE LANDLORD / THE TENANT, is always written the same way); ' +
         '(3) grammar and fluency of the ' + targetLanguage + ' text; ' +
         '(4) upper / lower case: a word written in capitals in the source (a heading, a party name, a clause ordinal such as PRIMERA / SEGUNDA) is in capitals in the translation, ordinary words keep ordinary case and every sentence starts with a capital; ' +
@@ -6342,75 +6330,48 @@ The translated document must preserve the legal/practical meaning, effect, struc
         '(6) OCR slips that are certain from the rest of the text (a name, an ID, a clause number such as "2 1)" for "2.1)", "#" read as a digit); ' +
         '(7) a stray piece or a duplicated word / party name that makes no sentence. ' +
         'Do not re-phrase text that is already correct, do not change numbers, dates or amounts, keep the <b> <i> <u> tags exactly where they are. Return an entry ONLY when you change it.';
-      let fixed = 0, refused = 0;
-      for (let at = 0; at < cand.length; at += 25) {
-        const part = cand.slice(at, at + 25);
+      const batches = [];
+      for (let at = 0; at < cand.length; at += REVIEW_BATCH) batches.push(cand.slice(at, at + REVIEW_BATCH));
+      let fixed = 0, refused = 0, filled = 0, applied = 0;
+      const allCodeIssues = [], allLearned = [], allScores = [];
+      await Promise.all(batches.map(async function (part, bi) {
+        const notes = part.filter(function (u) { return pendingIds.has(u.region_id) || riskById.has(u.region_id); }).map(function (u) {
+          return '- entry ' + u.region_id + ': ' + (pendingIds.has(u.region_id) ? 'no translation yet or still untranslated - translate it' : riskById.get(u.region_id).join('; '));
+        }).join('\n');
+        const collect = {};
         try {
           const reviewed = await v14ReviewTranslation(model,
             part.map(function (u) { return { id: u.region_id, text: u.blue_boxes[0].markupText || u.blue_boxes[0].text }; }),
-            part.map(function (u) { return { id: u.region_id, translated_text: textByUnit.get(u.region_id) }; }),
-            targetLanguage, targetCountry, domainInfo, { extraRulesBlock: rules, collect: {}, label: 'Quality review (' + part.length + ' group(s))' });
+            part.map(function (u) { return { id: u.region_id, translated_text: textByUnit.get(u.region_id) || '' }; }),
+            targetLanguage, targetCountry, domainInfo,
+            { extraRulesBlock: baseRules + (notes ? '\n\nFLAGGED ENTRIES (look at these first):\n' + notes : ''), collect: collect,
+              label: 'Reviewer (' + part.length + ' group(s))' + (batches.length > 1 ? ' ' + (bi + 1) + '/' + batches.length : '') });
           const byId = new Map(); (reviewed || []).forEach(function (t) { if (t && t.id) byId.set(t.id, t.translated_text); });
           part.forEach(function (u) {
-            const id = u.region_id, old = textByUnit.get(id), nw = byId.get(id);
+            const id = u.region_id, old = textByUnit.get(id) || '', nw = byId.get(id);
             if (typeof nw !== 'string' || !nw.trim() || nw === old) return;
-            if (digitSignature(nw) !== digitSignature(old) || tagSignature(nw) !== tagSignature(old) || nw.length > 1.5 * old.length + 20 || nw.length < 0.6 * old.length - 10) {
-              refused++; return;
-            }
+            if (pendingIds.has(id)) { textByUnit.set(id, nw); filled++; return; }
+            const flagged = riskById.has(id);
+            const hi = flagged ? 2.2 : 1.5, lo = flagged ? 0.4 : 0.6;
+            if (digitSignature(nw) !== digitSignature(old) || tagSignature(nw) !== tagSignature(old) || nw.length > hi * old.length + 20 || nw.length < lo * old.length - 10) { refused++; return; }
             textByUnit.set(id, nw); fixed++;
           });
+          applied += collect.applied || 0;
+          (collect.codeIssues || []).forEach(function (x) { allCodeIssues.push(x); });
+          (collect.learnedRules || []).forEach(function (x) { allLearned.push(x); });
+          (collect.scores || []).forEach(function (x) { allScores.push(x); });
         } catch (e) {
           if (_abort && _abort.signal && _abort.signal.aborted) throw e;
-          onLog('Final agent quality review could not complete a batch (' + e.message + ') - those groups are kept as they are.', 'warn');
+          onLog('Reviewer could not complete a batch (' + (e && e.message || e) + ') - those groups are kept as they are.', 'warn');
         }
-      }
-      onLog('Final agent quality review: ' + fixed + ' group(s) corrected' + (refused ? ', ' + refused + ' correction(s) not taken (numbers / tags / length changed)' : '') + '.');
-    })();
-
-    // ---- Meaning check (local test, then the reviewer ONLY on the groups at risk) ----
-    await (async function semanticPass() {
-      // Two sources of "at risk": (1) the local word test - Arabic source into English only; (2) the translator's own
-      // flag (R22 "legal_force_issue"), which works for every source and target language. Only flagged groups reach
-      // the reviewer, so a clean document costs no extra call.
-      function localRisks(u) { return targetCode === 'en' ? semanticRisks(u.blue_boxes[0].markupText || u.blue_boxes[0].text, textByUnit.get(u.region_id)) : []; }
-      const risky = [];
-      units.forEach(function (u) {
-        if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return;
-        const r = localRisks(u).slice();
-        if (legalFlagByUnit.has(u.region_id)) r.push('the translator reports: ' + legalFlagByUnit.get(u.region_id));
-        if (r.length) risky.push({ u: u, risks: r });
-      });
-      if (!risky.length) { onLog('Meaning check: no group at risk (obligation / prohibition / exception / condition / reservation / written form kept in every group).'); return; }
-      onLog('Meaning check: ' + risky.length + ' group(s) at risk - sent to the reviewer.', 'warn');
-      let fixed = 0, kept = 0;
-      for (let at = 0; at < risky.length; at += 40) {
-        const part = risky.slice(at, at + 40);
-        const notes = part.map(function (x) { return '- entry ' + x.u.region_id + ': ' + x.risks.join('; '); }).join('\n');
-        const rules = finalAgentRulesBlock(targetLanguage, targetCountry, domainInfo) + (learnedRulesBlock || '') +
-          '\n\nMEANING CHECK - these entries were flagged by a local test. For each one compare the source with the translation and correct the translation ONLY where the legal force really differs: an obligation ("shall"), a permission ("may"), a prohibition ("may not"), an exception, a condition or a reservation ("without prejudice") that the source has must be in the translation, and the translation must not forbid, allow or oblige anything the source does not. Do not change numbers, dates, names or <b><i><u> tags. If the translation is already right, return it unchanged.\n' + notes;
-        try {
-          const reviewed = await v14ReviewTranslation(model,
-            part.map(function (x) { return { id: x.u.region_id, text: x.u.blue_boxes[0].markupText || x.u.blue_boxes[0].text }; }),
-            part.map(function (x) { return { id: x.u.region_id, translated_text: textByUnit.get(x.u.region_id) }; }),
-            targetLanguage, targetCountry, domainInfo, { extraRulesBlock: rules, collect: {}, label: 'Meaning check (' + part.length + ' group(s) at risk)' });
-          const byId = new Map(); (reviewed || []).forEach(function (t) { if (t && t.id) byId.set(t.id, t.translated_text); });
-          part.forEach(function (x) {
-            const id = x.u.region_id, old = textByUnit.get(id), nw = byId.get(id);
-            if (typeof nw !== 'string' || !nw.trim() || nw === old) return;
-            // a correction is taken only when it leaves numbers, dates and formatting tags exactly as they were
-            if (digitSignature(nw) !== digitSignature(old) || tagSignature(nw) !== tagSignature(old) || nw.length > 2.2 * old.length + 20 || nw.length < 0.4 * old.length - 10) {
-              kept++; onLog('Meaning check: correction for page ' + x.u._pageNum + ' not taken (numbers / tags / length changed) - the earlier translation is kept.', 'warn'); return;
-            }
-            textByUnit.set(id, nw); fixed++;
-          });
-        } catch (e) {
-          if (_abort && _abort.signal && _abort.signal.aborted) throw e;
-          onLog('Meaning check could not complete (' + e.message + ') - the groups are kept as they are.', 'warn');
-        }
-      }
-      const still = risky.filter(function (x) { return localRisks(x.u).length; });   // only the local word test can re-check a result; flags from the translator are settled by the reviewer
-      onLog('Meaning check: ' + fixed + ' translation(s) corrected' + (kept ? ', ' + kept + ' correction(s) refused by the number/tag test' : '') + '; ' + still.length + ' group(s) still flagged' +
-        (still.length ? ' for a human check (page ' + Array.from(new Set(still.map(function (x) { return x.u._pageNum; }))).sort(function (a, b) { return a - b; }).join(', ') + ')' : '') + '.', still.length ? 'warn' : 'info');
+      }));
+      onLog('Reviewer: ' + fixed + ' group(s) corrected' + (filled ? ', ' + filled + ' missing translation(s) filled' : '') + (refused ? ', ' + refused + ' correction(s) not taken (numbers / tags / length changed)' : '') +
+        (allCodeIssues.length ? ', ' + allCodeIssues.length + ' possible code-level issue(s) flagged for review' : '') + (allLearned.length ? ', ' + allLearned.length + ' possible new rule(s) suggested for review' : '') + '.');
+      if (allScores.length) log('Faithfulness score: ' + allScores[0] + '/100', allScores[0] >= 90 ? 'info' : 'warn');
+      if (allCodeIssues.length) v14SaveCodeIssues(allCodeIssues, domainInfo).catch(function (e) { log('Could not save flagged code issue(s): ' + e.message, 'warn'); });
+      if (allLearned.length) v14SaveLearnedRules(allLearned, domainInfo).catch(function (e) { log('Could not save learned rule(s): ' + e.message, 'warn'); });
+      const still = Array.from(riskById.keys()).map(function (id) { return units.find(function (u) { return u.region_id === id; }); }).filter(function (u) { return u && localRisks(u).length; });
+      if (still.length) onLog('Meaning check: ' + still.length + ' group(s) still flagged for a human check (page ' + Array.from(new Set(still.map(function (u) { return u._pageNum; }))).sort(function (x, y) { return x - y; }).join(', ') + ').', 'warn');
     })();
     // One status per region group_id: all units of the group agree -> that status; they disagree
     // (e.g. a group split over two calls) -> "multi".
@@ -7527,6 +7488,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       const chunk = freeOn ? remaining.slice(0, FREE_CHUNK) : remaining.slice();
       const tier = freeOn ? 'free' : 'paid';
       log('Sending page(s) ' + pagesParam(chunk) + ' to Azure (' + (tier === 'free' ? 'free tier, 2 pages at a time' : 'paid tier, one file') + ')...');
+      _apiCalls.azure++;
       log('Azure OCR > Sent > ' + tier + ' > pages ' + pagesParam(chunk));
       const mini = await miniPdf(buf, chunk);
       let result;
@@ -8257,7 +8219,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     opts = opts || {};
     const model = opts.model || '';   // empty: the server uses OPENROUTER_MODEL
     const targetLang = opts.targetLang || 'English';
-    resetApiCalls();
+    if (!opts.keepCounters) resetApiCalls();   // translateDocument has already counted the calls of the steps before this one (line wrap check)
     const allRegions = [];
     detection.pageNumbers.forEach(function (pageNum) {
       const pd = detection.pageData.get(pageNum);
@@ -8361,17 +8323,23 @@ The translated document must preserve the legal/practical meaning, effect, struc
   // detectContent, then the line wrap check on the ambiguous line pairs; when it finds separate items the layout is detected once more
   async function detectContentWithWraps(buf, model) {
     _wrapCandidates = []; _wrapDecisions = null;
-    let detection = await detectContent(buf.slice(0));
-    if (_wrapCandidates.length) {
-      const decided = await decideLineWraps(model, _wrapCandidates);
-      if (decided.size) {
-        _wrapDecisions = decided;
-        log('Detecting the layout again with the line wrap decisions...');
-        detection = await detectContent(buf.slice(0));
+    const ownCache = !_pageCache;
+    if (ownCache) _pageCache = new Map();
+    try {
+      let detection = await detectContent(buf.slice(0));
+      if (_wrapCandidates.length) {
+        const decided = await decideLineWraps(model, _wrapCandidates);
+        if (decided.size) {
+          _wrapDecisions = decided;
+          log('System > Applying line wrap decisions');
+          detection = await detectContent(buf.slice(0));
+        }
       }
+      return detection;
+    } finally {
+      _wrapDecisions = null; _wrapCandidates = [];
+      if (ownCache) _pageCache = null;
     }
-    _wrapDecisions = null; _wrapCandidates = [];
-    return detection;
   }
 
   async function translateDocument(file, opts, onLog) {
@@ -8405,9 +8373,13 @@ The translated document must preserve the legal/practical meaning, effect, struc
       if (r.blob) { searchableBlob = r.blob; work = await r.blob.arrayBuffer(); }
     }
     if (keepOriginal) return { blob: new Blob([work], { type: 'application/pdf' }), combinedResponse: null, withBoxPdfBlob: null, searchableBlob: searchableBlob, detectionReport: null, usage: getApiCalls() };
-    const detection = await detectContentWithWraps(work.slice(0), model);
-    const r = await translateToPdf(work.slice(0), detection, { model: model, targetLang: targetLang });
-    const withBoxFinal = detection.redrawWithBox ? await detection.redrawWithBox() : detection.withBoxBlob;
+    _pageCache = new Map();
+    let detection, r, withBoxFinal;
+    try {
+      detection = await detectContentWithWraps(work.slice(0), model);
+      r = await translateToPdf(work.slice(0), detection, { model: model, targetLang: targetLang, keepCounters: true });
+      withBoxFinal = detection.redrawWithBox ? await detection.redrawWithBox() : detection.withBoxBlob;
+    } finally { _pageCache = null; }
     return { blob: r.blob, combinedResponse: r.combinedResponse, withBoxPdfBlob: withBoxFinal, searchableBlob: searchableBlob, detectionReport: detection.pages, usage: r.usage };
   }
 

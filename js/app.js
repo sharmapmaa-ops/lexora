@@ -1714,6 +1714,21 @@
                 return totalCredit - totalDebit;
             }
 
+            // Charge reservation: before a file starts, its amount is put on hold so several paid
+            // services running together cannot spend the same money twice. A hold is released if
+            // the process fails or is stopped, and removed when the real charge is deducted.
+            // (Held in this browser session; every service of this app shares the same holds.)
+            const _chargeHolds = {};
+            function getHeldAmount() { return Object.keys(_chargeHolds).reduce((a, k) => a + (_chargeHolds[k] || 0), 0); }
+            function getAvailableBalance() { return getCurrentBalance() - getHeldAmount(); }
+            function holdCharge(key, amount) {
+                if (!(amount > 0)) return true;
+                if (getAvailableBalance() < amount) return false;
+                _chargeHolds[key] = amount;
+                return true;
+            }
+            function releaseCharge(key) { delete _chargeHolds[key]; }
+
             // ------------------------------------------------------------
             // Lease Abstraction real-processing helpers (section 14)
             // ------------------------------------------------------------
@@ -1940,12 +1955,11 @@
                 const rateLabel = serviceId === 'translation'
                     ? `${myPlan.name} plan: Translation ${currencySymbol()}${(getServiceUnitAmount('translation', myPlan) || 0)}/${isPerPage ? 'Page' : 'Document'}`
                     : `${myPlan.name} plan`;
-                const balanceCheckId = addActivity(serviceId,
-                    `System > Checking Wallet Balance > ${currencySymbol()}${totalNeeded.toFixed(2)} required for ${billable.length} file(s) (${rateLabel})`, 'Processing');
+                // (a passing balance check is listed per file, right under its "File Processing" row)
                 refreshServicePage(serviceId);
 
-                if (totalNeeded > 0 && getCurrentBalance() < totalNeeded) {
-                    updateActivity(serviceId, balanceCheckId, 'Failed');
+                if (totalNeeded > 0 && getAvailableBalance() < totalNeeded) {
+                    addActivity(serviceId, `System > Checking Wallet vs Service Charge = Insufficient Balance (${currencySymbol()}${totalNeeded.toFixed(2)} required for ${billable.length} file(s), ${rateLabel})`, 'Failed');
                     addActivity(serviceId,
                         `System > Process Aborted > Insufficient balance - you have ${currencySymbol()}${getCurrentBalance().toFixed(2)}, but ${currencySymbol()}${totalNeeded.toFixed(2)} is required for ${billable.length} file(s)`,
                         'Failed');
@@ -1954,7 +1968,6 @@
                     showWarning(`Insufficient balance. Processing ${billable.length} file(s) requires ${currencySymbol()}${totalNeeded.toFixed(2)}${estimateNote} on your ${myPlan.name} plan, but your wallet only has ${currencySymbol()}${getCurrentBalance().toFixed(2)}. Please add balance and click Start again.`);
                     return;
                 }
-                updateActivity(serviceId, balanceCheckId, 'Info');
 
                 // What the user actually selected for this run.
                 if (serviceId === 'translation') {
@@ -1967,9 +1980,7 @@
                     const _ls = document.getElementById('translationLangSelect');
                     const _lang = (_ls && _ls.value) || 'original';
                     const _translateOn = _lang !== 'original';
-                    addActivity(serviceId,
-                        `System > ${_translateOn ? 'With Translation (' + _lang + ')' : 'Without Translation'}`,
-                        'Success');
+                    if (!_translateOn) addActivity(serviceId, 'System > Without Translation', 'Success');
                     refreshServicePage(serviceId);
 
                     // The old single upfront "Use Aspose?" confirmation dialog
@@ -2774,6 +2785,7 @@
                     const processAgents = getAgents('translation').filter(a => a.phase !== 'scan');
                     const agentName = (list, idx) => (list[idx] && list[idx].name) || 'Unassigned';
 
+                    let _holdKey = null;
                     try {
                         // ---- Upload - silent, folds into File Scanning ----
                         activeAgentId = null;
@@ -2814,6 +2826,20 @@
                             // Status meaning: Processing = step started,
                             // Success = step finished, Info = informational.
                             const fileProcId = addActivity('translation', `${fl}File Processing > ${file.name}`, 'Info');
+                            {
+                                const _pl = getMyPlan();
+                                addActivity('translation', `${fl}System > Service Name: Translation`, 'Info');
+                                addActivity('translation', `${fl}System > Plan & Service Charge: ${(getServiceUnitAmount('translation', _pl) || 0)}/${_pl && _pl.billingUnit === 'page' ? 'Page' : 'Document'} (${_pl ? _pl.name : ''})`, 'Info');
+                                const _need = getServicePrice('translation', file.pageCount);
+                                _holdKey = 'translation:' + file.id;
+                                if (_need > 0 && !holdCharge(_holdKey, _need)) {
+                                    _holdKey = null;
+                                    addActivity('translation', `${fl}System > Checking Wallet vs Service Charge = Insufficient Balance (${currencySymbol()}${_need.toFixed(2)} required, ${currencySymbol()}${Math.max(0, getAvailableBalance()).toFixed(2)} available)`, 'Failed');
+                                    throw new Error('Insufficient balance: ' + currencySymbol() + _need.toFixed(2) + ' required, ' + currencySymbol() + Math.max(0, getAvailableBalance()).toFixed(2) + ' available');
+                                }
+                                addActivity('translation', `${fl}System > Checking Wallet vs Service Charge = Sufficient Balance Available (${currencySymbol()}${_need.toFixed(2)} required)`, 'Info');
+                                addActivity('translation', `${fl}System > Charge Reserved > ${currencySymbol()}${_need.toFixed(2)} on hold (released if the process fails, deducted when it succeeds)`, 'Info');
+                            }
                             refreshServicePage('translation');
 
                             // Upload already finished above, so scanning is done.
@@ -2918,10 +2944,29 @@
                                     else addActivity('translation', txt, status || 'Success');
                                     refreshServicePage('translation');
                                 };
+                                // One row per API request kind: it is listed as "Processing" while the request is on its way and
+                                // becomes "Info" (sent) when the answer arrives; the answer gets its own "Success" row.
+                                const _apiRows = {};           // kind -> { id, open, text }
+                                const _apiSent = (kind, text) => {
+                                    const r = _apiRows[kind];
+                                    if (r && r.open > 0) {
+                                        r.open++;
+                                        if (r.text !== text) { r.text = text; updateActivity('translation', r.id, 'Processing', `${fl}${text}`); }
+                                    } else _apiRows[kind] = { id: addActivity('translation', `${fl}${text}`, 'Processing'), open: 1, text: text };
+                                    refreshServicePage('translation');
+                                };
+                                const _apiDone = (kind, status) => {
+                                    const r = _apiRows[kind];
+                                    if (r && r.open > 0) { r.open--; if (!r.open) updateActivity('translation', r.id, status || 'Info', null); }
+                                };
                                 const _procCloseAll = (status) => {
                                     Object.keys(_procRows).forEach((k) => {
                                         const r = _procRows[k];
                                         if (r && r.open) { updateActivity('translation', r.id, status, null); r.open = false; }
+                                    });
+                                    Object.keys(_apiRows).forEach((k) => {
+                                        const r = _apiRows[k];
+                                        if (r && r.open > 0) { updateActivity('translation', r.id, status, null); r.open = 0; }
                                     });
                                 };
                                 window.__lexoraProcCloseAll = _procCloseAll;
@@ -2929,18 +2974,41 @@
                                 // Translation requests: pages sent / received / still awaited (several requests can be on their way at once)
                                 const _trSent = new Set(), _trRecv = new Set();
                                 const _trCall = {};            // call # -> pages
-                                const _updateTrWait = () => {
+                                let _trRecvRowId = null, _trClosed = false;
+                                const _trRecvText = () => {
                                     const pend = Array.from(_trSent).filter(x => !_trRecv.has(x)).sort((x, y) => x - y);
-                                    if (!_trSent.size) return;
-                                    if (!_trRecv.size) _procStart('trwait', 'Translation > Waiting for Response');
-                                    else if (pend.length) _procStart('trwait', `Translation > Received: Page ${_pgList(Array.from(_trRecv))} and Awaiting for pending response(s): ${pend.join(', ')}`);
-                                    else _procDone('trwait', `Translation > Received: Page ${_pgList(Array.from(_trRecv))}`);
+                                    return `API > Request Received(Translation): Page ${_pgList(Array.from(_trRecv))}` + (pend.length ? ` | Awaiting pending response(s): ${pend.join(', ')}` : '');
+                                };
+                                const _updateTrWait = () => {
+                                    if (!_trRecv.size || _trClosed) return;
+                                    if (_trRecvRowId == null) _trRecvRowId = addActivity('translation', `${fl}${_trRecvText()}`, 'Processing');
+                                    else updateActivity('translation', _trRecvRowId, 'Processing', `${fl}${_trRecvText()}`);
+                                    refreshServicePage('translation');
+                                };
+                                // the translation requests are finished: the "Received" row gets its final text and status
+                                const _trFinish = () => {
+                                    if (_trClosed || _trRecvRowId == null) return;
+                                    _trClosed = true;
+                                    updateActivity('translation', _trRecvRowId, 'Success', `${fl}API > Request Received(Translation): Page ${_pgList(Array.from(_trRecv))}`);
+                                    refreshServicePage('translation');
+                                };
+                                // label of an engine API call -> the wording of its Sent / Received rows
+                                const _apiKind = (what) => {
+                                    if (/^Line wrap check/.test(what)) return { k: 'wrap', s: 'API > Request Sent(Line Wrap Check)', r: 'API > Request Received(Line Wrap Check)' };
+                                    if (/^Domain detection/.test(what)) return { k: 'domain', s: 'API > Request Sent(Domain detection)', r: 'API > Request Received(Domain detection)' };
+                                    if (/^Grouping/.test(what)) return { k: 'group', s: 'API > Request Sent(Grouping)', r: 'API > Request Received(Grouping)' };
+                                    if (/^Reviewer/.test(what)) return { k: 'review', s: 'API > Request Sent(Reviewer) > Checking Missing Translation, Glossary, Rules, Meaning, Quality, Terminology', r: 'API > Request Received(Reviewer)' };
+                                    const nm = what.replace(/\s*\(.*$/, '');
+                                    return { k: 'other:' + nm, s: `API > Request Sent(${nm})`, r: `API > Request Received(${nm})` };
                                 };
                                 // other waits (Azure OCR, domain, review ...): one waiting row per kind
                                 const _wait = {};
+                                const _recvShown = {};
                                 const onLog = (m, level) => {
                                     const isProblem = (level === 'warn' || level === 'error');
                                     if (isProblem) {
+                                        const _fc = /^API Call #\d+ > Failed > (.+?):/.exec(m);
+                                        if (_fc) { const _tm = /^Translation pages? ([\d,]+)/.exec(_fc[1]); _apiDone(_tm ? 'trsent' : _apiKind(_fc[1]).k, 'Failed'); }
                                         if (m === lastLoggedMsg) return;
                                         lastLoggedMsg = m;
                                         addActivity('translation', `${fl}${m}`, 'Failed');
@@ -2948,6 +3016,7 @@
                                         return;
                                     }
                                     let mm;
+                                    let _layoutRuns = _procRows.__layoutRuns || (_procRows.__layoutRuns = { n: 0 });
                                     if (/^Checking the pages/.test(m)) {
                                         _procStart('pages', 'Pages > Checking text layer and page rotation');
                                     } else if ((mm = /^Pages: (\d+) total, (\d+) digital.*?(\d+) scanned/.exec(m))) {
@@ -2957,73 +3026,58 @@
                                         _scanTotal = +mm[1];
                                         _procDone('pages', `Pages > ${mm[1]} (Scanned 0, Digital ${mm[1]})`);
                                     } else if (/^Azure OCR > not used/.test(m)) {
-                                        addActivity('translation', `${fl}OCR (Azure) > Not used > every page already has a text layer (no pages sent, nothing billed)`, 'Info');
+                                        return;   // no pages went to Azure: nothing to show
                                     } else if ((mm = /^Azure OCR > Sent > (free|paid) > pages (.+)$/.exec(m))) {
-                                        addActivity('translation', `${fl}OCR (Azure) > Sent > ${mm[1]} tier > ${_fmtRange(mm[2])}`, 'Info');
-                                        _wait.azure = (_wait.azure || 0) + 1;
-                                        _procStart('azurewait', 'OCR (Azure) > Waiting for Response');
+                                        _apiSent('azure', `OCR (Azure) > Sent > ${mm[1]} tier > ${_fmtRange(mm[2])}`);
                                     } else if ((mm = /^Azure OCR > Received > (free|paid) > pages (.*)$/.exec(m))) {
+                                        _apiDone('azure', 'Info');
                                         addActivity('translation', `${fl}OCR (Azure) > Received > ${mm[1]} tier > ${_fmtRange(mm[2])}`, 'Success');
-                                        _wait.azure = Math.max(0, (_wait.azure || 1) - 1);
-                                        if (!_wait.azure) _procDone('azurewait', 'OCR (Azure) > Response received');
                                     } else if ((mm = /^Azure OCR > Pages read: (\d+) on the free tier, (\d+) on the paid tier/.exec(m))) {
                                         addActivity('translation', `${fl}OCR (Azure) > Pages > Free ${mm[1]}, Paid ${mm[2]}`, 'Info');
                                     } else if ((mm = /^Searchable PDF ready: (\d+) word/.exec(m))) {
                                         addActivity('translation', `${fl}OCR (Azure) > Received > ${mm[1]} words`, 'Success');
                                         addActivity('translation', `${fl}Searchable PDF > Ready > ${mm[1]} words added (listed under the Activity Log buttons)`, 'Success');
                                     } else if (/^Detecting regions and layout/.test(m)) {
-                                        _procStart('layout', 'Layout Detection > Finding text boxes on every page');
-                                    } else if ((mm = /^Layout detected: (.+)$/.exec(m))) {
-                                        _procDone('layout', `Layout Detection > ${mm[1]}`);
-                                    } else if (/^Detecting document domain/.test(m)) {
-                                        _procStart('domain', 'Domain > Detecting the document type');
-                                    } else if ((mm = /^Detected domain: (.+)$/.exec(m))) {
-                                        _procDone('domain', `Domain detected > ${mm[1]}`);
+                                        if (_layoutRuns.n++ === 0) _procStart('layout', 'System > Creating box layout');
+                                    } else if (/^Layout detected/.test(m)) {
+                                        if (_layoutRuns.n <= 1) _procDone('layout', 'System > Creating box layout');
+                                        else if (_procRows.wrapapply && _procRows.wrapapply.open) _procDone('wrapapply', 'System > Applying line wrap decisions', 'Success');
+                                    } else if (/^System > Applying line wrap decisions/.test(m)) {
+                                        if (!_procRows.wrapapply) _procStart('wrapapply', 'System > Applying line wrap decisions');
                                     } else if ((mm = /^API Call #(\d+) > Sent > Translation pages? ([\d,]+)/.exec(m))) {
                                         const pg = mm[2].split(',').map(Number).filter(Boolean);
                                         _trCall[mm[1]] = pg;
                                         pg.forEach(x => _trSent.add(x));
-                                        addActivity('translation', `${fl}OpenRouter > Sent > Translation > Page ${_pgList(pg)}`, 'Info');
-                                        _updateTrWait();
-                                        refreshServicePage('translation');
+                                        _apiSent('trsent', `API > Request Sent(Translation): Page ${_pgList(Array.from(_trSent))}`);
                                         return;
                                     } else if ((mm = /^API Call #(\d+) > Received > Translation pages? ([\d,]+)/.exec(m))) {
                                         const pg = (_trCall[mm[1]] || mm[2].split(',').map(Number)).filter(Boolean);
                                         pg.forEach(x => _trRecv.add(x));
-                                        addActivity('translation', `${fl}OpenRouter > Received > Translation > Page ${_pgList(pg)}`, 'Success');
+                                        _apiDone('trsent', 'Info');
                                         _updateTrWait();
-                                        refreshServicePage('translation');
                                         return;
                                     } else if ((mm = /^API Call #\d+ > Sent > (.+?) \(model /.exec(m))) {
-                                        addActivity('translation', `${fl}OpenRouter > Sent > ${mm[1]}`, 'Info');
-                                        _wait.other = (_wait.other || 0) + 1;
-                                        _procStart('otherwait', `${mm[1]} > Waiting for Response`);
+                                        const kd = _apiKind(mm[1]);
+                                        _apiSent(kd.k, kd.s);
                                     } else if ((mm = /^API Call #\d+ > Received > (.+?) \(model /.exec(m))) {
-                                        addActivity('translation', `${fl}OpenRouter > Received > ${mm[1]}`, 'Success');
-                                        _wait.other = Math.max(0, (_wait.other || 1) - 1);
-                                        if (!_wait.other) _procDone('otherwait', `${mm[1]} > Response received`);
-                                    } else if ((mm = /^Line wrap check: (\d+) pair\(s\) of lines/.exec(m))) {
-                                        _procStart('wrapcheck', `Line Wrap Check > Checking ${mm[1]} pair(s) of lines (wrapped text or separate items)`);
-                                    } else if ((mm = /^Line wrap check: (\d+) pair\(s\) are separate items, the other (\d+)/.exec(m))) {
-                                        _procDone('wrapcheck', `Line Wrap Check > ${mm[1]} separate item(s), ${mm[2]} wrapped line(s)`);
-                                    } else if (/^Detecting the layout again with the line wrap/.test(m)) {
-                                        addActivity('translation', `${fl}Layout Detection > Running again with the line wrap decisions`, 'Info');
-                                    } else if ((mm = /^Final agent quality review on (\d+) /.exec(m))) {
-                                        _procStart('review', `Agent Review > Quality review of ${mm[1]} translated group(s)`);
-                                    } else if ((mm = /^Final agent quality review: (.+)$/.exec(m))) {
-                                        _procDone('review', `Agent Review > Quality review > ${mm[1].replace(/\.$/, '')}`);
-                                    } else if (/^Final agent skipped/.test(m)) {
-                                        addActivity('translation', `${fl}Agent Review > No pending groups`, 'Success');
-                                    } else if ((mm = /^Final agent on (\d+) pending/.exec(m))) {
-                                        addActivity('translation', `${fl}Agent Review > ${mm[1]} pending group(s) sent to the final agent`, 'Info');
+                                        const kd = _apiKind(mm[1]);
+                                        _apiDone(kd.k, 'Info');
+                                        const _rr = _apiRows[kd.k];
+                                        // parallel calls of one kind (Grouping, Reviewer batches): ONE "Received" row, added when the last one is back
+                                        if (!_recvShown[kd.k] && !(_rr && _rr.open > 0)) {
+                                            _recvShown[kd.k] = true;
+                                            addActivity('translation', `${fl}${kd.r}`, 'Success');
+                                        }
+                                    } else if (/^Reviewer (on|skipped)/.test(m)) {
+                                        _trFinish();
                                     } else if (/^Writing translated PDF/.test(m)) {
-                                        _procDone('trwait', `Translation > Received: Page ${_pgList(Array.from(_trRecv))}`);
+                                        _trFinish();
                                         _writingStarted = true;
-                                        _procStart('write', 'Translated PDF > Writing every page');
+                                        _procStart('write', 'System > Writing reviewed translation into final output');
                                         return;
                                     } else if (_writingStarted && !_writeLogged && /^Page \d+: \d+ original line/.test(m)) {
                                         _writeLogged = true;
-                                        _procDone('write', `Translated PDF written > ${_scanTotal ? _scanTotal + ' pages' : 'all pages'}`);
+                                        _procDone('write', 'System > Writing reviewed translation into final output');
                                     } else {
                                         return;   // routine chatter - not logged
                                     }
@@ -3091,7 +3145,7 @@
                                 offlineBlob = pdfjsResult.blob;
 
                                 _downloadBlobImmediately(offlineBlob, baseName + ' ' + translationOutputLabel(targetLanguage) + '.pdf');
-                                addActivity('translation', `${fl}Output file downloaded`, 'Success');
+                                addActivity('translation', `${fl}System > Output file downloaded`, 'Success');
                                 // Everything else is offered as a button in the
                                 // Activity Log (next to "Download Log").
                                 if (pdfjsResult.combinedResponse) {
@@ -3203,20 +3257,20 @@
                                     debit: totalCharged
                                 });
                             }
+                            if (_holdKey) { releaseCharge(_holdKey); _holdKey = null; }
                             {
-                                const _calls = totalJsonCalls + totalImageCalls;
-                                const _tok = translationApiUsage
-                                    ? ` | Tokens ${translationApiUsage.inputTokens} in / ${translationApiUsage.outputTokens} out` : '';
-                                addActivity('translation', `${fl}Usage > API calls ${_calls}${_tok}`, 'Info');
+                                const _u = translationApiUsage || {};
+                                const _cur = String((getMyPlan() || {}).currency || 'INR').toUpperCase();
+                                addActivity('translation', `${fl}Usage > Tokens ${_u.inputTokens || 0} in / ${_u.outputTokens || 0} out`, 'Info');
+                                addActivity('translation', `${fl}Usage > OpenRouter API calls ${totalJsonCalls + totalImageCalls}, Azure API calls ${_u.azure || 0}`, 'Info');
+                                addActivity('translation', `${fl}System > Wallet deducted: ${totalCharged.toFixed(2)} ${_cur}`, 'Info');
                             }
-                            addActivity('translation',
-                                `${fl}Wallet deducted > ${currencySymbol()}${totalCharged.toFixed(2)}`, 'Info');
 
                             file.docName = docName;
                             file.outputFormat = 'pdf';
                             file.sessionDownload = true;   // browser-only download
                             file.progress = '100';
-                            const generateOutputId = addActivity('translation', `${fl}Generate Output > ${finalOutputName}`, 'Success');
+                            const generateOutputId = addActivity('translation', `${fl}System > Generate Output > ${finalOutputName}`, 'Success');
                             const generateOutputEntry = translationActivityLog.find(e => e.id === generateOutputId);
                             if (generateOutputEntry) generateOutputEntry.links = _currentFileExtraIdx.slice();
                             translationSupportFiles[file.id] = _currentFileExtraIdx.map(function (i) { return _translationExtraFiles[i]; }).filter(Boolean);
@@ -3254,6 +3308,7 @@
 
                     } catch (err) {
                         console.error('Translation processing error:', err);
+                        if (_holdKey) { releaseCharge(_holdKey); _holdKey = null; addActivity('translation', `${file.batchLabel || ''}System > Charge Released > hold removed, nothing deducted`, 'Info'); }
                         file.status = 'error';
                         file.errorLabel = 'Error';
                         file.errorReason = 'Processing failed: ' + (err && err.message ? err.message :
@@ -3263,6 +3318,8 @@
                             `${file.batchLabel || ''}File Processing > ${file.name} > Aborted: ${file.errorReason}`, 'Failed');
                         refreshServicePage('translation');
                         persistServiceFiles('translation');
+                    } finally {
+                        if (_holdKey) { releaseCharge(_holdKey); _holdKey = null; }   // stopped or failed: the hold never stays
                     }
 
                     await sleep(120);
