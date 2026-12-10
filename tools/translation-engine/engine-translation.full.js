@@ -1692,6 +1692,27 @@ Return ONLY this JSON shape, nothing else, no commentary:
       });
       if (best) { ln.items.forEach(function (it) { best.items.push(it); }); lines.splice(li, 1); }
     }
+    // An item that has another word of its own line lying inside it (a watermark, a stamp word seen through the page) is not a word of
+    // that line: real words of one line never lie inside one another. It becomes a line of its own.
+    {
+      for (let li = lines.length - 1; li >= 0; li--) {
+        const ln = lines[li];
+        if (ln.items.length < 3) continue;
+        const over = ln.items.filter(function (o) {
+          return o.width > 0 && ln.items.some(function (it) {
+            if (it === o || !(it.width > 0)) return false;
+            const inside = Math.min(o.x + o.width, it.x + it.width) - Math.max(o.x, it.x);
+            return inside >= 0.8 * it.width && o.width >= 2.5 * it.width && String(it.str || '').replace(/[^\p{L}\p{N}]/gu, '').length >= 3 && it.width >= 1.5 * (it.fontSize || 10);
+          });
+        });
+        if (!over.length || over.length === ln.items.length) continue;
+        over.forEach(function (o) {
+          ln.items.splice(ln.items.indexOf(o), 1);
+          lines.push({ yTop: o.yTop, base: o.yTop + o.fontSize, allPic: !!o.pic, items: [o], minFs: o.fontSize, maxFs: o.fontSize });
+        });
+        ln.yTop = Math.min.apply(null, ln.items.map(function (it) { return it.yTop; }));
+      }
+    }
     lines.forEach(function(ln) {
       ln.left = Math.min.apply(null, ln.items.map(function(it) { return it.x; }));
       ln.right = Math.max.apply(null, ln.items.map(function(it) { return it.x + it.width; }));
@@ -2292,6 +2313,10 @@ Return ONLY this JSON shape, nothing else, no commentary:
       (r.blue_boxes || []).forEach(function (b) { contentMinX = Math.min(contentMinX, b.left); contentMaxX = Math.max(contentMaxX, b.right); });
     });
 
+    // Right edge of the text itself (where the lines really end): on a picture page a free-text region can reach past it (a stamp or a
+    // scan edge inside the region), and the translated lines must not run out to that wider edge.
+    let textMaxX = -Infinity;
+    pageRegions.forEach(function (r) { if (r.region_type === 'rotated') return; (r.blue_boxes || []).forEach(function (b) { if (b.pic) textMaxX = Math.max(textMaxX, b.naturalRight != null ? b.naturalRight : b.right); }); });
     // Picture pages: the OCR boxes give every line a slightly different height, although the page uses one body size.
     // Boxes close to the page's median size are drawn with that median, so the translated page keeps one size.
     const picSizes = [];
@@ -2546,6 +2571,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (xPt < cL) { wPt -= cL - xPt; xPt = cL; }
           if (xPt + wPt > cR) wPt = Math.max(10, cR - xPt);
         }
+        if (region.region_type === 'green' && isFinite(textMaxX) && boxes.every(function (b) { return b.pic; }) && sourceDirection !== 'rtl' && alignment !== 'right' && xPt + wPt > textMaxX * pd.sx + 1) {
+          wPt = Math.max(10, textMaxX * pd.sx - xPt);
+        }
         // Picture page, a free-text paragraph: the translation may use the empty space under it (up to the next text below),
         // so a longer English text is not shrunk to the height of the Arabic lines it replaces.
         if (region.region_type === 'green') {
@@ -2664,11 +2692,30 @@ Return ONLY this JSON shape, nothing else, no commentary:
     // A fallback (untranslated/original) box that substantially overlaps a
     // translated group's box would just duplicate/clutter that same area —
     // skip it rather than render two texts on top of each other.
+    // A single word that is wider than its box (it is never wrapped) can run into the label next to it on the same line, e.g. a narrow
+    // source word "HUELLA" that becomes "FINGERPRINT" beside "INDEX FINGER": the word is made smaller (down to 60 %) to stop before the neighbour.
+    (function separateSameLineLabels() {
+      groupPlacements.forEach(function (p) {
+        if (!p.noWrap || p._rot || p.direction === 'rtl' || p.align === 'right' || p.align === 'center' || !(p.w > 0) || !(p.h > 0)) return;
+        let room = Infinity;
+        groupPlacements.forEach(function (q) {
+          if (q === p || q._rot || !(q.h > 0)) return;
+          const vOv = Math.min(p.yTop + p.h, q.yTop + q.h) - Math.max(p.yTop, q.yTop);
+          if (vOv < 0.5 * Math.min(p.h, q.h)) return;                  // not on the same line
+          if (q.x > p.x + 1 && q.x < p.x + p.w) room = Math.min(room, q.x - p.x - 1.5);
+        });
+        if (room < p.w) {
+          const f = Math.max(0.6, room / p.w);
+          p.fontSize = p.fontSize * f;
+          p.w = p.w * f;
+        }
+      });
+    })();
     // Free-text (green region) blocks of the same source font size get ONE font size on the page (the smallest any of them needed to fit),
     // so the page does not mix e.g. 10.6 pt and 12 pt body text. Sizes within 12 % of the largest are made equal; a block that
     // had to shrink much more (a very dense paragraph) is left as it is and does not drag the others down.
     (function unifyParagraphFonts() {
-      const paras = groupPlacements.filter(function (p) { return p._para && p._rawFont > 0; });
+      const paras = groupPlacements.filter(function (p) { return p._para && !p._rot && p._rawFont > 0; });   // rotated margin / stamp text is a size of its own: it must not set the size of the body text
       const used = new Set();
       paras.forEach(function (p) {
         if (used.has(p)) return;
@@ -2679,6 +2726,14 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const mx = Math.max.apply(null, same.map(function (q) { return q.fontSize; }));
         const eligible = same.filter(function (q) { return q.fontSize >= (p._pic ? 0.75 : 0.88) * mx; });
         if (eligible.length < 2) return;
+        if (p._pic) {
+          // a picture page's sizes are measured from the picture and are only about equal: the smallest one (often a short line with small
+          // glyphs) must not set the size of the whole page. The page gets the median size, and no block is made larger than the size it fitted at.
+          const sz = eligible.map(function (q) { return q.fontSize; }).sort(function (x, y) { return x - y; });
+          const med = sz[Math.floor((sz.length - 1) / 2)];
+          eligible.forEach(function (q) { q.fontSize = Math.min(q.fontSize, med); });
+          return;
+        }
         const m = Math.min.apply(null, eligible.map(function (q) { return q.fontSize; }));
         eligible.forEach(function (q) { q.fontSize = m; });
       });
@@ -3444,6 +3499,66 @@ Return ONLY this JSON shape, nothing else, no commentary:
     return [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255];
   }
 
+  // A stamp, a seal or a handwritten signature on a scanned page is not text to translate. Its ink is coloured (blue, violet, red) while the printed
+  // text is grey-black, and the OCR still reads letters from it. Words whose picture colour is clearly chromatic, gathered into a group of three or more,
+  // mark the area of such a mark; every word inside that area is left as it is (no box).
+  function dropStampItems(items) {
+    const chroma = function (hex) { const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16); return Math.max(r, g, b) - Math.min(r, g, b); };
+    const col = items.filter(function (it) { return it.pic && /^[0-9A-Fa-f]{6}$/.test(it.color || '') && chroma(it.color) >= 48; });
+    if (col.length < 3) return 0;
+    const groups = [];
+    col.forEach(function (it) {
+      const near = groups.filter(function (g) {
+        return g.items.some(function (o) {
+          const fs = Math.max(it.fontSize, o.fontSize);
+          return it.x < o.x + o.width + 3 * fs && o.x < it.x + it.width + 3 * fs && it.yTop < o.yTop + o.fontSize + 2 * fs && o.yTop < it.yTop + it.fontSize + 2 * fs;
+        });
+      });
+      const g = { items: [it] };
+      near.forEach(function (n) { g.items = g.items.concat(n.items); groups.splice(groups.indexOf(n), 1); });
+      groups.push(g);
+    });
+    let removed = 0;
+    groups.forEach(function (g) {
+      if (g.items.length < 3) return;
+      const x0 = Math.min.apply(null, g.items.map(function (o) { return o.x; })), x1 = Math.max.apply(null, g.items.map(function (o) { return o.x + o.width; }));
+      const y0 = Math.min.apply(null, g.items.map(function (o) { return o.yTop; })), y1 = Math.max.apply(null, g.items.map(function (o) { return o.yTop + o.fontSize; }));
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i], cx = it.x + it.width / 2, cy = it.yTop + it.fontSize / 2;
+        if (cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1) { items.splice(i, 1); removed++; }
+      }
+    });
+    return removed;
+  }
+
+  // On a scanned page a wide gap between two words of one line can be filled with a leader (a run of dashes, dots or an underline) that the OCR
+  // does not read as text. Where the picture shows ink over most of that gap, in the band the text stands on, the two words are one line:
+  // the left word is marked with the x of the word its leader runs to.
+  function markLeaderGaps(items, img, w, h, ratio) {
+    const lum = function (px, py) { const o = (py * w + px) * 4; return 0.299 * img[o] + 0.587 * img[o + 1] + 0.114 * img[o + 2]; };
+    items.forEach(function (it) {
+      if (!it.pic || !(it.fontSize > 0)) return;
+      let nb = null;
+      items.forEach(function (o) {
+        if (o === it || o.x < it.x + it.width || Math.abs((o.yTop + o.fontSize) - (it.yTop + it.fontSize)) > 0.5 * it.fontSize) return;
+        if (!nb || o.x < nb.x) nb = o;
+      });
+      if (!nb) return;
+      const gx0 = it.x + it.width, gx1 = nb.x;
+      if (gx1 - gx0 < 2 * it.fontSize) return;
+      const y0 = Math.max(0, Math.floor((it.yTop + 0.55 * it.fontSize) * ratio)), y1 = Math.min(h - 1, Math.ceil((it.yTop + 0.95 * it.fontSize) * ratio));
+      const x0 = Math.max(0, Math.floor((gx0 + 2) * ratio)), x1 = Math.min(w - 1, Math.floor((gx1 - 2) * ratio));
+      if (x1 - x0 < 8 || y1 < y0) return;
+      let inked = 0;
+      for (let x = x0; x <= x1; x++) {
+        let dark = false;
+        for (let y = y0; y <= y1 && !dark; y++) if (lum(x, y) < 140) dark = true;
+        if (dark) inked++;
+      }
+      if (inked >= 0.7 * (x1 - x0 + 1)) it._leaderToX = nb.x;
+    });
+  }
+
   function findGapSplits(items) {
     const gaps = [];
     // ===== PATCH (standalone, not in project): gap measured from the furthest right edge so far =====
@@ -3520,7 +3635,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
       return textItems.filter(function(it) {
         const itCenter = it.x + it.width / 2;
         const yOverlap = it.yTop < regionBox.top + regionBox.h + 2 && (it.yTop + it.fontSize * 1.2) > regionBox.top - 2;
-        return yOverlap && itCenter >= regionBox.left - 1 && itCenter <= regionBox.left + regionBox.w + 1;
+        // a short mark (the last letter of a line) just outside the region's left / right edge belongs to the line next to it
+        const tolX = (!it.pic) ? Math.max(1, Math.min(6, 0.6 * (it.fontSize || 10))) : 1;
+        return yOverlap && itCenter >= regionBox.left - tolX && itCenter <= regionBox.left + regionBox.w + tolX;
       });
     }
   }
@@ -3578,7 +3695,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
         for (let i = 1; i < merged.length; i++) {
           if (merged[i][0] - merged[i - 1][1] < 0.45 * fs) continue;
           const ri = riverInfo(merged[i - 1][1], merged[i][0]);
-          if (ri.n === 1 && ri.rv.length === 1) continue;
+          if (ri.n === 1 && (ri.rv.length === 1 || merged[i][0] - merged[i - 1][1] < 0.8 * fs)) continue;   // (E) a narrow channel that only ONE line spans is a wide space inside that line, not a column
           list.push([merged[i - 1][1], merged[i][0], ri.rv.length >= 2 ? ri.rv : []]);
         }
         if (list.length) out.push({ top: run[0].yTop, bottom: run[run.length - 1].yTop + (run[run.length - 1].maxFontSize || 10) * 1.2, list: list });
@@ -3605,7 +3722,10 @@ Return ONLY this JSON shape, nothing else, no commentary:
       const labelOf = new Map();   // text box -> its label box
       list.forEach(function (s) {
         const plain = String(s.text || '').trim();
-        if (!plain || plain.length > 6 || !labelRe.test(String(s.markupText || s.text || '').trim())) return;
+        // a bullet drawn as the letter "o" (a sub-bullet in a symbol font) is a list label too when it opens its row: nothing lies to its left on that row
+        const _loneO = plain === 'o'
+          && !list.some(function (o2) { return o2 !== s && Math.min(o2.yTop + o2.height, s.yTop + s.height) - Math.max(o2.yTop, s.yTop) >= 0.5 * Math.min(o2.height, s.height) && o2.naturalRight <= s.naturalLeft + 1; });
+        if (!plain || plain.length > 6 || !(_loneO || labelRe.test(String(s.markupText || s.text || '').trim()))) return;
         let best = null;
         list.forEach(function (p) {
           if (p === s || labelOf.has(p)) return;
@@ -3680,6 +3800,10 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (flush >= 0.4 * col.length && p.naturalRight < maxR - 0.1 * width) paraEnd.add(p);
         });
       })();
+      const _dirOf = function (b) {
+        { const t = String(b.text || '').replace(/<[^>]*>/g, ''); if (/\p{L}/u.test(t)) return classifyDirection(t) === 'rtl' ? 'rtl' : 'ltr'; }
+        return b.direction || 'ltr';
+      };
       const nextOf = new Map(), hasPrev = new Set();
       order.forEach(function (q) {
         if (labelOf.has(q)) return;
@@ -3689,7 +3813,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (paraEnd.has(p)) return;
           // a line filled up to the margin with a leader (a run of dashes / dots / underscores) ends its sentence there: the next line is a new one
           if (p.pic && /(?:[-_=.\u2013\u2014\u2015]\s*){6,}$/.test(String(p.text || '').trim())) return;
-          if ((p.direction || 'ltr') !== (q.direction || 'ltr')) return;
+          if (_dirOf(p) !== _dirOf(q)) return;
           // a line that opens with its own list number ("2.", "3)", "1-") begins a new item: it never continues the line above
           if (/^(?:\(?\d{1,3}[.)\-\u2013]|\(?[A-Za-z][.)])$/.test(String(q.text || '').trim().split(/\s+/)[0] || '') && String(q.text || '').trim().split(/\s+/).length > 1) return;
           const fs = Math.max(p.fontSize || 0, q.fontSize || 0);
@@ -3712,8 +3836,13 @@ Return ONLY this JSON shape, nothing else, no commentary:
           // OCR text boxes of a picture are drawn tighter than the real letters, so the same line spacing leaves a larger gap
           const maxGap = (p.pic && q.pic) ? 0.85 : 0.5;
           if (gapAdj > maxGap * fs || gap < -0.5 * p.height) return;
-          if (usualGap !== null && usualGap >= 0 && gapAdj > usualGap + 0.3 * fs) return;
-          if (usualPitch !== null && (q.yTop - p.yTop) > usualPitch + 0.5 * fs) return;
+          // two picture lines that start AND end on the same two edges are lines of one justified block, also when the OCR put one of them a bit
+          // lower: the usual line pitch of the block does not cut them apart (the largest gap above still applies)
+          const flushEdges = p.pic && q.pic && Math.abs(p.naturalLeft - q.naturalLeft) <= 0.3 * fs && Math.abs(p.naturalRight - q.naturalRight) <= 0.3 * fs;
+          if (!flushEdges) {
+            if (usualGap !== null && usualGap >= 0 && gapAdj > usualGap + 0.3 * fs) return;
+            if (usualPitch !== null && (q.yTop - p.yTop) > usualPitch + 0.5 * fs) return;
+          }
           const tol = Math.max(2, 0.5 * fs);
           const pLab = labelOf.get(p);
           // lines of one paragraph start at the same edge of the reading direction (right for RTL, left for LTR); the edge of a typeset
@@ -3741,11 +3870,31 @@ Return ONLY this JSON shape, nothing else, no commentary:
         });
         if (best && !hasPrev.has(q)) {
           // a pair whose upper line stops well short of the margin may be two separate items: ask the line wrap check (see decideLineWraps)
+          {
+            const _pq2 = String(q.text || '').replace(/<[^>]*>/g, '').trim(), _pb2 = String(best.text || '').replace(/<[^>]*>/g, '').trim();
+            // a line that opens with a field label ("Dirección: ...") after a line that ends a sentence starts a new item
+            if (/[.!?]$/.test(_pb2) && /^[\p{Lu}\p{N}][^:;.]{0,28}:\s+\S/u.test(_pq2) && _pq2.split(':')[0].trim().split(/\s+/).length <= 4) return;
+          }
           const _rb = region.region_box;
           if (_rb && _rb.w > 0) {
             const _rtl = (best.direction || 'ltr') === 'rtl';
             const _free = _rtl ? (best.naturalLeft - _rb.left) : ((_rb.left + _rb.w) - best.naturalRight);
             if (_free > 0.12 * _rb.w) {
+              {
+                const _plainQ = String(q.text || '').replace(/<[^>]*>/g, '').trim();
+                if (/^o\s+\S/.test(_plainQ)) return;                                  // a sub-bullet "o" opens a new item
+                if (!best.pic && !q.pic && best.bold && !q.bold && !(best._lines && best._lines.length > 1) && q.naturalRight - best.naturalRight > 2 * (best.fontSize || 10)) return;   // (a bold line that is clearly shorter than the text under it)   // a short bold line (a heading) is followed by new text
+              }
+              {
+                // two lines that each open with a field label ("EL ARRENDADOR: ..." / "NIT: ...") are two fields, not one wrapped line
+                const _pq = String(q.text || '').replace(/<[^>]*>/g, '').trim(), _pb = String(best.text || '').replace(/<[^>]*>/g, '').trim();
+                const _lab = /^[\p{Lu}\p{N}][^:;]{0,28}:\s+\S/u; if (_lab.test(_pq) && _lab.test(_pb) && _pq.split(':')[0].trim().split(/\s+/).length <= 4 && !/[,\-]$/.test(_pb)) return;
+              }
+              {
+                // a line that stops well short of the margin with a full stop, and a line under it that opens with a capital: two items
+                const _pq3 = String(q.text || '').replace(/<[^>]*>/g, '').trim(), _pb3 = String(best.text || '').replace(/<[^>]*>/g, '').trim();
+                if (/[.!?]$/.test(_pb3) && /^[^\p{Ll}\s]/u.test(_pq3)) return;
+              }
               const _key = String(region.region_id || '') + '|' + _wrapClean(best.text) + '|' + _wrapClean(q.text);
               if (_wrapDecisions && _wrapDecisions.get(_key) === 'separate') return;
               if (!_wrapDecisions) _wrapCandidates.push({ key: _key, a: _wrapClean(best.text), b: _wrapClean(q.text), roomPct: Math.round(100 * _free / _rb.w) });
@@ -3805,6 +3954,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (!b.pic || (b._lines && b._lines.length > 1)) return;
           const t = String(b.text || '').replace(/<[^>]*>/g, '').trim();
           if (!t || t.length > 24 || t.split(/\s+/).length > 3 || /\p{L}{4,}/u.test(t)) return; // a real word (4+ letters in a row) is never a speck
+          if (/\d{3,}/.test(t)) return;   // an amount / number ("$1.632.00") is real text, not a stray stroke of a stamp
           const cx = (b.naturalLeft + b.naturalRight) / 2, cy = b.yTop + b.height / 2;
           const inside = paras.some(function (p) { return p !== b && cx > p.naturalLeft && cx < p.naturalRight && cy > p.yTop && cy < p.yTop + p.height; });
           if (inside) specks.add(b);
@@ -3879,7 +4029,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const looseGap = picLine && RTL_CH.test(String(items[i].str || '')) === RTL_CH.test(String(items[i - 1].str || ''));   // picture OCR: word gaps are noisy, but never join Arabic with Latin
         // two columns of different scripts (English beside Arabic) share a baseline: a wide gap between an Arabic and a Latin word is a column edge even in a paragraph block
         const scriptCut = picLine && RTL_CH.test(String(items[i].str || '')) !== RTL_CH.test(String(items[i - 1].str || '')) && gap > 1.6 * gapLimit;
-        if ((gap > (looseGap ? 1.6 : 1) * gapLimit && !isJustified && !bl._para) || markerCut || gutterCut || sizeJump || scriptCut) { segs.push(cur); cur = []; }
+        const leaderJoin = items[i - 1]._leaderToX != null && Math.abs(items[i].x - items[i - 1]._leaderToX) < 0.5;   // (K) a leader of dashes / dots fills the gap
+        if (((gap > (looseGap ? 1.6 : 1) * gapLimit && !isJustified && !bl._para) || markerCut || gutterCut || sizeJump || scriptCut) && !leaderJoin) { segs.push(cur); cur = []; }
         cur.push(items[i]);
       }
       segs.push(cur);
@@ -3947,6 +4098,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (verdict[i] || !cut[i]) return;
           const rtlLine = hasRtlItems(bl);
           if (rtlLine && rtlMaxGap(bl) > 2 * (bl.maxFontSize || 10)) return;
+          if (!rtlLine && (function () { const fsz = bl.maxFontSize || 10; let big = 0; for (let k = 1; k < bl.items.length; k++) { const gp = bl.items[k].x - (bl.items[k - 1].x + bl.items[k - 1].width); if (gp > 5 * fsz && gp > Math.min(bl.items[k - 1].width, bl.items[k].width)) big++; } return big >= 2; })()) return;   // a gap of several font sizes that is wider than the words beside it is a column gap, not a stretched space   // gaps of several font sizes are columns, not stretched spaces
           [i - 1, i + 1].forEach(function (j) {
             if (verdict[i] || j < 0 || j >= bls.length) return;
             if ((!cut[j] || verdict[j]) && (rtlLine ? nearRtl(bl, i, j) : near(bl, i, j))) { verdict[i] = true; changed = true; }
@@ -4583,6 +4735,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
       if (!textItems) { textItems = await extractTextItemsSimple(page, scale, pageH, ops, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio); if (pc) pc.items = cacheClone(textItems); }
       if (pagePicture) textItems.forEach(function (it) { it.pic = true; });
       if (pagePicture && pageImgData) markPictureStyles(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+      if (pagePicture && pageImgData) dropStampItems(textItems);
+      if (pagePicture && pageImgData) markLeaderGaps(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
       // A small shape that sits inside one wide piece of text (a few letters' worth of a larger word, found in a picture) is not a frame around
       // text: it would cut the word's line apart.
       const rects = rectsPre.filter(function (r) {
@@ -4683,6 +4837,24 @@ Return ONLY this JSON shape, nothing else, no commentary:
 
       // ===== PASS 2: GREEN boxes =====
       const blocksForBase = buildBlocks(lines, rects);
+      if (typeof window !== 'undefined') window.__rowFrames = null;
+      {
+        (function () {
+          const Ls = [], Rs = [];
+          blocksForBase.forEach(function (block) {
+            const its = []; block.forEach(function (l) { its.push.apply(its, l.items); });
+            if (its.length < 2) return;
+            const rt = Math.min.apply(null, block.map(function (l) { return l.yTop; }));
+            const rb = Math.max.apply(null, block.map(function (l) { return l.yTop + l.maxFontSize * 1.2; }));
+            const mf = Math.max.apply(null, block.map(function (l) { return l.maxFontSize; }));
+            const fg = groupBoundsList.filter(function (g) { const th = (g.bottom - g.top) < 5 || (g.right - g.left) < 5; return !(g.left <= 2 && g.right >= viewport.width - 2) && !th; });
+            const c = findContainingBounds(rt, rb - rt, fg, Math.max(15, mf * 2));
+            if (c) { Ls.push(c.left); Rs.push(c.right); }
+          });
+          const mode = function (v) { const cnt = {}; v.forEach(function (x) { const k = Math.round(x / 6); (cnt[k] = cnt[k] || []).push(x); }); let best = null; Object.keys(cnt).forEach(function (k) { if (!best || cnt[k].length > best.length) best = cnt[k]; }); return (best && best.length >= 2) ? best.reduce(function (a, b) { return a + b; }, 0) / best.length : null; };
+          window.__rowFrames = { L: mode(Ls), R: mode(Rs) };
+        })();
+      }
       blocksForBase.forEach(function(block) {
         const allItems = [];
         block.forEach(function(l) { allItems.push.apply(allItems, l.items); });
@@ -4698,21 +4870,36 @@ Return ONLY this JSON shape, nothing else, no commentary:
         const blockMaxFont = Math.max.apply(null, block.map(function(l) { return l.maxFontSize; }));
         const containerTol = Math.max(15, blockMaxFont * 2);
         // a thin line (an underline, a rule) narrower than the text itself is not a frame around it: it must not set the row's width
-        const textL = Math.min.apply(null, allItems.map(function (it) { return it.x; }));
-        const textR = Math.max.apply(null, allItems.map(function (it) { return it.x + it.width; }));
+        const _extL = (contentLeft > 0) ? (function () { const keep = allItems.filter(function (it) { return !(it.x + it.width < contentLeft && String(it.str || '').trim().length <= 3); }); return keep.length ? keep : allItems; })() : allItems;
+        const textL = Math.min.apply(null, _extL.map(function (it) { return it.x; }));
+        const _extItems = (allItems.every(function (it) { return it.pic; }) && contentRight > contentLeft)
+          ? (function () { const keep = allItems.filter(function (it) { return it.x < contentRight; }); return keep.length ? keep : allItems; })() : allItems;
+        const textR = Math.max.apply(null, _extItems.map(function (it) { return it.x + it.width; }));
         const frameGroups = groupBoundsList.filter(function (g) {
           const isThin = (g.bottom - g.top) < 5 || (g.right - g.left) < 5;
           // a shape that spans the whole page edge to edge (background, page border) is the page itself, not a frame around this row
           const isPageSized = g.left <= 2 && g.right >= viewport.width - 2;
           return !isPageSized && (!isThin || (g.right - g.left) >= (textR - textL));
         });
-        const container = findContainingBounds(rowTop, rowH, frameGroups, containerTol);
+        let container = findContainingBounds(rowTop, rowH, frameGroups, containerTol);
+        if (container && window.__rowFrames) {
+          const m = window.__rowFrames;
+          if (m.L != null && container.left < m.L - 6) container = { left: m.L, right: container.right };
+          if (m.R != null && container.right > m.R + 6) container = { left: container.left, right: m.R };
+        }
         // no frame around the row: use the page's measured margins, widened
         // only if this row's own text sticks out of them
         // a frame beside/above/below the row gives the row its width, but the row's OWN text is never cut off by it (text that sticks out
         // of the frame - a paragraph that is wider than the table under it - widens the row)
-        const rowLeft = container ? Math.min(container.left, textL) : Math.min(contentLeft, textL);
-        const rowRight = container ? Math.max(container.right, textR) : Math.max(contentRight, textR);
+        let rowLeft = container ? Math.min(container.left, textL) : Math.min(contentLeft, textL);
+        let rowRight = container ? Math.max(container.right, textR) : Math.max(contentRight, textR);
+        // a row that sticks out of its frame / the page margin by less than a letter or so (a diacritic, the last letter of a
+        // justified line) takes the frame's / margin's edge, so the rows of one page keep one left and one right edge
+        if (!allItems.some(function (it) { return it.pic; })) {
+          const snap = 0.9 * blockMaxFont, eL = container ? container.left : contentLeft, eR = container ? container.right : contentRight;
+          if (textR > eR && textR - eR <= snap && !(container === null && !(contentRight < viewport.width)) && !(allItems.some(function (it) { return it.x + it.width > eR + 0.5 && it.width > 1.6 * blockMaxFont; }))) rowRight = eR;
+          if (container && textL < eL && eL - textL <= snap && !(allItems.some(function (it) { return it.x < eL - 0.5 && it.width > 1.6 * blockMaxFont; }))) rowLeft = eL;
+        }
 
         if (splitIdx.length === 0) {
           totalBoxes++;
@@ -4970,7 +5157,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
             const fs = ab.fontSize || 10;
             // the line must run to the right edge of its region: the paragraph goes on below it
             const lastBox = A.blue_boxes[A.blue_boxes.length - 1];
-            if ((lastBox.naturalRight != null ? lastBox.naturalRight : lastBox.right) < ar.left + ar.w - 1.5 * fs) break;
+            const lastNR = lastBox.naturalRight != null ? lastBox.naturalRight : lastBox.right;
             let B = null;
             pd.pageRegions.forEach(function (c) {
               if (c === A || gone.has(c) || c.region_type !== 'red' || !c.blue_boxes || !c.blue_boxes.length || !c.region_box) return;
@@ -4980,6 +5167,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
               const first = c.blue_boxes.slice().sort(function (p, q) { return p.yTop - q.yTop; })[0];
               if (rtlRe.test(String(first.text || '')) || markerRe.test(String(first.text || '').trim().split(/\s+/)[0] || '')) return;
               if (Math.abs((first.fontSize || 10) / fs - 1) > 0.15) return;
+              if (lastNR < Math.min(ar.left + ar.w, cb.left + cb.w) - 1.5 * fs) return;   // the line runs to the right edge of the narrower of the two regions
               if (!B || cb.top < B.region_box.top) B = c;
             });
             if (!B) break;
@@ -4994,6 +5182,117 @@ Return ONLY this JSON shape, nothing else, no commentary:
           }
         });
         if (gone.size) pd.pageRegions = pd.pageRegions.filter(function (r) { return !gone.has(r); });
+      })();
+
+      // ===== A short piece of a line that the OCR gave to another region joins its line =====
+      // On a picture the OCR sometimes returns the end (or the start) of one printed line as a line of its own ("No. 42-24" after "... calle 67"),
+      // and that piece lands in the region of the text below or above (as a box of its own, or as the first / last line of the paragraph there).
+      // It sits on the same row as a line of another region, right next to it (about one space away): it is part of that line, so it is moved
+      // there and the paragraph stays ONE box.
+      (function joinRowFragments() {
+        const rtlRe = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+        const plain = function (t) { return String(t || '').replace(/<[^>]*>/g, '').trim(); };
+        const nl = function (o) { return o.naturalLeft != null ? o.naturalLeft : o.left; };
+        const nr = function (o) { return o.naturalRight != null ? o.naturalRight : o.right; };
+        const multi = function (b) { return !!(b._lines && b._lines.length > 1); };
+        const lineOf = function (b, first) { return multi(b) ? (first ? b._lines[0] : b._lines[b._lines.length - 1]) : b; };
+        const reflow = function (P) {   // rebuild a paragraph box from its lines
+          const ls = P._lines;
+          P.text = ls.map(function (l) { return l.text; }).join(' ');
+          P.markupText = ls.map(function (l) { return l.markupText || l.text; }).join(' ');
+          P.yTop = Math.min.apply(null, ls.map(function (l) { return l.yTop; }));
+          P.height = Math.max.apply(null, ls.map(function (l) { return l.yTop + l.height; })) - P.yTop;
+          P.left = Math.min.apply(null, ls.map(function (l) { return l.left; })); P.right = Math.max.apply(null, ls.map(function (l) { return l.right; }));
+          P.naturalLeft = Math.min.apply(null, ls.map(function (l) { return nl(l); })); P.naturalRight = Math.max.apply(null, ls.map(function (l) { return nr(l); }));
+          if (ls.length === 1) delete P._lines;
+        };
+        const addTo = function (o, frag, side, textSide, glue) {   // add the piece to the line / box o (side > 0: on its right; textSide > 0: after its text, < 0: before it)
+          const ts = textSide == null ? side : textSide, sp = glue ? '' : ' ';
+          o.text = ts > 0 ? String(o.text || '') + sp + frag.text : frag.text + sp + String(o.text || '');
+          o.markupText = ts > 0 ? String(o.markupText || o.text) + sp + frag.markupText : frag.markupText + sp + String(o.markupText || o.text);
+          if (side > 0) { o.right = Math.max(o.right, frag.right); if (o.naturalRight != null) o.naturalRight = Math.max(o.naturalRight, frag.naturalRight); }
+          else { o.left = Math.min(o.left, frag.left); if (o.naturalLeft != null) o.naturalLeft = Math.min(o.naturalLeft, frag.naturalLeft); }
+        };
+        let moved = 0;
+        const regs = function () { return pd.pageRegions.filter(function (r) { return r.region_type === 'green' && r.blue_boxes && r.blue_boxes.length; }); };
+        const all = regs();
+        all.forEach(function (R2) {
+          R2.blue_boxes.slice().forEach(function (X) {
+            if (!X.pic && !((X.direction || 'ltr') === 'rtl')) return;   // also the pieces of Arabic lines of a digital page
+            const cands = [];
+            if (!multi(X)) cands.push({ kind: 'whole', L: X });
+            else if (X._lines.length >= 3) { cands.push({ kind: 'first', L: X._lines[0] }); cands.push({ kind: 'last', L: X._lines[X._lines.length - 1] }); }
+            cands.forEach(function (c) {
+              const F = c.L, ft = plain(F.text);
+              if (!ft || ft.split(/\s+/).length > 4) return;
+              const fs = X.fontSize || 10;
+              let best = null, bestGap = Infinity, bestSide = 0, bestLine = null;
+              all.forEach(function (R1) {
+                if (R1 === R2) return;
+                R1.blue_boxes.forEach(function (A) {
+                  if (A === X || (A.direction || 'ltr') !== (X.direction || 'ltr')) return;
+                  const _alines = (multi(A) && (A.direction || 'ltr') === 'rtl') ? A._lines : [null];
+                  _alines.forEach(function (_al) { [1, -1].forEach(function (side) {
+                    const L = _al || lineOf(A, side < 0);   // (a piece joins the line of A it sits beside)
+                    const ov = Math.min(L.yTop + L.height, F.yTop + F.height) - Math.max(L.yTop, F.yTop);
+                    if (!(ov >= 0.6 * Math.min(L.height, F.height))) return;
+                    const sa = L.fontSize || A.fontSize || fs, sb = F.fontSize || fs;
+                    if (Math.max(sa, sb) / Math.max(1, Math.min(sa, sb)) > 1.3) return;
+                    const gap = side > 0 ? nl(F) - nr(L) : nl(L) - nr(F);
+                    if (gap < -2 || gap > 1.5 * fs) return;
+                    if (gap < bestGap) { best = A; bestGap = gap; bestSide = side; bestLine = L; }
+                  }); });
+                });
+              });
+              if (!best) return;
+              const frag = { text: F.text, markupText: F.markupText || F.text, left: F.left, right: F.right, naturalLeft: nl(F), naturalRight: nr(F) };
+              const L = bestLine;
+              const rtlA = (best.direction || 'ltr') === 'rtl';
+              const tSide = rtlA ? -bestSide : bestSide;   // right-to-left text: a piece on the left is the END of the line
+              const glue = bestGap < 0.3 * fs && ft.length <= 2;
+              if (L !== best) { addTo(L, frag, bestSide, tSide, glue); }
+              addTo(best, frag, bestSide, tSide, glue);
+              if (L !== best && best._lines) {   // the paragraph's text is rebuilt from its lines: the piece belongs to THIS line, not to the end of the paragraph
+                best.text = best._lines.map(function (l2) { return l2.text; }).join(' ');
+                best.markupText = best._lines.map(function (l2) { return l2.markupText || l2.text; }).join(' ');
+              }
+              if (c.kind === 'whole') R2.blue_boxes = R2.blue_boxes.filter(function (x) { return x !== X; });
+              else { if (c.kind === 'first') X._lines.shift(); else X._lines.pop(); reflow(X); }
+              moved++;
+            });
+          });
+        });
+        if (moved) {
+          pd.pageRegions = pd.pageRegions.filter(function (r) { return r.region_type === 'red' || (r.blue_boxes && r.blue_boxes.length > 0); });
+        }
+      })();
+
+      // ===== Two text regions of a picture that overlap one another (same left edge and width) are one block of text =====
+      // The OCR's blocks can overlap by a line or two (the end of one block is the start of the next): they are one run of text, so they
+      // become ONE region and its lines are joined into paragraphs together, instead of a paragraph cut in two at the overlap.
+      (function mergeOverlappingRegions() {
+        const isPicGreen = function (r) { return r.region_type === 'green' && r.region_box && r.blue_boxes && r.blue_boxes.length; };
+        for (let guard = 0; guard < 50; guard++) {
+          const list = pd.pageRegions.filter(isPicGreen).sort(function (x, y) { return x.region_box.top - y.region_box.top; });
+          let done = false;
+          for (let i = 0; i < list.length && !done; i++) {
+            for (let j = i + 1; j < list.length && !done; j++) {
+              const A = list[i], B = list[j], ab = A.region_box, bb = B.region_box;
+              if (Math.abs(ab.left - bb.left) > 3 || Math.abs(ab.w - bb.w) > 3) continue;
+              const ov = (ab.top + ab.h) - bb.top;
+              if (!(ov > 3 && ov < 0.9 * Math.min(ab.h, bb.h))) continue;   // a real overlap, but neither region lies inside the other
+              const top = Math.min(ab.top, bb.top), bot = Math.max(ab.top + ab.h, bb.top + bb.h);
+              A.blue_boxes = A.blue_boxes.concat(B.blue_boxes);
+              A.region_box = { left: Math.min(ab.left, bb.left), top: top, w: Math.max(ab.w, bb.w), h: bot - top };
+              A.region_id = makePositionId('P' + pageNum + '_REG', A.region_box.left, top, A.region_box.w, bot - top);
+              pd.pageRegions = pd.pageRegions.filter(function (r) { return r !== B; });
+              totalBoxes--;
+              joinWrappedLinesOf(A);
+              done = true;
+            }
+          }
+          if (!done) break;
+        }
       })();
 
       // ===== GROUP: side-by-side regions of the same type with the same top and height =====
@@ -5028,6 +5327,79 @@ Return ONLY this JSON shape, nothing else, no commentary:
       // ===== A green region never runs into a region that sits beside it =====
       // When another region is at the same height to the left or right of a green region's text, the green region (and its
       // text boxes) end at that region's border instead of running under/over it. The region ids stay as they were.
+      (function harmonizeLineEdges() {
+        const modeOf = function (vals) { const c = {}; vals.forEach(function (v) { const k = Math.round(v / 3); (c[k] = c[k] || []).push(v); }); let best = null; Object.keys(c).forEach(function (k) { if (!best || c[k].length > best.length) best = c[k]; }); return best && best.length >= 2 ? best.reduce(function (a, b) { return a + b; }, 0) / best.length : null; };
+        pd.pageRegions.forEach(function (R) {
+          (R.blue_boxes || []).forEach(function (b) {
+            if (!b._lines || b._lines.length < 3 || b.pic) return;
+            const tol = 1.2 * (b.fontSize || 10);
+            const mr = modeOf(b._lines.map(function (l) { return l.right; })), ml = modeOf(b._lines.map(function (l) { return l.left; }));
+            const nrOf = function (l) { return l.naturalRight != null ? l.naturalRight : l.right; }, nlOf = function (l) { return l.naturalLeft != null ? l.naturalLeft : l.left; };
+            const mnr = modeOf(b._lines.map(nrOf)), mnl = modeOf(b._lines.map(nlOf));
+            // a line whose text ends where the paragraph's lines end shares their right edge (also when its own row was wider); same for the left edge
+            b._lines.forEach(function (l) {
+              if (mr != null && mnr != null && l.right !== mr && Math.abs(nrOf(l) - mnr) <= 0.6 * (b.fontSize || 10)) l.right = mr;
+              if (ml != null && mnl != null && l.left !== ml && Math.abs(nlOf(l) - mnl) <= 0.6 * (b.fontSize || 10)) l.left = ml;
+            });
+            // (the box edges can only move IN: the lines of a box may be as wide as their row, wider than the box itself)
+            if (mr != null) b.right = Math.min(b.right, Math.max.apply(null, b._lines.map(function (l) { return l.right; })));
+            if (ml != null) b.left = Math.max(b.left, Math.min.apply(null, b._lines.map(function (l) { return l.left; })));
+          });
+        });
+      })();
+      (function absorbHangingLines() {
+        const reds = pd.pageRegions.filter(function (r) { return r.region_type === 'red' && r.blue_boxes && r.blue_boxes.length && r.region_box; });
+        reds.forEach(function (R) {
+          const rb = R.region_box;
+          let X = R.blue_boxes.slice().sort(function (a, b) { return (b.yTop + b.height) - (a.yTop + a.height); })[0];
+          if (!X || X.pic) return;
+          const fs = X.fontSize || 10;
+          const lastLine = (X._lines && X._lines.length > 1) ? X._lines[X._lines.length - 1] : X;
+          if (X.yTop + X.height < rb.top + rb.h - fs) return;
+          for (let guard = 0; guard < 6; guard++) {
+            let S = null, SG = null;
+            pd.pageRegions.forEach(function (G) {
+              if (G === R || G.region_type !== 'green' || !G.blue_boxes) return;
+              G.blue_boxes.forEach(function (b) {
+                if (b.pic || (b._lines && b._lines.length > 1) || (b.direction || 'ltr') !== (X.direction || 'ltr')) return;
+                const ll = (X._lines && X._lines.length > 1) ? X._lines[X._lines.length - 1] : X;
+                const dy = b.yTop - ll.yTop, pitch = ll.height || X.height;
+                if (!(dy >= 0.4 * pitch && dy <= 1.8 * pitch)) return;
+                const nlL = ll.naturalLeft != null ? ll.naturalLeft : ll.left;
+                if (Math.abs(b.naturalLeft - nlL) > 0.6 * fs) return;
+                if (Math.abs((b.fontSize || fs) / fs - 1) > 0.15) return;
+                if (b.naturalRight > rb.left + rb.w + 2 || b.naturalLeft < rb.left) return;
+                if (!S || b.yTop < S.yTop) { S = b; SG = G; }
+              });
+            });
+            if (!S) break;
+            const mk = function (b) { return { yTop: b.yTop, height: b.height, left: b.left, right: b.right, naturalLeft: b.naturalLeft, naturalRight: b.naturalRight, text: b.text, markupText: b.markupText, fontSize: b.fontSize, bold: b.bold, italic: b.italic, underline: b.underline }; };
+            X._lines = (X._lines && X._lines.length > 1 ? X._lines : [mk(X)]).concat([mk(S)]);
+            X.text = X.text + ' ' + S.text; X.markupText = (X.markupText || X.text) + ' ' + (S.markupText || S.text);
+            X.height = Math.max(X.yTop + X.height, S.yTop + S.height) - X.yTop;
+            X.naturalRight = Math.max(X.naturalRight, S.naturalRight); X.right = Math.max(X.right, Math.min(S.right, rb.left + rb.w));
+            SG.blue_boxes = SG.blue_boxes.filter(function (b) { return b !== S; });
+            const nb = Math.max(rb.top + rb.h, S.yTop + S.height);
+            R.region_box = { left: rb.left, top: rb.top, w: rb.w, h: nb - rb.top };
+            R.region_id = makePositionId('P' + pageNum + '_RED', rb.left, rb.top, rb.w, nb - rb.top);
+            totalBoxes--;
+          }
+        });
+        // frames (table cells, side boxes) that overlap one another: the lower one starts where the upper one ends when all its text lies below
+        const fr = pd.pageRegions.filter(function (r) { return r.region_type === 'red' && r.blue_boxes && r.blue_boxes.length && r.region_box; });
+        fr.forEach(function (A) {
+          fr.forEach(function (B) {
+            if (A === B) return;
+            const a = A.region_box, b = B.region_box;
+            const ox = Math.min(a.left + a.w, b.left + b.w) - Math.max(a.left, b.left), oy = Math.min(a.top + a.h, b.top + b.h) - Math.max(a.top, b.top);
+            if (!(ox >= 0.5 * Math.min(a.w, b.w) && oy > 2 && oy < 0.6 * Math.min(a.h, b.h) && a.top < b.top)) return;
+            const aBottom = a.top + a.h;
+            if (!B.blue_boxes.every(function (x) { return x.yTop >= aBottom - 1; })) return;
+            B.region_box = { left: b.left, top: aBottom, w: b.w, h: b.top + b.h - aBottom };
+            B.region_id = makePositionId('P' + pageNum + '_RED', b.left, aBottom, b.w, b.top + b.h - aBottom);
+          });
+        });
+      })();
       (function clampBesideRegions() {
         const regs = pd.pageRegions.filter(function (r) { return r.region_type !== 'rotated' && r.region_box; });
         // a thin vertical line (a rule, a column border) is a border too: text beside it does not run past it
@@ -5063,11 +5435,11 @@ Return ONLY this JSON shape, nothing else, no commentary:
                 if (n === g) return;
                 const nb = n.region_box;
                 const ov = Math.min(ut + uh, nb.top + nb.h) - Math.max(ut, nb.top);
-                if (ov < 0.5 * uh) return;
+                if (ov < Math.min(0.5 * uh, 2)) return;
                 const nL = nb.left, nR = nb.left + nb.w;
                 const cur = u.right != null ? u.right : b.right, curL = u.left != null ? u.left : b.left;
-                if (nL >= uNR - 1 && nL < cur) u.right = nL;
-                else if (nR <= uNL + 1 && nR > curL) u.left = nR;
+                if (nL >= uNR - 1 && nL < cur) { u.right = nL; u._cl = true; }
+                else if (nR <= uNL + 1 && nR > curL) { u.left = nR; u._cl = true; }
               });
             });
             if (b._lines && b._lines.length > 1) {
@@ -5076,46 +5448,30 @@ Return ONLY this JSON shape, nothing else, no commentary:
               b.right = Math.min(b.right, Math.max.apply(null, b._lines.map(function (l) { return l.right; })));
             }
           });
-          // a wrapped box whose lines now have different extents (the first line is wider than the lines beside another region)
-          // becomes one box per run of equal-extent lines, all in the same region
-          const rebuilt = [];
-          let splitDone = false;
-          g.blue_boxes.forEach(function (b) {
-            if (!(b._lines && b._lines.length > 1)) { rebuilt.push(b); return; }
-            const eff = b._lines.map(function (l) { return { l: Math.max(l.left != null ? l.left : b.left, b.left), r: Math.min(l.right != null ? l.right : b.right, b.right) }; });
-            const runs = [];
-            // lines count as "different" only when their extents differ clearly (more than 30 % of the box width): a small
-            // difference is just a neighbouring box nibbling a few units
-            const diffTol = Math.max(2, 0.3 * (b.right - b.left));
-            eff.forEach(function (e, i) {
-              const last = runs[runs.length - 1];
-              if (last && Math.abs(e.l - last.l) <= diffTol && Math.abs(e.r - last.r) <= diffTol) last.idx.push(i);
-              else runs.push({ l: e.l, r: e.r, idx: [i] });
-            });
-            if (runs.length < 2 || b._lines.some(function (l) { return l.text == null; })) { rebuilt.push(b); return; }
-            splitDone = true;
-            runs.forEach(function (run, k) {
-              const ls = run.idx.map(function (i) { return b._lines[i]; });
-              const top = ls[0].yTop, bottom = ls[ls.length - 1].yTop + ls[ls.length - 1].height;
-              const nb = Object.assign({}, b, {
-                id: k === 0 ? b.id : b.id + '_S' + k,
-                yTop: top, height: bottom - top, left: run.l, right: run.r,
-                naturalLeft: Math.min.apply(null, ls.map(function (l) { return l.naturalLeft != null ? l.naturalLeft : run.l; })),
-                naturalRight: Math.max.apply(null, ls.map(function (l) { return l.naturalRight != null ? l.naturalRight : run.r; })),
-                text: ls.map(function (l) { return l.text; }).join(' '), markupText: ls.map(function (l) { return l.markupText; }).join(' '),
-                fontSize: Math.max.apply(null, ls.map(function (l) { return l.fontSize || b.fontSize; })),
-                _lines: ls.length > 1 ? ls : undefined
-              });
-              if (ls.length === 1) delete nb._lines;
-              rebuilt.push(nb);
-            });
-          });
-          if (splitDone) g.blue_boxes = rebuilt;
           if (newL === gb.left && newR === gb.left + gb.w) return;
           gb.left = newL; gb.w = newR - newL;
           g.blue_boxes.forEach(function (b) {
             b.left = Math.max(b.left, newL); b.right = Math.min(b.right, newR);
             if (b._lines) b._lines.forEach(function (l) { if (l.left != null) l.left = Math.max(l.left, newL); if (l.right != null) l.right = Math.min(l.right, newR); });
+          });
+        });
+      })();
+
+      (function snapToVerticalLines() {
+        const rules = (pd.rects || []).filter(function (q) { return q.w < 5 && q.h > 20; }).concat(pd.strokedRules || []).map(function (q) { return { x: q.x + q.w / 2, top: q.yTop, bottom: q.yTop + q.h }; });
+        if (!rules.length) return;
+        const all = [];
+        pd.pageRegions.forEach(function (R) { if (R.region_type === 'green') (R.blue_boxes || []).forEach(function (b) { if (!(b._lines && b._lines.length > 1)) all.push(b); }); });
+        all.forEach(function (A) {
+          all.forEach(function (B) {
+            if (A === B || !(A.right <= B.left + 1)) return;
+            const ov = Math.min(A.yTop + A.height, B.yTop + B.height) - Math.max(A.yTop, B.yTop);
+            if (ov < 0.6 * Math.min(A.height, B.height)) return;
+            const between = rules.filter(function (r) { return r.x >= A.right - 2 && r.x <= B.left + 2 && Math.min(r.bottom, A.yTop + A.height) - Math.max(r.top, A.yTop) >= 0.6 * A.height; });
+            if (between.length !== 1) return;
+            // no other box lies between the two
+            if (all.some(function (C) { return C !== A && C !== B && C.left >= A.right - 1 && C.right <= B.left + 1 && Math.min(C.yTop + C.height, A.yTop + A.height) - Math.max(C.yTop, A.yTop) > 0.3 * A.height; })) return;
+            A.right = Math.max(A.right, between[0].x); B.left = Math.min(B.left, between[0].x);
           });
         });
       })();
@@ -5172,6 +5528,31 @@ Return ONLY this JSON shape, nothing else, no commentary:
         });
       }
 
+      const _pageBoxes = [];
+      pd.pageRegions.forEach(function (rg) { (rg.blue_boxes || []).forEach(function (o) { _pageBoxes.push(o); }); });
+      // outward padding of a drawn rectangle: at most 1.5, never past its own region's edge and never into a neighbouring box
+      function padOf(q, rbx, self) {
+        let pl = 1.5, pr = 1.5;
+        if (rbx) { pl = Math.min(pl, Math.max(0, q.l - rbx.left)); pr = Math.min(pr, Math.max(0, rbx.left + rbx.w - q.r)); }
+        _pageBoxes.forEach(function (o) {
+          if (o === self) return;
+          if (o.yTop >= q.t + q.h - 0.5 || o.yTop + o.height <= q.t + 0.5) return;
+          if (o.right <= q.l + 0.5 && o.right > q.l - 4) pl = Math.min(pl, Math.max(0, (q.l - o.right) / 2));
+          if (o.left >= q.r - 0.5 && o.left < q.r + 4) pr = Math.min(pr, Math.max(0, (o.left - q.r) / 2));
+        });
+        return [pl, pr];
+      }
+      function paraRects(bx, rbx) {
+        const lns = bx._lines.map(function (ln) {
+          return { t: ln.yTop, h: ln.height, l: Math.max(ln.left != null ? ln.left : bx.left, bx.left), r: Math.min(ln.right != null ? ln.right : bx.right, bx.right), _cl: !!ln._cl };
+        });
+        const tol = 1.2 * (bx.fontSize || 10);
+        const body = lns.slice().sort(function (p, q) { return p.t - q.t; }).slice(0, -1);
+        const stepped = body.some(function (q) { return Math.abs(q.l - bx.left) > tol || Math.abs(q.r - bx.right) > tol; }) || lns.some(function (q) { return q._cl; });
+        const pq = function (q) { const pp = padOf(q, rbx, bx); return { t: q.t, h: q.h, l: q.l - pp[0], r: q.r + pp[1] }; };
+        if (stepped) return lns.map(pq);
+        return [pq({ t: bx.yTop, h: bx.height, l: bx.left, r: bx.right })];
+      }
       // Text boxes, drawn from their final geometry. Boxes inside a red region are orange, inside a green region lime.
       // Each drawn box is kept a small margin inside its region's border (drawing only; the stored geometry is unchanged).
       if (boxMode === 'with') {
@@ -5184,15 +5565,14 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const drawUnits = [];
           region.blue_boxes.forEach(function (bx) {
             if (bx._lines && bx._lines.length > 1) {
-              steppedOutline(bx._lines.map(function (ln) {
-                return { t: ln.yTop, h: ln.height, l: Math.max(ln.left != null ? ln.left : bx.left, bx.left), r: Math.min(ln.right != null ? ln.right : bx.right, bx.right) };
-              }), boxColor);
+              steppedOutline(paraRects(bx, regionBox), boxColor);
             }
             else drawUnits.push(bx);
           });
           drawUnits.forEach(function (bx) {
-            let l = Math.max(bx.left, regionBox.left + m);
-            let r = Math.min(bx.right, regionBox.left + regionBox.w - m);
+            const _pp = padOf({ t: bx.yTop, h: bx.height, l: bx.left, r: bx.right }, regionBox, bx);
+            let l = bx.left - _pp[0];
+            let r = bx.right + _pp[1];
             let t = Math.max(bx.yTop, regionBox.top + m);
             let b = Math.min(bx.yTop + bx.height, regionBox.top + regionBox.h - m);
             if (r <= l || b <= t) { l = bx.left; r = bx.right; t = bx.yTop; b = bx.yTop + bx.height; }
@@ -5211,12 +5591,14 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (r.region_type === 'green' && r.blue_boxes.length) {
             const rects = [];
             r.blue_boxes.forEach(function (b) {
-              if (b._lines && b._lines.length > 1) b._lines.forEach(function (l) {
-                rects.push({ t: l.yTop, h: l.height, l: Math.max(l.left != null ? l.left : b.left, b.left), r: Math.min(l.right != null ? l.right : b.right, b.right) });
-              });
-              else rects.push({ t: b.yTop, h: b.height, l: b.left, r: b.right });
+              if (b._lines && b._lines.length > 1) paraRects(b, rb).forEach(function (q) { rects.push(q); });
+              else { const _pp = padOf({ t: b.yTop, h: b.height, l: b.left, r: b.right }, rb, b); rects.push({ t: b.yTop, h: b.height, l: b.left - _pp[0], r: b.right + _pp[1] }); }
             });
-            steppedOutline(rects, rgb(0, 0.5, 0));
+            {
+              const srt = rects.slice().sort(function (p1, q1) { return p1.l - q1.l; }), clusters = [];
+              srt.forEach(function (q1) { const last = clusters[clusters.length - 1]; if (last && q1.l <= last.maxR + 3) { last.list.push(q1); last.maxR = Math.max(last.maxR, q1.r); } else clusters.push({ list: [q1], maxR: q1.r }); });
+              clusters.forEach(function (c1) { steppedOutline(c1.list, rgb(0, 0.5, 0)); });
+            }
             return;
           }
           pd.targetPage.drawRectangle({
@@ -5339,6 +5721,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       'R3. Do NOT split one sentence merely because it spans multiple blue_boxes.',
       'R4. Do NOT combine two independent sentences.',
       'R3a. A line that does not end the sentence (it has no final . ! ? ؟ : ; and its meaning, or grammar, goes on in the next line) is in the SAME group as the next line, also when the lines are centered, short, or of different widths, and also when the first line looks like a complete phrase by itself. Ask of every line: "does the sentence end here?" - if not, the next line belongs to it. Only a line that starts a new item (R4a) or follows a full stop starts a new group.',
+      'R4b. A group holds only blue_boxes that sit next to each other and belong to ONE sentence or label. Never put two blue_boxes in one group when they are far apart on the page (for example a caption at the right end of one row and a different caption at the left of the row below), even if their meanings are related: each gets its own group.',
       'R5. Preserve reading order.',
       'R6. Reuse the same translation for the same defined term.',
       'R7. Never invent, infer, or complete text.',
@@ -7625,7 +8008,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
           (r.blue_boxes || []).forEach(function (b) {
             if (!(b.pic || (r.region_type === 'rotated' && pageData.get(pn).textItems.some(function (it) { return it.pic; })))) return;
             if (r.region_type === 'rotated') marks.push({ page: pn, b: b, r: r, rot: true });
-            else if (r.region_type === 'green' && words(b.text) <= 4) marks.push({ page: pn, b: b, r: r, rot: false });
+            else if (r.region_type === 'green' && words(b.text) <= 4 && !(/\p{L}{4,}/u.test(String(b.text || '').replace(/<[^>]*>/g, '')))) marks.push({ page: pn, b: b, r: r, rot: false });
           });
         });
       });
@@ -7751,12 +8134,16 @@ The translated document must preserve the legal/practical meaning, effect, struc
     log('Layout detected: ' + pageNumbers.length + ' page(s), ' + pageNumbers.reduce(function (n, pn) { return n + pageData.get(pn).pageRegions.reduce(function (m, r) { return m + (r.blue_boxes || []).length; }, 0); }, 0) + ' text box(es).');
     // The With_Box file shows what is really used: when marks were left out above, it is drawn again without their boxes. That second drawing
     // takes as long as the detection itself, so it is done AFTER the translation (see translateDocument), not before it.
+    // (the redraw runs after the line wrap decisions were cleared: it keeps the ones this detection used, so it shows the same boxes)
+    const _decidedForRedraw = _wrapDecisions;
     const redrawWithBox = async function () {
       if (!droppedKeys.size) return withBoxBlob;
+      const _prevDecisions = _wrapDecisions;
       try {
+        _wrapDecisions = _decidedForRedraw;
         const base2 = await buildBasePdf(buf, { downloadBase: false, boxMode: 'with', skipIds: droppedKeys });
         withBoxBlob = new Blob([await base2.pdfDoc.save()], { type: 'application/pdf' });
-      } catch (e) { log('With_Box redraw skipped: ' + (e && e.message)); }
+      } catch (e) { log('With_Box redraw skipped: ' + (e && e.message)); } finally { _wrapDecisions = _prevDecisions; }
       return withBoxBlob;
     };
     const jsDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
@@ -7949,7 +8336,12 @@ The translated document must preserve the legal/practical meaning, effect, struc
     function measureRc(rc) { if (rc.wu != null) return rc.wu * fs; const f = fonts.fontFor(rc.ch, rc.bold, rc.italic); return f.widthOfTextAtSize(fonts.drawable(f, rc.ch), fs); }
     const ind = isRtl ? 0 : (p.indentLeftPt || 0);
     const availW = Math.max(4, p.w - ind);
-    const lines = wrapLogicalStringRich(rich, measureRc, p.noWrap ? 1e9 : availW);
+    // the first line starts further right by firstLineOffsetPt (a first line that begins in the middle of the line, e.g. the tail of a
+    // sentence that started in the region above): its width is the rest of the box, so it never runs past the right margin
+    const firstOffW = (!isRtl && !p.noWrap && p.firstLineOffsetPt > 0) ? Math.min(p.firstLineOffsetPt, availW * 0.9) : 0;
+    const lines = (firstOffW > 0)
+      ? wrapLogicalStringRichMultiWidth(rich, measureRc, function (lineIdx) { return lineIdx === 0 ? Math.max(4, availW - firstOffW) : availW; })
+      : wrapLogicalStringRich(rich, measureRc, p.noWrap ? 1e9 : availW);
     function segWidth(s) {
       if (fonts.isShaped(s.font)) return s.font.widthOfTextAtSize(s.text, fs);
       let w0 = 0; Array.from(s.text).forEach(function (ch) { w0 += s.font.widthOfTextAtSize(ch, fs); });
@@ -8250,6 +8642,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
     _newAbort();
     const responseByRegionId = await translateRegionsV18(model, allRegions, targetLang);
     splitDistantScriptBoxes(responseByRegionId, allRegions, targetLang);
+    splitFarApartBoxes(responseByRegionId, allRegions);
     normalizeNumericDates(responseByRegionId, allRegions, targetLang);
     rejoinWrappedEmails(responseByRegionId, allRegions);
     const combinedResponse = { regions: Array.from(responseByRegionId.entries()).map(function (e) { return { region_id: e[0], translation_groups: e[1] }; }) };
@@ -8341,6 +8734,56 @@ The translated document must preserve the legal/practical meaning, effect, struc
       responseByRegionId.set(region.region_id, out);
     });
     if (n) log(n + ' group(s) held text of two scripts far apart - the text already in the output script was split off and left in place.');
+    return n;
+  }
+
+  // A group whose boxes are not connected (e.g. "Right index finger" at the right end of one row and "CC:" at the left of the row below) would be
+  // written as ONE block from the top-left corner of all its boxes, on top of whatever lies there. Its boxes are split into connected clusters (a box is
+  // connected to another when they are on the same or the next line and not far apart sideways) and the translated words are shared out between the
+  // clusters in the order of the group, in proportion to the number of words of each cluster's original text. Each cluster is then written at its own place.
+  function splitFarApartBoxes(responseByRegionId, allRegions) {
+    const plain = function (t) { return String(t || '').replace(/<\/?[a-zA-Z][^>]*>/g, ''); };
+    const words = function (t) { return plain(t).split(/\s+/).filter(Boolean); };
+    let n = 0;
+    allRegions.forEach(function (region) {
+      const groups = responseByRegionId.get(region.region_id);
+      if (!groups || !groups.length) return;
+      const byId = new Map((region.blue_boxes || []).map(function (b) { return [b.id, b]; }));
+      const rw = (region.region_box && region.region_box.w) || 0;
+      if (!(rw > 0)) return;
+      const out = [];
+      groups.forEach(function (g) {
+        if (!g || g.status === 'skip' || !g.source_box_ids || g.source_box_ids.length < 2 || !String(g.translated_text || '').trim()) { out.push(g); return; }
+        const bx = g.source_box_ids.map(function (id) { return byId.get(id); });
+        if (bx.some(function (b) { return !b; })) { out.push(g); return; }
+        const L = function (b) { return b.naturalLeft != null ? b.naturalLeft : b.left; }, R = function (b) { return b.naturalRight != null ? b.naturalRight : b.right; };
+        const parent = bx.map(function (_, i) { return i; });
+        const find = function (i) { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+        for (let i = 0; i < bx.length; i++) for (let j = i + 1; j < bx.length; j++) {
+          const a0 = bx[i], b0 = bx[j];
+          const hgap = Math.max(L(b0) - R(a0), L(a0) - R(b0));
+          const vgap = Math.max(b0.yTop - (a0.yTop + a0.height), a0.yTop - (b0.yTop + b0.height));
+          const lineH = Math.max(a0.height, b0.height, 1);
+          if (hgap <= 0.3 * rw && vgap <= 1.5 * lineH) parent[find(i)] = find(j);
+        }
+        const clusters = [];   // in the order of the group's boxes
+        bx.forEach(function (b, i) { const r = find(i); let c = clusters.find(function (x) { return x.root === r; }); if (!c) { c = { root: r, ids: [], src: 0 }; clusters.push(c); } c.ids.push(g.source_box_ids[i]); c.src += words(b.text).length; });
+        const tw = words(g.translated_text), totalSrc = clusters.reduce(function (t, c) { return t + c.src; }, 0);
+        if (clusters.length < 2 || tw.length < clusters.length || !(totalSrc > 0)) { out.push(g); return; }
+        const cut = []; let used = 0;
+        for (let k = 0; k < clusters.length; k++) {
+          const left = clusters.length - k - 1;
+          const take = k === clusters.length - 1 ? tw.length - used : Math.min(tw.length - used - left, Math.max(1, Math.round(tw.length * clusters[k].src / totalSrc)));
+          cut.push(tw.slice(used, used + take).join(' ')); used += take;
+        }
+        if (cut.some(function (t) { return !t; })) { out.push(g); return; }
+        clusters.forEach(function (c, k) { out.push({ group_order: 0, source_box_ids: c.ids, status: 'translate', groupstatus: g.groupstatus || '', translated_text: cut[k] }); });
+        n++;
+      });
+      out.forEach(function (g, i) { g.group_order = i + 1; });
+      responseByRegionId.set(region.region_id, out);
+    });
+    if (n) log(n + ' group(s) held text from places far apart - it was split and each part is written at its own place.');
     return n;
   }
 
