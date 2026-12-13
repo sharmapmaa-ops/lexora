@@ -6797,8 +6797,8 @@
             }
 
             // Live update (no full re-render, so the input never loses focus
-            // mid-keystroke) - keeps the Verify/Verified badge and the SMS
-            // radio's enabled state in sync with whatever's currently typed.
+            // mid-keystroke) - keeps the Verify/Verified badge
+            // in sync with whatever's currently typed.
             window.onProfileMobileInput = function() {
                 const input = document.getElementById('profileMobile');
                 const badge = document.getElementById('profileMobileVerifyBadge');
@@ -6810,19 +6810,6 @@
                     ? '<span class="profile-mobile-verified-badge" id="profileMobileVerifyBadge">✅ Verified</span>'
                     : '<a class="profile-mobile-verify-link" id="profileMobileVerifyBadge" onclick="startMobileVerify()">Verify</a>';
 
-                const smsRadio = document.querySelector('input[name="profileVerificationMethod"][value="sms"]');
-                const smsLabel = smsRadio ? smsRadio.closest('.profile-vcd-radio') : null;
-                if (smsRadio) {
-                    smsRadio.disabled = !isVerified;
-                    if (smsLabel) {
-                        smsLabel.classList.toggle('is-disabled', !isVerified);
-                        smsLabel.title = isVerified ? '' : 'Verify your Mobile No above first to enable this option.';
-                    }
-                    if (!isVerified && smsRadio.checked) {
-                        const emailRadio = document.querySelector('input[name="profileVerificationMethod"][value="email"]');
-                        if (emailRadio) emailRadio.checked = true;
-                    }
-                }
             };
 
             window.startMobileVerify = async function() {
@@ -6893,7 +6880,7 @@
                     if (data.user) profileData = data.user;
                     closeMobileVerifyModal();
                     onProfileMobileInput();
-                    showMessage('✅ Mobile Verified', 'Your Mobile No has been verified. You can now choose Mobile SMS for Notify On.', ['OK']);
+                    showMessage('✅ Mobile Verified', 'Your Mobile No has been verified.', ['OK']);
                 } catch (err) {
                     if (errBox) { errBox.textContent = err.message || 'Incorrect verification code.'; errBox.style.display = 'block'; }
                 }
@@ -7012,13 +6999,6 @@
                                                         <input type="radio" name="profileVerificationMethod" value="email"
                                                                ${(profileData.verificationMethod || 'email') === 'email' ? 'checked' : ''} />
                                                         <span>📧 Email</span>
-                                                    </label>
-                                                    <label class="profile-vcd-radio ${_isMobileVerifiedForCurrentInput() ? '' : 'is-disabled'}"
-                                                           title="${_isMobileVerifiedForCurrentInput() ? '' : 'Verify your Mobile No above first to enable this option.'}">
-                                                        <input type="radio" name="profileVerificationMethod" value="sms"
-                                                               ${profileData.verificationMethod === 'sms' ? 'checked' : ''}
-                                                               ${_isMobileVerifiedForCurrentInput() ? '' : 'disabled'} />
-                                                        <span>📱 Mobile SMS</span>
                                                     </label>
                                                 </div>
                                             </div>
@@ -7175,16 +7155,7 @@
                 };
 
                 const newMobile = document.getElementById('profileMobile').value.trim();
-                const verificationMethodInput = document.querySelector('input[name="profileVerificationMethod"]:checked');
-                const newVerificationMethod = verificationMethodInput ? verificationMethodInput.value : 'email';
-                if (newVerificationMethod === 'sms' && !newMobile) {
-                    showWarning('Please enter a Mobile No before choosing Mobile SMS for Notify On.');
-                    return;
-                }
-                if (newVerificationMethod === 'sms' && !(profileData.mobileVerified && profileData.mobileVerifiedNumber === newMobile)) {
-                    showWarning('Please verify your Mobile No first (click "Verify" next to the field) before choosing Mobile SMS for Notify On.');
-                    return;
-                }
+                const newVerificationMethod = 'email';   // codes and notifications always go by e-mail; SMS is used only to verify the Mobile No
 
                 profileData.firstName = document.getElementById('profileFirstName').value.trim();
                 profileData.lastName = document.getElementById('profileLastName').value.trim();

@@ -1513,7 +1513,7 @@ TRANSLATION_RULES_SEED = [
 
 def _messaging_enabled(event_key):
     """Item 1 - Admin > Messaging Settings table controls whether a
-    given email/SMS actually goes out. Defaults to True (sends) if the
+    given e-mail actually goes out. Defaults to True (sends) if the
     table is empty/not yet seeded/this event isn't in it, so a blank
     table never silently mutes every notification - only an explicit
     "No" row stops one."""
@@ -1749,9 +1749,9 @@ def _send_sms(to_number, body):
 
 
 def _send_verification_sms(to_mobile, purpose, code, expiry_minutes):
-    event_key = {"register": "registration", "login": "login-otp", "reset": "password-change-verification"}.get(purpose)
-    if event_key and not _messaging_enabled(event_key):
-        return
+    # The ONLY text message the app sends: the code that verifies a Mobile No.
+    if purpose != "mobile-verify":
+        raise ValueError("SMS is used only to verify a Mobile No.")
     company_name = _load_company_name()
     label = _VERIFICATION_PURPOSE_LABELS.get(purpose, "verify your account")
     # Same free-text "Mobile No" field the Profile page already has - not
@@ -1790,19 +1790,12 @@ def _send_verification_sms_async(user_id, to_mobile, code, purpose, expiry_minut
 
 
 def _send_verification_code_async(user, code, purpose, expiry_minutes, base_url=""):
-    """Single dispatch point used by register/login/forgot-password/resend
-    - sends the OTP by whichever channel this user picked in Profile >
-    Notify On. Defaults to email, and also falls back to
-    email if SMS was chosen but there's no mobile number on file, so a code
-    is never silently dropped."""
-    # A login code always goes to the account's e-mail, whatever channel
-    # the user picked for other notifications.
-    if purpose != "login" and user.get("verificationMethod") == "sms" and (user.get("mobile") or "").strip():
-        _send_verification_sms_async(user["id"], user["mobile"], code, purpose, expiry_minutes)
-    else:
-        _send_verification_email_async(
-            user["id"], user["email"], user.get("firstName") or "", code, purpose, expiry_minutes, base_url=base_url
-        )
+    """Single dispatch point used by register/login/forgot-password/resend:
+    every one of these codes goes to the account's e-mail. A text message
+    is sent only by the Mobile No verification (/api/profile/send-mobile-otp)."""
+    _send_verification_email_async(
+        user["id"], user["email"], user.get("firstName") or "", code, purpose, expiry_minutes, base_url=base_url
+    )
 
 
 def _html_email_wrapper(company_name, preheader, body_html):
@@ -1953,58 +1946,15 @@ def _send_notification_email_async(to_email, user_name, title, message, table_ro
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _send_notification_sms(to_mobile, title, message):
-    """Plain-text SMS counterpart to _send_notification_email() above -
-    used when the recipient's Profile > Notify On is set to Mobile SMS.
-    Tables aren't representable over SMS, so callers just get a short
-    text summary instead."""
-    company_name = _load_company_name()
-    cleaned = re.sub(r"[^0-9+]", "", to_mobile or "")
-    if cleaned and not cleaned.startswith("+"):
-        cleaned = "+91" + cleaned
-    if not cleaned:
-        raise ValueError("No verified mobile number on file to notify.")
-    text = f"{company_name}: {title}. {message}".strip()
-    if len(text) > 300:
-        text = text[:297] + "..."
-    _send_sms(cleaned, text)
-
-
-def _send_notification_sms_async(to_mobile, title, message):
-    def _worker():
-        try:
-            _send_notification_sms(to_mobile, title, message)
-        except Exception as err:
-            print(f"Notification SMS to {to_mobile} ({title}) could not be sent: {err}")
-
-    threading.Thread(target=_worker, daemon=True).start()
-
-
 def _dispatch_user_notification(user_id, fallback_email, user_name, title, message, table_rows=None, table_headers=None):
     """Single routing point for every account notification (ticket
     updates, API key changes, profile-change alerts, balance/plan
-    changes, login alerts): sends by Mobile SMS if that's the recipient's
-    Profile > Notify On choice AND their mobile is actually OTP-verified,
-    otherwise falls back to email exactly as before. user_id is looked up
-    fresh so this always reflects their current preference, not whatever
-    the caller happened to have cached."""
+    changes, login alerts): always by e-mail. user_id is looked up fresh
+    so the account's current e-mail address is used."""
     user = None
     if user_id:
         users = auth_store.load_users()
         user = auth_store.find_user_by_id(users, user_id)
-
-    mobile_verified = bool(
-        user and user.get("mobileVerified")
-        and user.get("mobileVerifiedNumber") == (user.get("mobile") or "").strip()
-    )
-    # If 2FA has been switched off company-wide, always use email here -
-    # even if this user has a leftover "sms" preference from before it was
-    # disabled. Mobile-verification OTP itself is a separate, direct SMS
-    # send elsewhere and is unaffected by this.
-    two_factor_available = _load_company_info().get("twoFactorAvailable") != "No"
-    if user and two_factor_available and user.get("verificationMethod") == "sms" and mobile_verified:
-        _send_notification_sms_async(user["mobile"], title, message)
-        return
 
     email = (user.get("email") if user else None) or fallback_email
     if not email:
@@ -4548,15 +4498,6 @@ class Handler(SimpleHTTPRequestHandler):
             users = auth_store.load_users()
             user = auth_store.find_user_by_id(users, user_id)
             if user:
-                mobile_verified = bool(
-                    user.get("mobileVerified")
-                    and user.get("mobileVerifiedNumber") == (user.get("mobile") or "").strip()
-                )
-                if user.get("verificationMethod") == "sms" and mobile_verified and user.get("mobile") and _load_company_info().get("twoFactorAvailable") != "No":
-                    _send_notification_sms_async(
-                        user["mobile"], "Payment received",
-                        f"We've received your payment of {entry['credit']:,.2f} ({order.get('currency', 'INR')}). "
-                        f"Transaction ID: {entry['id']}.")
                 if user.get("email"):
                     def _send_receipt_email_worker(user=user, entry=entry):
                         try:
@@ -4636,17 +4577,6 @@ class Handler(SimpleHTTPRequestHandler):
         if user_id:
             users = auth_store.load_users()
             user = auth_store.find_user_by_id(users, user_id)
-        mobile_verified = bool(
-            user and user.get("mobileVerified")
-            and user.get("mobileVerifiedNumber") == (user.get("mobile") or "").strip()
-        )
-        if user and user.get("verificationMethod") == "sms" and mobile_verified and _load_company_info().get("twoFactorAvailable") != "No":
-            _send_notification_sms_async(
-                user["mobile"], f"Ticket {ticket_id} received",
-                f"We've received your {msg_type.lower()} (\"{subject}\"). Our team will respond soon.",
-            )
-            return 200, {"ok": True}
-
         email = (user.get("email") if user else None) or to_email
         if not email:
             return 200, {"ok": True}
@@ -4733,17 +4663,6 @@ class Handler(SimpleHTTPRequestHandler):
         if user_id:
             users = auth_store.load_users()
             user = auth_store.find_user_by_id(users, user_id)
-        mobile_verified = bool(
-            user and user.get("mobileVerified")
-            and user.get("mobileVerifiedNumber") == (user.get("mobile") or "").strip()
-        )
-        if user and user.get("verificationMethod") == "sms" and mobile_verified and _load_company_info().get("twoFactorAvailable") != "No":
-            text = f'Your support ticket "{subject}" status is now {status}.'
-            if response and response != "-":
-                text += f" Response: {response}"
-            _send_notification_sms_async(user["mobile"], f"Ticket {ticket_id} updated", text)
-            return 200, {"ok": True}
-
         email = (user.get("email") if user else None) or to_email
         if not email:
             return 200, {"ok": True}
@@ -7697,11 +7616,10 @@ class Handler(SimpleHTTPRequestHandler):
         if "mobile" in fields and (fields.get("mobile") or "").strip() != (user.get("mobileVerifiedNumber") or ""):
             user["mobileVerified"] = False
             user["mobileVerifiedNumber"] = None
-            # SMS delivery requires a verified mobile - fall back to email
-            # rather than leaving 2FA/verification codes stranded.
-            if user.get("verificationMethod") == "sms":
-                fields["verificationMethod"] = "email"
 
+        # codes and notifications always go by e-mail (a text message is sent only to verify the Mobile No)
+        if fields.get("verificationMethod") == "sms" or user.get("verificationMethod") == "sms":
+            fields["verificationMethod"] = "email"
         old_plan = user.get("plan")
         user.update(fields)
         auth_store.save_users(users)
@@ -7785,8 +7703,8 @@ class Handler(SimpleHTTPRequestHandler):
         user["mobileOtpPendingNumber"] = mobile
         auth_store.save_users(users)
 
-        # Reuses the same Twilio sender as the login/2FA SMS path
-        # (_send_sms) - only the message text/purpose differs.
+        # The only place a text message is sent. It goes out each time the user asks for it
+        # (Verify, and Resend when the code did not arrive or did not work), never on its own.
         _send_verification_sms_async(user_id, mobile, code, "mobile-verify", expiry_minutes)
         return 200, {"ok": True, "expiresInMinutes": expiry_minutes}
 
