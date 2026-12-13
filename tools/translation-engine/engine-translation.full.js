@@ -8770,6 +8770,21 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
             else if (ql >= nr - 0.01) gr = Math.min(gr, ql - nr);
           });
           padL = Math.max(0, Math.min(want, gl / 2)); padR = Math.max(0, Math.min(want, gr / 2));
+          // the cover never grows over a separate object next to the line (a tick box, a graphic): when light space lies between the box and
+          // the next dark mark, the padding stops before that mark (a mark that touches the box is a stroke of the text itself)
+          const inkLimit = function (dir) {
+            const sc = pd.sx * SAMPLE_SCALE, maxPx = Math.ceil(want * sc) + 1, edgePx = Math.round((dir < 0 ? nl : nr) * sc);
+            const y0 = Math.max(0, Math.floor((b.yTop + 0.15 * b.height) * pd.sy * SAMPLE_SCALE)), y1 = Math.min(img.height - 1, Math.ceil((b.yTop + 0.85 * b.height) * pd.sy * SAMPLE_SCALE));
+            let light = 0;
+            for (let k = 1; k <= maxPx; k++) {
+              const px = edgePx + dir * k; if (px < 0 || px >= img.width) break;
+              let dark = false;
+              for (let y = y0; y <= y1 && !dark; y++) { const i = (y * img.width + px) * 4; if (0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2] < 170) dark = true; }
+              if (dark) { if (light >= 2) return Math.max(0, (k - 1) / sc - 1 / pd.sx); light = 0; } else light++;   // (the cover itself is 1 pt wider on every side)
+            }
+            return Infinity;
+          };
+          padL = Math.min(padL, inkLimit(-1)); padR = Math.min(padR, inkLimit(1));
         }
         // the extra above/below grows only into free space: never into the line box above/below (a banner next to a big title)
         let padT = picPad, padB = picPad;
