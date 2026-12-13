@@ -599,6 +599,36 @@
      "derechos notariales"
     ]
    }
+  },
+  {
+   "id": "EARNEST_MONEY",
+   "en": "earnest money",
+   "n": "A sum paid to bind a sale or a promise to sell (arras / arrhes / عربون). Not 'down payment' (an advance part of the price) and not 'security deposit'.",
+   "src": {
+    "ar": [
+     "عربون"
+    ],
+    "es": [
+     "arras"
+    ],
+    "fr": [
+     "arrhes"
+    ]
+   }
+  },
+  {
+   "id": "ACCREDITED_VALUER",
+   "en": "accredited valuer",
+   "n": "A licensed property valuer (appraiser): the person or firm that values the property. Never translate it as the plural noun 'values'.",
+   "src": {
+    "ar": [
+     "المقيم المعتمد",
+     "مقيم معتمد"
+    ],
+    "es": [
+     "tasador* acreditad*"
+    ]
+   }
   }
  ]
 }

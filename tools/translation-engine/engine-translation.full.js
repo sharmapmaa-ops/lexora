@@ -6143,6 +6143,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       'R26. SCANNED TEXT - REPAIR FROM THE REST OF THE REQUEST: when a name, company name, abbreviation, ID number, address, date or clause number is misread in one entry but the same item is written clearly in another entry of this request (for example "645 Secure Solutions" where another entry has "G4S Secure Solutions", "Ga. Ltda." beside "Cia. Ltda.", "S.A." read as "5 A", "Calle 80 8 47" beside "Calle 80 #47"), write the clear version. A year or number split by a space inside one number ("2 003", "7 451 399") is written as one number in the way the language writes it ("2003", "7,451,399" or "7.451.399" as the source style shows). A clause number read as "2 1)" or "5 2)" right after "2)" or "5)" is the sub-number "2.1)" / "5.2)". Do this only when the clear form is visible in this request; otherwise keep what is written. The sign "#" (number) is often read as "4", "8", "H" or "tt": a single such character standing between a word and a number where a number sign belongs (a contract / agreement number "AGREEMENT 4 874", an address "Calle 80 8 47" or "Calle 80 4 47 - 05", "No." / "N°" style) is written "#" ("AGREEMENT # 874", "Calle 80 # 47 - 05"), as the same text is written with "#" elsewhere or as such an address / number is normally written.',
       'R28. CASE AND FULL STOPS: keep the letter case of the source. A word, heading, party name or clause ordinal written in CAPITAL letters in the source ("PRIMERA", "EL ARRENDADOR", "CONTRATO DE ...") is written in capital letters in the translation ("FIRST", "THE LANDLORD", "... AGREEMENT"); a word written in ordinary case stays in ordinary case, with a capital only at the start of a sentence and for proper names; never turn a sentence into all capitals or all capitals into a sentence. Where a sentence is complete in the source it ends with a full stop in the translation, also when the OCR lost the full stop; a heading, label, name, address line, figure or an entry that goes on in the next entry gets no full stop of its own.',
       'R27. SCANNED TEXT - STRAY PIECES: lines of a scanned paragraph are sometimes joined in a wrong order or a few words are copied twice. Keep every real word, in the source order, but when a short piece (up to 4 words) is only a stray copy of words that stand right next to it, or a role / party word that makes no sentence ("THE LANDLORD to a third party who LANDLORD", "5.3) In the event of THE LANDLORD, in THE TENANT"), write the sentence once the way the surrounding words make certain, and never write the same defined term twice in a row.',
+      'R29. NUMBERS, DATES AND DIRECTION: copy every digit of an amount, percentage, quantity, id, reference or date exactly - never round, drop or change a decimal place, and never change the day, month or year of a date (a date that is rewritten as dd mmm yyyy keeps the same day, month and year). A calendar marker after a year (Arabic هـ / م, AH, CE) is not a time of day. A payment scheme, network or platform name (for example Mada, SADAD, Visa, Mastercard, PIX, UPI, SEPA) is a proper name: keep it, never translate its letters as an ordinary word. Keep WHO performs and WHO receives every action as in the source (receive / accept versus hand over / deliver, pay versus collect, lease out versus rent): a delay in receiving is not a delay in handing over. Every requirement of the source (for example both the area AND the specifications of a sign) is kept - never shorten a list of requirements.',
       ...dateAndDuplicateRuleLines(targetLanguage),
       'R16. Do NOT repeat the source text in your output — we already have it. Return only id, status, groupstatus and translated_text per entry (plus legal_force_issue only when R22 applies), nothing else.',
       'R17. FORMATTING MARKUP: source text may contain <b></b> (bold), <i></i> (italic), <u></u> (underline) tags around specific words/phrases. In translated_text, wrap the CORRESPONDING translated words with the SAME tags — same meaning, not necessarily the same word order or word count. Do not add tags where the source had none, and do not drop tags that were present.',
@@ -6406,6 +6407,45 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return (plain.match(/\d+(?:\.\d+)?/g) || []).sort().join('|');
   }
   function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || []).sort().join(''); }
+
+  // Numbers that must survive a translation: amounts, years, ids, references - 3 or more digits, or a decimal. Separators are read
+  // the same way in every language (a group of exactly 3 digits after a space / comma / dot / apostrophe is a thousands group, a comma
+  // before 1-2 digits is the decimal mark), so "5 850 000,00" and "5,850,000.00" are the same number. Short numbers (day, month,
+  // clause numbers) are left out: a date written as a month name keeps only its year and still passes.
+  function significantNumbers(t) {
+    let plain = String(t || '').replace(/<[^>]*>/g, ' ')
+      .replace(/[٠-٩]/g, function (c) { return String(c.charCodeAt(0) - 0x0660); })
+      .replace(/[۰-۹]/g, function (c) { return String(c.charCodeAt(0) - 0x06F0); });
+    plain = plain.replace(/(\d)[ ,.'’٬  ](?=\d{3}(?!\d))/g, '$1').replace(/(\d)[,٫](?=\d{1,2}(?!\d))/g, '$1.');
+    return (plain.match(/\d+(?:\.\d+)?/g) || []).filter(function (n) { return n.indexOf('.') !== -1 || n.length >= 3; });
+  }
+  // Source numbers that the translation does not carry (a figure, a year or an id that was dropped or changed). [] = nothing is missing.
+  function missingNumbers(sourceText, translatedText) {
+    const have = new Set(significantNumbers(translatedText));
+    const lost = [];
+    significantNumbers(sourceText).forEach(function (n) { if (!have.has(n) && lost.indexOf(n) === -1) lost.push(n); });
+    // a numeric date (dd-mm-yyyy / yyyy-mm-dd, any of - / .) must keep its day: the translation may write the month as a name, but a day that
+    // is not among the numbers of the translation was changed or dropped (the year is already covered above)
+    const ints = new Set((String(translatedText || '').replace(/<[^>]*>/g, ' ').replace(/[٠-٩]/g, function (c) { return String(c.charCodeAt(0) - 0x0660); }).replace(/[۰-۹]/g, function (c) { return String(c.charCodeAt(0) - 0x06F0); }).match(/\d+/g) || []).map(function (x) { return String(parseInt(x, 10)); }));
+    const srcPlain = String(sourceText || '').replace(/<[^>]*>/g, ' ').replace(/[٠-٩]/g, function (c) { return String(c.charCodeAt(0) - 0x0660); }).replace(/[۰-۹]/g, function (c) { return String(c.charCodeAt(0) - 0x06F0); });
+    const dayCheck = function (day, whole) { if (!ints.has(String(parseInt(day, 10))) && lost.indexOf(whole) === -1) lost.push(whole); };
+    let m; const dmy = /(?<!\d)(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})(?!\d)/g, ymd = /(?<!\d)(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})(?!\d)/g;
+    while ((m = dmy.exec(srcPlain))) dayCheck(m[1], m[0]);
+    while ((m = ymd.exec(srcPlain))) dayCheck(m[3], m[0]);
+    return lost;
+  }
+  // A source figure written with comma thousands groups ("232,890.00") that the translation wrote without them ("232890.00") gets its
+  // grouping back. Only this one case: a figure that was localised (a space or dot grouping, a decimal comma) is left as the translator wrote it.
+  function restoreNumberGrouping(sourceText, translatedText) {
+    let out = String(translatedText || '');
+    const seen = new Set();
+    (String(sourceText || '').replace(/<[^>]*>/g, ' ').match(/\d{1,3}(?:,\d{3})+(?:\.\d+)?/g) || []).forEach(function (g) {
+      const flat = g.replace(/,/g, '');
+      if (seen.has(flat)) return; seen.add(flat);
+      out = out.replace(new RegExp('(^|[^\\d.,])' + flat.replace(/\./g, '\\.') + '(?![\\d,]|\\.\\d)', 'g'), function (m, pre) { return pre + g; });
+    });
+    return out;
+  }
 
   // A label cell that already carries its English equivalent next to the
   // source-language label ("<Arabic label> Expiry Date") comes back as
@@ -6775,7 +6815,13 @@ The translated document must preserve the legal/practical meaning, effect, struc
     await (async function reviewerPass() {
       const REVIEW_BATCH = 80;
       const pendingIds = new Set(units.filter(function (u) { return !textByUnit.has(u.region_id) || unitLooksUntranslated(u); }).map(function (u) { return u.region_id; }));
-      function localRisks(u) { return targetCode === 'en' ? semanticRisks(u.blue_boxes[0].markupText || u.blue_boxes[0].text, textByUnit.get(u.region_id)) : []; }
+      function localRisks(u) {
+        const srcT = u.blue_boxes[0].markupText || u.blue_boxes[0].text, trT = textByUnit.get(u.region_id);
+        const r = targetCode === 'en' ? semanticRisks(srcT, trT) : [];
+        const lost = missingNumbers(srcT, unmaskPiiInText(String(trT || '')));
+        if (lost.length) r.push('number(s) of the source missing in the translation: ' + lost.slice(0, 6).join(', ') + ' - restore each one exactly as the source writes it (this is the one case where a number may be added)');
+        return r;
+      }
       const riskById = new Map();
       units.forEach(function (u) {
         if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return;
@@ -6824,7 +6870,15 @@ The translated document must preserve the legal/practical meaning, effect, struc
             if (pendingIds.has(id)) { textByUnit.set(id, nw); filled++; return; }
             const flagged = riskById.has(id);
             const hi = flagged ? 2.2 : 1.5, lo = flagged ? 0.4 : 0.6;
-            if (digitSignature(nw) !== digitSignature(old) || tagSignature(nw) !== tagSignature(old) || nw.length > hi * old.length + 20 || nw.length < lo * old.length - 10) { refused++; return; }
+            // a correction normally never changes a number; the exception is a group flagged for a missing source number: the new text must
+            // then carry every source number and no significant number that neither the source nor the old text had
+            let numbersOk = digitSignature(nw) === digitSignature(old);
+            if (!numbersOk && flagged) {
+              const srcT = u.blue_boxes[0].markupText || u.blue_boxes[0].text;
+              const allowed = new Set(significantNumbers(srcT).concat(significantNumbers(old)));
+              numbersOk = !missingNumbers(srcT, unmaskPiiInText(nw)).length && significantNumbers(unmaskPiiInText(nw)).every(function (n) { return allowed.has(n); });
+            }
+            if (!numbersOk || tagSignature(nw) !== tagSignature(old) || nw.length > hi * old.length + 20 || nw.length < lo * old.length - 10) { refused++; return; }
             textByUnit.set(id, nw); fixed++;
           });
           applied += collect.applied || 0;
@@ -6841,6 +6895,13 @@ The translated document must preserve the legal/practical meaning, effect, struc
       if (allScores.length) log('Faithfulness score: ' + allScores[0] + '/100', allScores[0] >= 90 ? 'info' : 'warn');
       if (allCodeIssues.length) v14SaveCodeIssues(allCodeIssues, domainInfo).catch(function (e) { log('Could not save flagged code issue(s): ' + e.message, 'warn'); });
       if (allLearned.length) v14SaveLearnedRules(allLearned, domainInfo).catch(function (e) { log('Could not save learned rule(s): ' + e.message, 'warn'); });
+      let regrouped = 0;
+      units.forEach(function (u) {
+        if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return;
+        const cur = textByUnit.get(u.region_id), fixedT = restoreNumberGrouping(u.blue_boxes[0].markupText || u.blue_boxes[0].text, cur);
+        if (fixedT !== cur) { textByUnit.set(u.region_id, fixedT); regrouped++; }
+      });
+      if (regrouped) onLog('Numbers: ' + regrouped + ' figure(s) got the thousands separators of the source back.');
       const still = Array.from(riskById.keys()).map(function (id) { return units.find(function (u) { return u.region_id === id; }); }).filter(function (u) { return u && localRisks(u).length; });
       if (still.length) onLog('Meaning check: ' + still.length + ' group(s) still flagged for a human check (page ' + Array.from(new Set(still.map(function (u) { return u._pageNum; }))).sort(function (x, y) { return x - y; }).join(', ') + ').', 'warn');
     })();
