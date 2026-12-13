@@ -1770,6 +1770,10 @@ def _send_verification_sms(to_mobile, purpose, code, expiry_minutes):
     _send_sms(cleaned, body)
 
 
+_MOBILE_OTP_LAST = {}   # user id -> (mobile, time) of the last Mobile No verification text
+_MOBILE_OTP_LOCK = threading.Lock()
+
+
 def _send_verification_sms_async(user_id, to_mobile, code, purpose, expiry_minutes):
     """Fire-and-forget wrapper mirroring _send_verification_email_async() -
     reuses the exact same _email_jobs store so the frontend's existing
@@ -7689,6 +7693,15 @@ class Handler(SimpleHTTPRequestHandler):
         if not mobile:
             raise ValueError("Please enter a Mobile No first.")
         _check_rate_limit(f"mobile-otp:{user_id}")
+
+        # The same request arriving again within a few seconds (a double click, a retried request) must not send a second text:
+        # the code of the first one stays valid and no new SMS goes out.
+        with _MOBILE_OTP_LOCK:
+            last = _MOBILE_OTP_LAST.get(user_id)
+            now_ts = time.time()
+            if last and last[0] == mobile and now_ts - last[1] < 10:
+                return 200, {"ok": True, "expiresInMinutes": _load_smtp_expiry_minutes()}
+            _MOBILE_OTP_LAST[user_id] = (mobile, now_ts)
 
         users = auth_store.load_users()
         user = auth_store.find_user_by_id(users, user_id)

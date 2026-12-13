@@ -6812,11 +6812,14 @@
 
             };
 
+            let _mobileOtpBusy = false;   // one request at a time: a double click must not send two texts
             window.startMobileVerify = async function() {
+                if (_mobileOtpBusy) return;
                 const input = document.getElementById('profileMobile');
                 const mobile = input ? input.value.trim() : '';
                 if (!mobile) { showWarning('Please enter a Mobile No first.'); return; }
                 if (!/^[0-9+\-\s()]{6,}$/.test(mobile)) { showWarning('Please enter a valid Mobile No.'); return; }
+                _mobileOtpBusy = true;
                 try {
                     const res = await authFetch('/api/profile/send-mobile-otp', {
                         method: 'POST',
@@ -6828,6 +6831,8 @@
                     _openMobileVerifyModal(mobile);
                 } catch (err) {
                     showWarning(err.message || 'Could not send verification code.');
+                } finally {
+                    _mobileOtpBusy = false;
                 }
             };
 
@@ -6887,6 +6892,8 @@
             };
 
             window.resendMobileOtp = async function(mobile) {
+                if (_mobileOtpBusy) return;
+                _mobileOtpBusy = true;
                 try {
                     const res = await authFetch('/api/profile/send-mobile-otp', {
                         method: 'POST',
@@ -6899,6 +6906,8 @@
                     if (errBox) { errBox.style.display = 'none'; }
                 } catch (err) {
                     showWarning(err.message || 'Could not resend code.');
+                } finally {
+                    _mobileOtpBusy = false;
                 }
             };
 

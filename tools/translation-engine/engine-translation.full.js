@@ -4056,7 +4056,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
         for (let i = 1; i < items.length; i++) gs.push(items[i].x - (items[i - 1].x + items[i - 1].width));
         // the space after a bullet or a list number is wider than the word spaces: it is not part of the test
         const lineHasRtl = items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); });
-        if (!lineHasRtl && /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(items[0].str || '').trim())) gs.shift();
+        const mkLen = lineHasRtl ? 0 : leadingMarkerLen(items, bl.maxFontSize);
+        if (mkLen > 0 && mkLen <= gs.length) gs.splice(mkLen - 1, 1);
         if (gs.length < 2) gs.push(0, 0);
         // gaps inside a word (a hyphen split off, touching pieces) are not word gaps
         const wg = gs.filter(function (g) { return g > 0.25 * (bl.maxFontSize || 10); });
@@ -4131,8 +4132,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
 
     (function markParagraphLines() {
       const hasRtlItems = function (bl) { return bl.items.some(function (it) { return /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(String(it.str || '')); }); };
-      const isMarker = function (it) { return /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(it.str || '').trim()); };
       // the text of a line starts after its bullet / list number
+      const isMarker = function (it) { return /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])$/.test(String(it.str || '').trim()); };
       const textItems = function (bl) { return (bl.items.length > 1 && isMarker(bl.items[0])) ? bl.items.slice(1) : bl.items; };
       const lineL = function (bl) { return Math.min.apply(null, textItems(bl).map(function (it) { return it.x; })); };
       const lineR = function (bl) { return Math.max.apply(null, bl.items.map(function (it) { return it.x + it.width; })); };
@@ -5193,16 +5194,26 @@ Return ONLY this JSON shape, nothing else, no commentary:
           });
           if (clusters.length < 2) { out.push(region); return; }
           const rb = region.region_box;
+          // one block of the whole page can be wider than its rows (a header line that sticks out to the left makes the block start there):
+          // every row takes the left edge the rows of the block share (the most common start), or its own start when that is further left
+          const clusterLeft = function (c) { return Math.min.apply(null, c.boxes.map(function (b) { return b.naturalLeft != null ? b.naturalLeft : b.left; })); };
+          const sharedLeft = clusters.length >= 3 ? (function () {
+            const cnt = {}; clusters.forEach(function (c) { const k = Math.round(clusterLeft(c) / 6); (cnt[k] = cnt[k] || []).push(clusterLeft(c)); });
+            let best = null, bn = 0; Object.keys(cnt).forEach(function (k) { if (cnt[k].length > bn) { bn = cnt[k].length; best = cnt[k].reduce(function (x, y) { return x + y; }, 0) / cnt[k].length; } });
+            return (bn >= 3 && best - rb.left > Math.max(6, 0.02 * rb.w)) ? best : null;   // only when the block really starts further left than its rows do
+          })() : null;
           clusters.forEach(function (c, ci) {
+            const rbLeft = (sharedLeft != null && !c.boxes.some(function (b) { return b.direction === 'rtl'; })) ? Math.max(rb.left, Math.min(sharedLeft, clusterLeft(c))) : rb.left;
+            if (rbLeft > rb.left) c.boxes.forEach(function (b) { if (Math.abs(b.left - rb.left) < 0.01) b.left = rbLeft; });   // the row's boxes start at the row's own left edge
             // a little air above and below the row (at most half the gap to the next row), so the
             // blue boxes stay clear of the region border
             const padTop = ci === 0 ? 2 : Math.max(0, Math.min(2, (c.top - clusters[ci - 1].bottom) / 2));
             const padBottom = ci === clusters.length - 1 ? 2 : Math.max(0, Math.min(2, (clusters[ci + 1].top - c.bottom) / 2));
             const top = c.top - padTop, h = Math.max(1, c.bottom + padBottom - top);
             out.push({
-              region_id: makePositionId('P' + pageNum + '_REG', rb.left, top, rb.w, h),
+              region_id: makePositionId('P' + pageNum + '_REG', rbLeft, top, rb.w - (rbLeft - rb.left), h),
               region_type: 'green',
-              region_box: { left: rb.left, top: top, w: rb.w, h: h },
+              region_box: { left: rbLeft, top: top, w: rb.w - (rbLeft - rb.left), h: h },
               blue_boxes: c.boxes
             });
           });
@@ -6406,7 +6417,19 @@ The translated document must preserve the legal/practical meaning, effect, struc
       .replace(/(\d)[,٬٫](?=\d)/g, '$1');
     return (plain.match(/\d+(?:\.\d+)?/g) || []).sort().join('|');
   }
-  function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || []).sort().join(''); }
+  // A bullet or list number at the start of a line (touching pieces of it, like "3.2." + "3", are read as one number).
+// Returns how many leading items make up that marker, 0 when the line does not start with one.
+const LIST_MARKER_RE = /^(?:[\u2022\u25CF\u25AA\u00B7*\-\u2013]|\(?\d{1,3}[.)]|\d{1,3}(?:\.\d{1,3})+\.?|\(?[a-zA-Z][.)])$/;
+function leadingMarkerLen(items, fs) {
+  let best = 0, str = '';
+  for (let k = 0; k < items.length; k++) {
+    if (k > 0 && items[k].x - (items[k - 1].x + items[k - 1].width) > 0.25 * (fs || 10)) break;
+    str += String(items[k].str || '').trim();
+    if (LIST_MARKER_RE.test(str)) best = k + 1;
+  }
+  return best;
+}
+function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || []).sort().join(''); }
 
   // Numbers that must survive a translation: amounts, years, ids, references - 3 or more digits, or a decimal. Separators are read
   // the same way in every language (a group of exactly 3 digits after a space / comma / dot / apostrophe is a thousands group, a comma
@@ -8337,8 +8360,18 @@ The translated document must preserve the legal/practical meaning, effect, struc
     for (let px = x0; px <= x1; px++) { add(px, y0); add(px, y0 + 1); add(px, y1); add(px, y1 - 1); }
     for (let py = y0; py <= y1; py++) { add(x0, py); add(x0 + 1, py); add(x1, py); add(x1 - 1, py); }
     if (counts.size === 0) return PDFLib.rgb(1, 1, 1);
+    // Neighbouring shades of one background (the grey of a scanned bar, noise, a soft gradient) count as one colour: otherwise a flat
+    // colour that fills a few exact bins (the white page just outside the bar) can out-count a background spread over many bins.
+    const ents = [];
+    counts.forEach(function (e, k) { const p = k.split(',').map(Number); ents.push({ k: p, e: e }); });
     let best = null;
-    counts.forEach(function (e) { if (!best || e.n > best.n) best = e; });
+    ents.forEach(function (a) {
+      let n = 0, r = 0, g = 0, b = 0;
+      ents.forEach(function (o) {
+        if (Math.abs(a.k[0] - o.k[0]) <= 2 && Math.abs(a.k[1] - o.k[1]) <= 2 && Math.abs(a.k[2] - o.k[2]) <= 2) { n += o.e.n; r += o.e.r; g += o.e.g; b += o.e.b; }
+      });
+      if (!best || n > best.n) best = { n: n, r: r, g: g, b: b };
+    });
     // A box that sits tight in its cell has the cell's dark border lines on two sides of the sampled ring: if the commonest colour is dark
     // but a light colour is nearly as common (the real cell background on the other two sides), the light one is the background.
     const lumOf = function (e) { return (0.299 * e.r + 0.587 * e.g + 0.114 * e.b) / e.n; };
@@ -8507,7 +8540,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         if (p.align === 'both' && stretch) {
           const spaces = lineChars.filter(function (rc) { return rc.ch === ' '; }).length;
           const extra = (p.w - ind - firstOff) - width;
-          if (spaces > 0 && extra > 0 && (!runWise || extra / spaces <= fs) && (!lastLine || extra / spaces <= 2.5 * fs)) gap = extra / spaces;
+          if (spaces > 0 && extra > 0 && (!runWise || extra / spaces <= fs) && (!lastLine || extra / spaces <= 1.5 * fs)) gap = extra / spaces;
           else if (isRtl) x0 = p.x + p.w - width;
         } else if (p.align === 'both' && isRtl) {
           x0 = p.x + p.w - width;   // last line of a justified right-to-left paragraph stands at the right edge
@@ -8698,7 +8731,25 @@ The translated document must preserve the legal/practical meaning, effect, struc
       }
 
       const coverRects = [];
+      // a paragraph made of several lines is covered line by line: the area beside its first line (a list number, a tick box, an indent)
+      // is not text of the paragraph and stays as it is
+      const lineCovers = [];
       coverBoxes.forEach(function (c) {
+        const b0 = c.b;
+        if (b0._lines && b0._lines.length > 1 && !c.annotation && !(c.region && c.region.rot)) {
+          const ls = b0._lines.slice().sort(function (x, y) { return x.yTop - y.yTop; });
+          ls.forEach(function (l, li) {
+            // the space between two lines of the paragraph is covered too (accents and descenders reach into it): each line takes half of it
+            const top = li === 0 ? l.yTop : Math.min(l.yTop, (ls[li - 1].yTop + ls[li - 1].height + l.yTop) / 2);
+            const bottom = li === ls.length - 1 ? l.yTop + l.height : Math.max(l.yTop + l.height, (l.yTop + l.height + ls[li + 1].yTop) / 2);
+            // only the space in front of the first line (a list number, a tick box, an indent) is left alone; the rest of the paragraph's block is covered
+            const pl = b0.naturalLeft != null ? b0.naturalLeft : b0.left, pr = b0.naturalRight != null ? b0.naturalRight : b0.right;
+            const firstL = l.naturalLeft != null ? l.naturalLeft : l.left;
+            lineCovers.push({ b: Object.assign({}, b0, { yTop: top, height: bottom - top, naturalLeft: li === 0 && firstL != null ? Math.max(pl, firstL) : pl, naturalRight: pr }), annotation: c.annotation, region: c.region });
+          });
+        } else lineCovers.push(c);
+      });
+      lineCovers.forEach(function (c) {
         const b = c.b;
         // cover only the ORIGINAL text's own extent (naturalLeft/Right), not the widened box
         const nl = (b.naturalLeft != null && b.naturalRight != null && b.naturalRight > b.naturalLeft) ? b.naturalLeft : b.left;
@@ -8710,7 +8761,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         if (b.pic && !c.annotation) {
           const want = 0.2 * (b.fontSize || 10);
           let gl = Infinity, gr = Infinity;
-          coverBoxes.forEach(function (o) {
+          lineCovers.forEach(function (o) {
             const q = o.b; if (q === b) return;
             const ov = Math.min(b.yTop + b.height, q.yTop + q.height) - Math.max(b.yTop, q.yTop);
             if (ov < 0.5 * Math.min(b.height, q.height)) return;
@@ -8723,7 +8774,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         // the extra above/below grows only into free space: never into the line box above/below (a banner next to a big title)
         let padT = picPad, padB = picPad;
         if (picPad > 0) {
-          coverBoxes.forEach(function (o) {
+          lineCovers.forEach(function (o) {
             const q = o.b; if (q === b) return;
             const hov = Math.min(nr, q.naturalRight != null ? q.naturalRight : q.right) - Math.max(nl, q.naturalLeft != null ? q.naturalLeft : q.left);
             if (hov <= 0.3 * Math.min(nr - nl, (q.naturalRight != null ? q.naturalRight : q.right) - (q.naturalLeft != null ? q.naturalLeft : q.left))) return;
@@ -8733,7 +8784,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
           });
         }
         let topCut = 0;   // overlapping line boxes of a picture: the lower cover starts where the upper text box ends
-        if (b.pic) coverBoxes.forEach(function (o) {
+        if (b.pic) lineCovers.forEach(function (o) {
           const q = o.b; if (q === b || !q.pic || !(q.yTop < b.yTop)) return;
           const qb = q.yTop + q.height;
           const hov = Math.min(nr, q.naturalRight != null ? q.naturalRight : q.right) - Math.max(nl, q.naturalLeft != null ? q.naturalLeft : q.left);
