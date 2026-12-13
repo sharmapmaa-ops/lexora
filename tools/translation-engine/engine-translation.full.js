@@ -62,11 +62,15 @@
     const isNone = !!(payload.reasoning && payload.reasoning.effort === 'none');
     if (isNone && _reasoningRequired.has(modelKey)) payload.reasoning = { effort: 'low' };
     let resp = await send(payload);
-    if (!resp.ok && isNone && !_reasoningRequired.has(modelKey)) {
+    // The retry is decided by THIS call's own answer (it was sent with "none"), not by the shared set: calls that run at the
+    // same time get their 400 in any order, and one whose 400 arrives after another call set the flag must still retry.
+    if (!resp.ok && payload.reasoning && payload.reasoning.effort === 'none') {
       let txt = ''; try { txt = await resp.clone().text(); } catch (e) {}
       if (/reasoning is mandatory/i.test(txt)) {
-        _reasoningRequired.add(modelKey);
-        log('This model does not allow reasoning "none" - using reasoning effort "low" for it.');
+        if (!_reasoningRequired.has(modelKey)) {
+          _reasoningRequired.add(modelKey);
+          log('This model does not allow reasoning "none" - using reasoning effort "low" for it.');
+        }
         payload.reasoning = { effort: 'low' };
         resp = await send(payload);
       }
@@ -1252,7 +1256,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
     return prefix + '_' + Math.round(left) + 'x' + Math.round(top) + '_' + Math.round(w) + 'x' + Math.round(h);
   }
 
+  let lastThinRules = [];
   function extractFillRectsSimple(ops, pageH, scale) {
+    lastThinRules = [];
     const OPS = pdfjsLib.OPS;
     function toHex(r, g, b) {
       if (r <= 1 && g <= 1 && b <= 1) { r *= 255; g *= 255; b *= 255; }
@@ -1321,6 +1327,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const ys = corners.map(function(p) { return p[1]; });
           const w = Math.max.apply(null, xs) - Math.min.apply(null, xs);
           const h = Math.max.apply(null, ys) - Math.min.apply(null, ys);
+          if ((w > 0.5 && h > 0.5) === false && Math.max(w, h) > 3 && Math.min(w, h) > 0.15) lastThinRules.push({ x: Math.min.apply(null, xs) * scale, yTop: (pageH - Math.max.apply(null, ys)) * scale, w: w * scale, h: h * scale, color: fillColor });
           if (w > 0.5 && h > 0.5) {
             rects.push({
               x: Math.min.apply(null, xs) * scale,
@@ -1401,6 +1408,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
   }
 
   function sampleTextColorFromPixels(imgData, width, height, cx, cy, halfW, halfH) {
+    // colours are counted in coarse bins (a picture's background is a texture: no two pixels have exactly the same value);
+    // the colour of a bin is the average of its pixels
     function colorCounts(x0, y0, x1, y1) {
       const counts = new Map();
       x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0));
@@ -1408,41 +1417,45 @@ Return ONLY this JSON shape, nothing else, no commentary:
       for (let y = y0; y <= y1; y++) {
         for (let x = x0; x <= x1; x++) {
           const idx = (y * width + x) * 4;
-          const key = imgData[idx] + ',' + imgData[idx + 1] + ',' + imgData[idx + 2];
-          counts.set(key, (counts.get(key) || 0) + 1);
+          const key = (imgData[idx] >> 4) + ',' + (imgData[idx + 1] >> 4) + ',' + (imgData[idx + 2] >> 4);
+          const e = counts.get(key);
+          if (e) { e.n++; e.r += imgData[idx]; e.g += imgData[idx + 1]; e.b += imgData[idx + 2]; }
+          else counts.set(key, { n: 1, r: imgData[idx], g: imgData[idx + 1], b: imgData[idx + 2] });
         }
       }
       return counts;
     }
     const inner = colorCounts(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
     const outer = colorCounts(cx - halfW * 2.5, cy - halfH * 2.5, cx + halfW * 2.5, cy + halfH * 2.5);
+    // the background is read OUTSIDE the text's own box: big letters fill most of their box, so their ink would otherwise count as the background
+    const own = colorCounts(cx - halfW * 1.15, cy - halfH * 1.15, cx + halfW * 1.15, cy + halfH * 1.15);
+    own.forEach(function (c, k) { const o = outer.get(k); if (o) { o.n -= c.n; o.r -= c.r; o.g -= c.g; o.b -= c.b; if (o.n <= 0) outer.delete(k); } });
     let bgKey = null, bgCount = -1;
-    outer.forEach(function (c, k) { if (c > bgCount) { bgCount = c; bgKey = k; } });
-    const bgParts = (bgKey || '255,255,255').split(',').map(Number);
-    function distFromBg(k) {
-      const p = k.split(',').map(Number);
-      return Math.sqrt(Math.pow(p[0] - bgParts[0], 2) + Math.pow(p[1] - bgParts[1], 2) + Math.pow(p[2] - bgParts[2], 2));
+    outer.forEach(function (c, k) { if (c.n > bgCount) { bgCount = c.n; bgKey = k; } });
+    if (bgKey === null) own.forEach(function (c, k) { if (c.n > bgCount) { bgCount = c.n; bgKey = k; } });
+    const bgParts = bgKey ? bgKey.split(',').map(function (v) { return Number(v) * 16 + 8; }) : [255, 255, 255];
+    function distFromBg(e) {
+      return Math.sqrt(Math.pow(e.r / e.n - bgParts[0], 2) + Math.pow(e.g / e.n - bgParts[1], 2) + Math.pow(e.b / e.n - bgParts[2], 2));
     }
     // Prefer the color farthest from the background (genuine ink), requiring
     // at least 2 pixels to ignore single-pixel noise; fall back to any
     // non-background occurrence if nothing meets that bar.
     let best = null, bestDist = -1;
-    inner.forEach(function (c, k) {
-      if (k === bgKey || c < 2) return;
-      const d = distFromBg(k);
-      if (d > bestDist) { bestDist = d; best = k; }
+    inner.forEach(function (e, k) {
+      if (k === bgKey || e.n < 2) return;
+      const d = distFromBg(e);
+      if (d > bestDist) { bestDist = d; best = e; }
     });
     if (!best) {
-      inner.forEach(function (c, k) {
+      inner.forEach(function (e, k) {
         if (k === bgKey) return;
-        const d = distFromBg(k);
-        if (d > bestDist) { bestDist = d; best = k; }
+        const d = distFromBg(e);
+        if (d > bestDist) { bestDist = d; best = e; }
       });
     }
-    if (!best) best = bgKey;
+    if (!best) best = inner.get(bgKey) || (function () { let b0 = null; inner.forEach(function (e) { if (!b0 || e.n > b0.n) b0 = e; }); return b0; })();
     if (!best) return '000000';
-    const parts = best.split(',').map(Number);
-    return pixelToHex(parts[0], parts[1], parts[2]);
+    return pixelToHex(Math.round(best.r / best.n), Math.round(best.g / best.n), Math.round(best.b / best.n));
   }
 
   function classifyFontBoldItalic(fontObj) {
@@ -2465,7 +2478,22 @@ Return ONLY this JSON shape, nothing else, no commentary:
         };
         const shapeStarts = linesInOrder.slice(1).map(startOf);
         const startSpread = shapeStarts.length ? (Math.max.apply(null, shapeStarts) - Math.min.apply(null, shapeStarts)) : 0;
-        const isShaped = alignment !== 'center' && shapeStarts.length >= 2 && startSpread > Math.max(3, (right - left) * 0.02);
+        // A line that runs beside a filled box (a sidebar) on its right ends at that box's left edge: the lines above/below it
+        // reach the full width, so the paragraph is shaped around the sidebar.
+        const rightLimitOf = function (b) {
+          let lim = b.right;
+          if (sourceDirection === 'rtl') return lim;
+          const bl = (b.naturalLeft != null ? b.naturalLeft : b.left);
+          (pageRegions || []).forEach(function (r2) {
+            if (r2 === region || r2.region_type !== 'red' || !r2.region_box) return;
+            const q = r2.region_box;
+            if (Math.min(q.top + q.h, b.yTop + b.height) - Math.max(q.top, b.yTop) < 0.5 * b.height) return;
+            if (q.left > bl + 30 && q.left - 4 < lim) lim = q.left - 4;
+          });
+          return lim;
+        };
+        const limSpread = linesInOrder.length >= 3 ? (Math.max.apply(null, linesInOrder.map(rightLimitOf)) - Math.min.apply(null, linesInOrder.map(rightLimitOf))) : 0;
+        const isShaped = alignment !== 'center' && ((shapeStarts.length >= 2 && startSpread > Math.max(3, (right - left) * 0.02)) || limSpread > Math.max(10, (right - left) * 0.08));
 
         // A text that is one single unbreakable token (an e-mail address, a number) cannot flow line by line around anything:
         // it goes to the single-box path below, which keeps it whole on one line.
@@ -2481,7 +2509,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
             const nl = (b.naturalLeft != null ? b.naturalLeft : b.left);
             const nr = (b.naturalRight != null ? b.naturalRight : b.right);
             const x0 = sourceDirection === 'rtl' ? b.left : nl;
-            const x1 = sourceDirection === 'rtl' ? nr : b.right;
+            const x1 = sourceDirection === 'rtl' ? nr : rightLimitOf(b);
             return { xPt: x0 * pd.sx, wPt: Math.max(1, x1 - x0) * pd.sx, hPt: b.height * pd.sy };
           });
           const styledSpans = buildStyledSpansFromMarkup(text, fmt);
@@ -2527,6 +2555,17 @@ Return ONLY this JSON shape, nothing else, no commentary:
           boxLeft = Math.min(indentInfo.firstLeft, indentInfo.contLeft);
           indentLeftPt = (indentInfo.contLeft - boxLeft) * pd.sx;
           firstLineOffsetPt = (indentInfo.firstLeft - indentInfo.contLeft) * pd.sx;
+        } else if (alignment === 'justify' && sourceDirection !== 'rtl' && boxes.length >= 2) {
+          // an indented justified paragraph (a sub-bullet): it keeps its own left edge, not the region's
+          const srtB = boxes.slice().sort(function (a, b) { return a.yTop - b.yTop; });
+          const nlB = function (b) { return b.naturalLeft != null ? b.naturalLeft : b.left; };
+          const restL = Math.min.apply(null, srtB.slice(1).map(nlB)), firstL = nlB(srtB[0]);
+          boxLeft = Math.max(left, Math.min(firstL, restL));
+          // a bullet / first-line indent: the first line starts at its own place, the others at theirs (as in a paragraph of three or more lines)
+          if (Math.abs(firstL - restL) > Math.max(3, (right - left) * 0.01)) {
+            indentLeftPt = (Math.max(left, restL) - boxLeft) * pd.sx;
+            firstLineOffsetPt = (Math.max(left, firstL) - Math.max(left, restL)) * pd.sx;
+          }
         } else if (alignment === 'left' || alignment === 'right') {
           const naturalLeft = Math.min.apply(null, boxes.map(function (b) { return (b.naturalLeft != null ? b.naturalLeft : b.left); }));
           const naturalRight = Math.max.apply(null, boxes.map(function (b) { return (b.naturalRight != null ? b.naturalRight : b.right); }));
@@ -2556,6 +2595,24 @@ Return ONLY this JSON shape, nothing else, no commentary:
           }
           boxRight = right;
         }
+        // A vertical rule (page border, column line) right beside the box edge: the text keeps 3 units of air from it
+        // instead of running into it (justified translated lines reach the box edge exactly).
+        const natL = Math.min.apply(null, boxes.map(function (b) { return b.naturalLeft != null ? b.naturalLeft : b.left; })), natR = Math.max.apply(null, boxes.map(function (b) { return b.naturalRight != null ? b.naturalRight : b.right; }));
+        (pd.rects || []).concat(pd.strokedRules || []).forEach(function (q) {
+          if (!(q.w < 5 && q.h > 20)) return;
+          const rx = q.x + q.w / 2;
+          if (Math.min(q.yTop + q.h, bottom) - Math.max(q.yTop, top) < 0.6 * (bottom - top)) return;
+          // a rule at or beyond the right end of the original text (it may lie inside a wider box): the text stops short of it
+          if (rx >= natR - 3 && rx <= boxRight + 4 && rx - 3 > boxLeft + 10) boxRight = rx - 3;
+          else if (rx <= natL + 3 && rx >= boxLeft - 4 && boxRight > rx + 13) boxLeft = rx + 3;
+        });
+        // the left edge of a neighbouring filled box (sidebar) is such a rule too: the text beside it keeps 4 units from it
+        (pageRegions || []).forEach(function (r2) {
+          if (r2 === region || r2.region_type !== 'red' || !r2.region_box) return;
+          const q = r2.region_box;
+          if (Math.min(q.top + q.h, bottom) - Math.max(q.top, top) < 0.5 * (bottom - top)) return;
+          if (q.left > natL + 30 && q.left <= boxRight + 4 && q.left >= natR - 14 && q.left - 4 > boxLeft + 10 && q.left - 4 < boxRight) boxRight = q.left - 4;
+        });
         let xPt = boxLeft * pd.sx, wPt = (boxRight - boxLeft) * pd.sx;
         const yTopPt = top * pd.sy;
         let hPt = (bottom - top) * pd.sy;
@@ -2667,6 +2724,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
           spans: styledSpans, fontSize: fittedFontSizePt,
           direction: direction, align: docxAlignmentToJc(alignment),
           indentLeftPt: indentLeftPt, firstLineOffsetPt: firstLineOffsetPt, noWrap: singleToken,
+          // the last source line stops well short of the paragraph's width: the source did not stretch it, so the last line is not stretched either
+          _lastShort: (function () { const ll = linesInOrder[linesInOrder.length - 1]; if (!ll || linesInOrder.length < 2) return false; return ((ll.naturalRight != null ? ll.naturalRight : ll.right) - (ll.naturalLeft != null ? ll.naturalLeft : ll.left)) < 0.75 * (right - left); })(),
           _rawFont: tokenFontPt, _para: region.region_type === 'green' || (picMedian > 0 && boxes.every(function (b) { return b.pic; })), _cell: region.region_type === 'red' && boxes.length === 1, _pic: boxes.every(function (b) { return b.pic; }), _rot: region.rot
         });
       });
@@ -3082,6 +3141,16 @@ Return ONLY this JSON shape, nothing else, no commentary:
         if (lm <= tol) leftHug++;
       });
       if (allCentered) return 'center';
+      // left-to-right lines that all start at the same left edge (an indented / hanging-indent paragraph): left-aligned, not right-hugging
+      if (direction !== 'rtl' && groupBlueBoxes.every(function (b) { return Math.abs(((b.naturalLeft != null) ? b.naturalLeft : b.left) - ((groupBlueBoxes[0].naturalLeft != null) ? groupBlueBoxes[0].naturalLeft : groupBlueBoxes[0].left)) <= 3; })) return 'left';
+      // left-to-right paragraph whose full-width lines all end at the right margin (starts differ only by an indent / a sub-bullet): justified text, not right-aligned
+      if (direction !== 'rtl' && rightHug >= 1) {
+        const srt = groupBlueBoxes.slice().sort(function (a, b) { return a.yTop - b.yTop; }), inner = srt.slice(0, -1);
+        if (inner.length && inner.every(function (b) {
+          const nl = (b.naturalLeft != null) ? b.naturalLeft : b.left, nr = (b.naturalRight != null) ? b.naturalRight : b.right;
+          return (nr - nl) >= 0.6 * boxWidth && (areaRight - nr) <= tol;
+        })) return 'justify';
+      }
       if (rightHug > leftHug) return 'right';
       if (leftHug > rightHug) return 'left';
       return direction === 'rtl' ? 'right' : 'left';
@@ -4588,6 +4657,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
 
       let pagePicture = false;   // the page is only a picture with a text layer from OCR
       let rectsRaw = extractFillRectsSimple(ops, pageH / scale, scale).filter(function(r) { return !isNearWhite(r.color); });
+      const thinRules = lastThinRules.filter(function (r) { return !isNearWhite(r.color); });
       // ===== PATCH (standalone, not in project): rectangles from the picture of an image-only page =====
       if (rectsRaw.length === 0 && pageImgData && pageIsImageOnly(ops, viewport.width / scale, pageH / scale)) {
         pagePicture = true;
@@ -5009,7 +5079,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
 
       let strokedRules = [];
       try { strokedRules = extractStrokedVerticalLines(ops, pageH / scale, scale); } catch (ruleErr) { strokedRules = []; }
-      pageData.set(pageNum, { targetPage, sx, sy, ph, rects, textItems, pageRegions, strokedRules });
+      pageData.set(pageNum, { targetPage, sx, sy, ph, rects, textItems, pageRegions, strokedRules, thinRules });
       emitProgress('scan', pageNum, pdf.numPages);
     }
 
@@ -8372,7 +8442,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         const endsSentence = /[.!?;:\u2026\u3002\u061F]["'\u201D\u2019)\]]*\s*$/.test(lineChars.map(function (rc) { return rc.ch; }).join(''));
         const hardEnd = lineChars.hardEnd === true;
         const lastLine = li === lines.length - 1;
-        const stretch = lastLine ? (lines.length >= 2 && !endsSentence) : (!hardEnd && !(nextOpensItem && endsSentence));
+        const stretch = lastLine ? (lines.length >= 2 && !endsSentence && !p._lastShort) : (!hardEnd && !(nextOpensItem && endsSentence));
         if (p.align === 'both' && stretch) {
           const spaces = lineChars.filter(function (rc) { return rc.ch === ' '; }).length;
           const extra = (p.w - ind - firstOff) - width;
@@ -8566,6 +8636,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
         }
       }
 
+      const coverRects = [];
       coverBoxes.forEach(function (c) {
         const b = c.b;
         // cover only the ORIGINAL text's own extent (naturalLeft/Right), not the widened box
@@ -8588,16 +8659,49 @@ The translated document must preserve the legal/practical meaning, effect, struc
           });
           padL = Math.max(0, Math.min(want, gl / 2)); padR = Math.max(0, Math.min(want, gr / 2));
         }
-        const x = (nl - padL) * pd.sx - 1, w = (nr - nl + padL + padR) * pd.sx + 2, yTop = b.yTop * pd.sy - picPad, h = b.height * pd.sy + 2 * picPad;
+        // the extra above/below grows only into free space: never into the line box above/below (a banner next to a big title)
+        let padT = picPad, padB = picPad;
+        if (picPad > 0) {
+          coverBoxes.forEach(function (o) {
+            const q = o.b; if (q === b) return;
+            const hov = Math.min(nr, q.naturalRight != null ? q.naturalRight : q.right) - Math.max(nl, q.naturalLeft != null ? q.naturalLeft : q.left);
+            if (hov <= 0.3 * Math.min(nr - nl, (q.naturalRight != null ? q.naturalRight : q.right) - (q.naturalLeft != null ? q.naturalLeft : q.left))) return;
+            const above = (b.yTop - (q.yTop + q.height)) * pd.sy, below = (q.yTop - (b.yTop + b.height)) * pd.sy;
+            if (above > -0.5 * q.height * pd.sy && above < 0.3 * (b.fontSize || 10) * pd.sy + 100) padT = Math.min(padT, Math.max(0, above) / 2);
+            if (below > -0.5 * q.height * pd.sy && below < 0.3 * (b.fontSize || 10) * pd.sy + 100) padB = Math.min(padB, Math.max(0, below) / 2);
+          });
+        }
+        let topCut = 0;   // overlapping line boxes of a picture: the lower cover starts where the upper text box ends
+        if (b.pic) coverBoxes.forEach(function (o) {
+          const q = o.b; if (q === b || !q.pic || !(q.yTop < b.yTop)) return;
+          const qb = q.yTop + q.height;
+          const hov = Math.min(nr, q.naturalRight != null ? q.naturalRight : q.right) - Math.max(nl, q.naturalLeft != null ? q.naturalLeft : q.left);
+          if (qb > b.yTop && qb < b.yTop + 0.5 * b.height && hov > 0.3 * Math.min(nr - nl, (q.naturalRight != null ? q.naturalRight : q.right) - (q.naturalLeft != null ? q.naturalLeft : q.left))) topCut = Math.max(topCut, (qb - b.yTop) * pd.sy);
+        });
+        const x = (nl - padL) * pd.sx - 1, w = (nr - nl + padL + padR) * pd.sx + 2, yTop = b.yTop * pd.sy - padT + topCut, h = b.height * pd.sy + padT + padB - topCut;
         const rot = c.region && c.region.rot;
         // rotated text: the background is read around the real (turned) text; the cover is drawn turned back into place
         const color = rot ? sampleBackground(img, SAMPLE_SCALE, rot.realBox.x * pd.sx, rot.realBox.yTop * pd.sy, rot.realBox.w * pd.sx, rot.realBox.h * pd.sy)
-          : sampleBackground(img, SAMPLE_SCALE, x, yTop, w, h);
+          : sampleBackground(img, SAMPLE_SCALE, x, yTop - topCut, w, h + topCut);   // the colour is read around the whole line box, also where the cover itself starts lower
         if (rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, rot.matrix));
         // turned text: a little extra on every side, because marks above/below the letters (Arabic hamza, dots) stand out of the line box
         const pad = rot ? 0.3 * (b.fontSize || 10) * pd.sy : 0;
         page.drawRectangle({ x: x - pad, y: pd.ph - (yTop + h) - 0.5 - pad, width: w + 2 * pad, height: h + 1 + 2 * pad, color: color, borderWidth: 0 });
+        if (!rot) coverRects.push({ x: x, y: yTop, w: w, h: h });
         if (rot) page.pushOperators(P.popGraphicsState());
+      });
+      // A thin table rule that runs on past a cover (a cell border / row separator the cover wiped in passing) is drawn again;
+      // a thin rule that is only as long as the covered text (an underline of the original) stays covered.
+      (pd.rects || []).concat(pd.thinRules || []).forEach(function (q) {
+        const th = Math.min(q.w, q.h), len = Math.max(q.w, q.h);
+        if (th > 1.6 || len < 6 || !q.color) return;
+        const qx = q.x * pd.sx, qy = q.yTop * pd.sy, qw = q.w * pd.sx, qh = q.h * pd.sy;
+        const hit = coverRects.some(function (c) {
+          const ox = Math.min(qx + qw, c.x + c.w) - Math.max(qx, c.x), oy = Math.min(qy + qh, c.y + c.h) - Math.max(qy, c.y);
+          if (ox <= 0 || oy <= 0) return false;
+          return q.w >= q.h ? (qw > ox + 3) : (qh > oy + 3);
+        });
+        if (hit) page.drawRectangle({ x: qx, y: pd.ph - (qy + qh), width: qw, height: qh, color: hexRgb(q.color), borderWidth: 0 });
       });
       placements.forEach(function (p) {
         if (p._rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, p._rot.matrix));
