@@ -7158,12 +7158,20 @@ class Handler(SimpleHTTPRequestHandler):
         if not docx_bytes.startswith(b"PK"):
             return 200, {"ok": False, "error": "This is not a valid Word (.docx) file."}
         try:
-            import io
             import aspose_test_pipeline as asp
             if not asp.is_configured():
                 return 200, {"ok": False, "error": "Word to PDF is not set up on the server (Aspose credentials are missing)."}
-            request = asp.ConvertDocumentRequest(document=io.BytesIO(docx_bytes), format="pdf")
-            pdf_bytes = asp._words_api().convert_document(request)
+            # the Aspose SDK reads the file's .name, so it needs a real file, not an in-memory stream
+            tmp_dir = tempfile.mkdtemp(prefix="word_to_pdf_")
+            try:
+                docx_path = os.path.join(tmp_dir, file_name)
+                with open(docx_path, "wb") as f:
+                    f.write(docx_bytes)
+                with open(docx_path, "rb") as f:
+                    request = asp.ConvertDocumentRequest(document=f, format="pdf")
+                    pdf_bytes = asp._words_api().convert_document(request)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
             if not pdf_bytes or not bytes(pdf_bytes).startswith(b"%PDF"):
                 return 200, {"ok": False, "error": "The conversion did not return a PDF."}
             return 200, {
