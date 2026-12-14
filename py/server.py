@@ -60,6 +60,21 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lease_engine  # noqa: E402  (needs the sys.path tweak above)
 import auth_store
 
+
+def _find_libreoffice():
+    """Path of the LibreOffice command used for Word -> PDF. Looks on PATH first (Linux / Docker: "libreoffice" or
+    "soffice"), then the usual install folders (Windows / macOS installs are often not on PATH). None if it is not installed."""
+    found = shutil.which("libreoffice") or shutil.which("soffice")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), "C:\\Program Files", "C:\\Program Files (x86)"):
+        if base:
+            cand = os.path.join(base, "LibreOffice", "program", "soffice.exe")
+            if os.path.isfile(cand):
+                return cand
+    mac = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+    return mac if os.path.isfile(mac) else None
+
 # Optional Postgres layer. DATABASE_URL na ho (ya psycopg install na ho) to
 # db.is_enabled() False rehta hai aur app pehle jaisa JSON par chalta hai.
 try:
@@ -6866,8 +6881,11 @@ class Handler(SimpleHTTPRequestHandler):
             with open(docx_path, "wb") as f:
                 f.write(base64.b64decode(docx_b64))
 
+            _lo = _find_libreoffice()
+            if not _lo:
+                return 200, {"ok": False, "error": "LibreOffice is not installed on the server, so a Word file cannot be converted to PDF."}
             result = subprocess.run(
-                ["libreoffice", "--headless", "--convert-to", "pdf", docx_path, "--outdir", tmp_dir],
+                [_lo, "--headless", "--convert-to", "pdf", docx_path, "--outdir", tmp_dir],
                 capture_output=True, timeout=120,
             )
             pdf_path = os.path.join(tmp_dir, "check.pdf")
@@ -7098,8 +7116,11 @@ class Handler(SimpleHTTPRequestHandler):
             with open(docx_path, "wb") as f:
                 f.write(_docx_bytes)
 
+            _lo = _find_libreoffice()
+            if not _lo:
+                return 200, {"ok": False, "error": "LibreOffice is not installed on the server, so a Word file cannot be converted to PDF."}
             result = subprocess.run(
-                ["libreoffice", "--headless", "--convert-to", "pdf", docx_path, "--outdir", tmp_dir],
+                [_lo, "--headless", "--convert-to", "pdf", docx_path, "--outdir", tmp_dir],
                 capture_output=True, timeout=120,
             )
             base_name = os.path.splitext(os.path.basename(docx_path))[0]

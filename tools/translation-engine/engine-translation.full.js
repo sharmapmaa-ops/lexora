@@ -3798,7 +3798,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
             if (its.slice(0, at).every(function (t) { return labelRe.test(String(t.str || '').trim()); })) continue;
             if (its.length < 4) continue;
             const gs = [];
-            for (let i = 1; i < its.length; i++) { const g = its[i].x - (its[i - 1].x + its[i - 1].width); if (g > 0.1 * fs) gs.push(g); }
+            // the space after a leading bullet / list number is wider than the word spaces and is not one of them
+            const lead = leadingMarkerLen(its, fs);
+            for (let i = lead >= 1 ? lead + 1 : 1; i < its.length; i++) { const g = its[i].x - (its[i - 1].x + its[i - 1].width); if (g > 0.1 * fs) gs.push(g); }
             if (gs.length < 3 || Math.max.apply(null, gs) / Math.min.apply(null, gs) > 3) continue;
             rv.push(run[k].yTop);
           }
