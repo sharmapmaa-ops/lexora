@@ -4265,6 +4265,7 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/admin/solution-lab/list": self._handle_admin_solution_lab_list,
             "/api/admin/solution-lab/apply": self._handle_admin_solution_lab_apply,
             "/api/translation/docx-to-pdf": self._handle_translation_docx_to_pdf,
+            "/api/tools/word-to-pdf": self._handle_tools_word_to_pdf,
             "/api/test/aspose-translate": self._handle_aspose_test_translate,
             "/api/ocr/process-router": self._handle_ocr_process_router,
             "/api/ocr/analyze-strategy": self._handle_ocr_analyze_strategy,
@@ -7140,6 +7141,38 @@ class Handler(SimpleHTTPRequestHandler):
             return 200, {"ok": False, "error": str(err)}
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _handle_tools_word_to_pdf(self, body):
+        """Free "Word to PDF" tool: converts an uploaded .docx to PDF with Aspose.Words Cloud (layout, tables, images and
+        fonts are kept). Needs ASPOSE_CLIENT_ID / ASPOSE_CLIENT_SECRET; nothing is installed on the server."""
+        docx_b64 = body.get("docxBase64")
+        file_name = _safe_filename(body.get("fileName"), "document.docx")
+        if not docx_b64 or not isinstance(docx_b64, str):
+            return 200, {"ok": False, "error": "No Word file was received."}
+        if len(docx_b64) * 3 // 4 > TRANSLATION_MAX_BYTES:
+            return 200, {"ok": False, "error": "The file is larger than 10 MB. Please upload a file of up to 10 MB."}
+        try:
+            docx_bytes = base64.b64decode(docx_b64)
+        except Exception:
+            return 200, {"ok": False, "error": "The Word file could not be read."}
+        if not docx_bytes.startswith(b"PK"):
+            return 200, {"ok": False, "error": "This is not a valid Word (.docx) file."}
+        try:
+            import io
+            import aspose_test_pipeline as asp
+            if not asp.is_configured():
+                return 200, {"ok": False, "error": "Word to PDF is not set up on the server (Aspose credentials are missing)."}
+            request = asp.ConvertDocumentRequest(document=io.BytesIO(docx_bytes), format="pdf")
+            pdf_bytes = asp._words_api().convert_document(request)
+            if not pdf_bytes or not bytes(pdf_bytes).startswith(b"%PDF"):
+                return 200, {"ok": False, "error": "The conversion did not return a PDF."}
+            return 200, {
+                "ok": True,
+                "pdfBase64": base64.b64encode(bytes(pdf_bytes)).decode(),
+                "pdfFileName": os.path.splitext(file_name)[0] + ".pdf",
+            }
+        except Exception as err:
+            return 200, {"ok": False, "error": "Word to PDF failed: " + str(err)[:300]}
 
     def _handle_aspose_test_translate(self, body):
         """ADMIN TEST ROUTE - see py/aspose_test_pipeline.py's module

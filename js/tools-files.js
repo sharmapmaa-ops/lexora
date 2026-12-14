@@ -958,7 +958,7 @@
     setupHtml: function () {
       return `
         <div style="padding:8px 10px;border:1px solid #7aa7cc;background:#eef5fb;border-radius:6px;font-size:0.8rem;color:#2c5777;">
-          The document is converted on the server, so the PDF looks like the Word file. Maximum file size: <b>10MB</b>.
+          The document is converted on the server (Aspose), so the PDF looks like the Word file. Maximum file size: <b>10MB</b>.
         </div>`;
     },
     process: async function (files, ctx, label) {
@@ -969,7 +969,7 @@
       for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
       ctx.log(`${label} > Converting Word document to PDF`, 'Info');
       const fetcher = window.authFetch || window.fetch;
-      const res = await fetcher('/api/translation/docx-to-pdf', {
+      const res = await fetcher('/api/tools/word-to-pdf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fileName: f.name, docxBase64: btoa(bin) })

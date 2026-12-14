@@ -1277,11 +1277,11 @@
                                             <path d="M60 68V52M52 58l8-8 8 8" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
                                         </svg>
                                         <div class="drop-text">Drag &amp; drop files here</div>
-                                        <div class="drop-sub">or click to browse (${isTranslation ? 'PDF or Word' : 'PDF only'})</div>
+                                        <div class="drop-sub">or click to browse (PDF only)</div>
 
                                     </div>
-                                    <div class="drop-meta">Maximum file size: <b>${isTranslation ? '10MB' : '50MB'}</b> &nbsp;\u2022&nbsp; Supported: <b>${isTranslation ? 'PDF, DOCX' : 'PDF'}</b></div>
-                                    <input type="file" id="fileInput" multiple style="display:none;" accept="${isTranslation ? '.pdf,.docx' : '.pdf'}" onchange="handleFileUpload(event, '${serviceId}')" />
+                                    <div class="drop-meta">Maximum file size: <b>${isTranslation ? '10MB' : '50MB'}</b> &nbsp;\u2022&nbsp; Supported: <b>PDF</b></div>
+                                    <input type="file" id="fileInput" multiple style="display:none;" accept=".pdf" onchange="handleFileUpload(event, '${serviceId}')" />
                                 </div>
                             </div>
 
@@ -3872,14 +3872,11 @@
                 // step). The accept="" on the <input> is just a browser
                 // hint (and is bypassed entirely by drag & drop), so this
                 // is the real enforcement point both paths funnel through.
-                const isAllowed = isTranslation
-                    ? (f) => /\.(pdf|docx)$/i.test(f.name)
-                    : (f) => /\.pdf$/i.test(f.name);
+                const isAllowed = (f) => /\.pdf$/i.test(f.name);
                 const nonAllowed = Array.from(files).filter(f => !isAllowed(f));
                 if (nonAllowed.length > 0) {
-                    const allowedLabel = isTranslation ? 'PDF or DOCX files are' : 'PDF files are';
-                    showWarning(`Only ${allowedLabel} supported. ` +
-                        (nonAllowed.length === files.length ? `Please select ${isTranslation ? 'PDF/DOCX' : 'PDF'} file(s) only.` :
+                    showWarning(`Only PDF files are supported. ` +
+                        (nonAllowed.length === files.length ? `Please select PDF file(s) only.` :
                         `Skipped unsupported file(s): ${nonAllowed.map(f => f.name).join(', ')}`));
                 }
                 let pdfFiles = Array.from(files).filter(isAllowed);
