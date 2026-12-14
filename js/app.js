@@ -6856,7 +6856,9 @@
                     </div>
                 `;
                 document.body.insertAdjacentHTML('beforeend', html);
-                wireOtpBoxes();
+                // only the boxes of THIS dialog: other code boxes can exist elsewhere in the page (the sign-in code row), and reading or
+                // wiring all of them mixed their digits into this code
+                wireOtpBoxes(document.getElementById('mobileOtpRow'));
             }
 
             window.closeMobileVerifyModal = function() {
@@ -6865,7 +6867,7 @@
             };
 
             window.confirmMobileOtp = async function(mobile) {
-                const code = getOtpValue();
+                const code = getOtpValue(document.getElementById('mobileOtpRow'));
                 const errBox = document.getElementById('mobileVerifyError');
                 if (code.length !== 6) {
                     if (errBox) { errBox.textContent = 'Please enter the full 6-digit code.'; errBox.style.display = 'block'; }
@@ -14009,8 +14011,8 @@
                 }
             }
 
-            function wireOtpBoxes() {
-                const boxes = Array.from(document.querySelectorAll('.auth-otp-box'));
+            function wireOtpBoxes(root) {
+                const boxes = Array.from((root || document).querySelectorAll('.auth-otp-box'));
                 boxes.forEach((box, idx) => {
                     box.addEventListener('input', () => {
                         box.value = box.value.replace(/[^0-9]/g, '').slice(0, 1);
@@ -14031,8 +14033,8 @@
                 if (boxes[0]) boxes[0].focus();
             }
 
-            function getOtpValue() {
-                return Array.from(document.querySelectorAll('.auth-otp-box')).map(b => b.value || '').join('');
+            function getOtpValue(root) {
+                return Array.from((root || document).querySelectorAll('.auth-otp-box')).map(b => b.value || '').join('');
             }
 
             function startAuthCountdown() {

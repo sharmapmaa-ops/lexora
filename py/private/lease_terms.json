@@ -13,6 +13,9 @@
     ],
     "es": [
      "arrendador*"
+    ],
+    "hu": [
+     "bérbeadó*"
     ]
    }
   },
@@ -30,6 +33,9 @@
     "es": [
      "arrendatario*",
      "inquilino*"
+    ],
+    "hu": [
+     "bérlő*"
     ]
    }
   },
@@ -57,6 +63,9 @@
     "es": [
      "subarrend*",
      "subarriendo*"
+    ],
+    "hu": [
+     "albérlet*"
     ]
    }
   },
@@ -83,6 +92,9 @@
      "baux",
      "contrat de bail",
      "bail commercial"
+    ],
+    "hu": [
+     "bérleti szerződés*"
     ]
    }
   },
@@ -96,6 +108,9 @@
      "lieux loues",
      "bien loue",
      "lieux"
+    ],
+    "hu": [
+     "bérlemény*"
     ]
    }
   },
@@ -113,6 +128,10 @@
     "es": [
      "deposito en garantia",
      "deposito de garantia"
+    ],
+    "hu": [
+     "óvadék*",
+     "kaució*"
     ]
    }
   },
@@ -159,6 +178,9 @@
     "es": [
      "canon de arrendamiento",
      "canon*"
+    ],
+    "hu": [
+     "bérleti díj*"
     ]
    }
   },
