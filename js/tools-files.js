@@ -954,56 +954,33 @@
     icon: '📄',
     accept: '.docx',
     backTo: BACK,
-    description: 'Turn a Word document into a PDF (text only - see note below).',
+    description: 'Turn a Word document into a PDF with its layout kept (tables, images, fonts).',
     setupHtml: function () {
       return `
-        <div class="setup-group">
-          <label>Page size</label>
-          <select id="tWpSize" style="width:100%;">
-            <option value="a4">A4 (portrait)</option>
-            <option value="letter">Letter (portrait)</option>
-          </select>
-        </div>
-        <div style="margin-top:10px;padding:8px 10px;border:1px solid #7aa7cc;background:#eef5fb;border-radius:6px;font-size:0.8rem;color:#2c5777;">
-          This extracts the <b>text</b>, not the layout - tables, images and
-          precise formatting are not reproduced. For a layout-faithful
-          conversion, use the paid Translation service instead.
+        <div style="padding:8px 10px;border:1px solid #7aa7cc;background:#eef5fb;border-radius:6px;font-size:0.8rem;color:#2c5777;">
+          The document is converted on the server, so the PDF looks like the Word file. Maximum file size: <b>10MB</b>.
         </div>`;
     },
     process: async function (files, ctx, label) {
-      need(typeof mammoth !== 'undefined' ? mammoth : undefined, 'mammoth (Word reader)');
-      need(typeof PDFLib !== 'undefined' ? PDFLib : undefined, 'pdf-lib');
       const f = files[0];
-      const sizeKey = (document.getElementById('tWpSize') || {}).value || 'a4';
-      const PAGE = PDF_PAGE_SIZES[sizeKey] || PDF_PAGE_SIZES.a4;
-
-      const result = await mammoth.extractRawText({ arrayBuffer: await f.arrayBuffer() });
-      const text = (result.value || '').trim();
-      if (!text) throw new Error('No readable text found in that document.');
-      ctx.log(`${label} > Text Data = ${text.length} character(s)`, 'Info');
-
-      const doc = await PDFLib.PDFDocument.create();
-      const font = await doc.embedFont(PDFLib.StandardFonts.Helvetica);
-      const fontSize = 11, lineH = 15, margin = 50;
-      const usableW = PAGE[0] - margin * 2;
-      let page = doc.addPage(PAGE);
-      let y = PAGE[1] - margin;
-
-      const paragraphs = text.split(/\r?\n/);
-      paragraphs.forEach(function (para, i) {
-        const safe = para.replace(/[^\x20-\xFF]/g, '?');
-        const lines = safe.trim() ? wrapTextToWidth(safe, font, fontSize, usableW) : [''];
-        lines.forEach(function (line) {
-          if (y < margin + lineH) { page = doc.addPage(PAGE); y = PAGE[1] - margin; }
-          try { page.drawText(line, { x: margin, y: y, size: fontSize, font: font }); } catch (e) { /* skip un-encodable line */ }
-          y -= lineH;
-        });
-        if (i % 20 === 0 && ctx.progress) ctx.progress((i / paragraphs.length) * 100);
+      if (f.size > 10 * 1024 * 1024) throw new Error('The file is larger than 10 MB. Please upload a file of up to 10 MB.');
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      ctx.log(`${label} > Converting Word document to PDF`, 'Info');
+      const fetcher = window.authFetch || window.fetch;
+      const res = await fetcher('/api/translation/docx-to-pdf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName: f.name, docxBase64: btoa(bin) })
       });
-
-      const bytes = await doc.save();
-      ctx.download(new Blob([bytes], { type: 'application/pdf' }), `${stem(f.name)}.pdf`);
-      ctx.log(`${label} > Generate Output > ${stem(f.name)}.pdf (${doc.getPageCount()} page(s))`, 'Success');
+      const data = await res.json();
+      if (!data || !data.ok) throw new Error((data && data.error) || 'Word-to-PDF conversion failed.');
+      const pdfBin = atob(data.pdfBase64);
+      const pdfBytes = new Uint8Array(pdfBin.length);
+      for (let i = 0; i < pdfBin.length; i++) pdfBytes[i] = pdfBin.charCodeAt(i);
+      ctx.download(new Blob([pdfBytes], { type: 'application/pdf' }), `${stem(f.name)}.pdf`);
+      ctx.log(`${label} > Generate Output > ${stem(f.name)}.pdf`, 'Success');
     }
   });
 
