@@ -2570,6 +2570,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const naturalLeft = Math.min.apply(null, boxes.map(function (b) { return (b.naturalLeft != null ? b.naturalLeft : b.left); }));
           const naturalRight = Math.max.apply(null, boxes.map(function (b) { return (b.naturalRight != null ? b.naturalRight : b.right); }));
           if (sourceDirection === 'rtl') { boxRight = naturalRight; }
+          else if (alignment === 'right' && region.region_type === 'green') { boxLeft = left; }   // right-aligned text grows to the left: the free space to its left is its room
           else { boxLeft = naturalLeft; }
           // Short hard-wrapped lines (a signature block, an address): the translation wraps at about the width the
           // original block had, not across the whole region.
@@ -3603,6 +3604,49 @@ Return ONLY this JSON shape, nothing else, no commentary:
   // On a scanned page a wide gap between two words of one line can be filled with a leader (a run of dashes, dots or an underline) that the OCR
   // does not read as text. Where the picture shows ink over most of that gap, in the band the text stands on, the two words are one line:
   // the left word is marked with the x of the word its leader runs to.
+  // A drawn object (a tick box, a bullet square) in front of the first text of a line, with a clear gap between it and the text, is not part
+  // of the text. Returns where each such object ends: { right, left (of the text), yTop, fs }.
+  function findLeadingObjects(items, img, w, h, ratio) {
+    const out = [];
+    const lum = function (px, py) { const o = (py * w + px) * 4; return 0.299 * img[o] + 0.587 * img[o + 1] + 0.114 * img[o + 2]; };
+    items.forEach(function (it) {
+      if (!it.pic || !(it.fontSize > 0) || it.rotated) return;
+      const base = it.yTop + it.fontSize;
+      if (items.some(function (o) { return o !== it && o.x < it.x && Math.abs((o.yTop + o.fontSize) - base) <= 0.5 * it.fontSize; })) return;   // not the first text of its line
+      const y0 = Math.max(0, Math.floor((it.yTop + 0.1 * it.fontSize) * ratio)), y1 = Math.min(h - 1, Math.ceil((it.yTop + 1.1 * it.fontSize) * ratio));
+      const darkCol = function (px) { for (let y = y0; y <= y1; y++) if (lum(px, y) < 140) return true; return false; };
+      const gapPx = Math.max(2, Math.floor(0.25 * it.fontSize * ratio)), maxPx = Math.ceil(2.5 * it.fontSize * ratio);
+      const x0 = Math.floor(it.x * ratio);
+      let px = Math.min(w - 1, x0 - gapPx);
+      for (let k = 0; px >= 0 && k < maxPx && !darkCol(px); k++) px--;
+      if (px < 0 || darkCol(px) === false) return;
+      // the object is a compact mark: dark columns for at most about a letter's width, then clear space on its far side (a big dark picture - a stamp, a logo - is not one)
+      let wpx = 0, lightRun = 0, q = px;
+      while (q >= 0 && wpx <= Math.ceil(1.6 * it.fontSize * ratio) && lightRun < gapPx) { if (darkCol(q)) { lightRun = 0; wpx++; } else lightRun++; q--; }
+      if (wpx > Math.ceil(1.0 * it.fontSize * ratio) || (q < 0 && lightRun < gapPx)) return;
+      // ... and it is one compact mark: its connected dark run, upward and downward from the middle of the line, is about a letter high
+      // (a stroke of a bigger picture - a stamp, a logo - runs on)
+      const rowDark = function (yy) { for (let c = px; c > px - wpx - 1 && c >= 0; c--) if (lum(c, yy) < 140) return true; return false; };
+      const mid = Math.floor((y0 + y1) / 2);
+      let ya = mid, yb = mid;
+      while (ya > 0 && rowDark(ya - 1) && mid - ya < 3 * it.fontSize * ratio) ya--;
+      while (yb < h - 1 && rowDark(yb + 1) && yb - mid < 3 * it.fontSize * ratio) yb++;
+      if (yb - ya + 1 > 1.3 * it.fontSize * ratio) return;
+      // a tick box is a hollow square: dark on all four sides, clear inside (a letter or a part of a drawing is not)
+      const bx0 = px - wpx + 1, bx1 = px, bh = yb - ya + 1, bw = bx1 - bx0 + 1;
+      if (bw < 5 || bh < 5 || bw / bh < 0.6 || bw / bh > 1.6) return;
+      const frac = function (cnt, tot) { return cnt >= 0.7 * tot; };
+      let lc = 0, rc = 0, tc = 0, bc = 0;
+      for (let y = ya; y <= yb; y++) { if (lum(bx0 + 1 < bx1 ? bx0 + 1 : bx0, y) < 140 || lum(bx0, y) < 140) lc++; if (lum(bx1, y) < 140 || lum(bx1 - 1, y) < 140) rc++; }
+      for (let x = bx0; x <= bx1; x++) { if (lum(x, ya) < 140 || lum(x, ya + 1) < 140) tc++; if (lum(x, yb) < 140 || lum(x, yb - 1) < 140) bc++; }
+      if (!(frac(lc, bh) && frac(rc, bh) && frac(tc, bw) && frac(bc, bw))) return;
+      if (lum(Math.floor((bx0 + bx1) / 2), Math.floor((ya + yb) / 2)) < 140) return;
+      it._leadObj = true;
+      out.push({ right: (px + 1) / ratio, left: it.x, yTop: it.yTop, fs: it.fontSize });
+    });
+    return out;
+  }
+
   function markLeaderGaps(items, img, w, h, ratio) {
     const lum = function (px, py) { const o = (py * w + px) * 4; return 0.299 * img[o] + 0.587 * img[o + 1] + 0.114 * img[o + 2]; };
     items.forEach(function (it) {
@@ -3885,6 +3929,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
           if (_dirOf(p) !== _dirOf(q)) return;
           // a line that opens with its own list number ("2.", "3)", "1-") begins a new item: it never continues the line above
           if (/^(?:\(?\d{1,3}[.)\-\u2013]|\(?[A-Za-z][.)])$/.test(String(q.text || '').trim().split(/\s+/)[0] || '') && String(q.text || '').trim().split(/\s+/).length > 1) return;
+          // a line that opens with a drawn tick box / bullet square (found on the page picture) begins a new item as well
+          if (q._leadObj) return;
           const fs = Math.max(p.fontSize || 0, q.fontSize || 0);
           if (!(fs > 0)) return;
           const gap = q.yTop - (p.yTop + p.height);
@@ -4207,6 +4253,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
           right: sg.bRight,
           naturalLeft: sg.left,
           naturalRight: sg.right,
+          _leadObj: sg.items.some(function (it) { return it._leadObj; }),
           text: reconstructLogicalText(sg.items, sgDir, sg.fs),
           markupText: reconstructLogicalTextWithMarkup(sg.items, sgDir, sg.fs),
           fontSize: sg.fs,
@@ -4808,6 +4855,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       if (pagePicture && pageImgData) markPictureStyles(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
       if (pagePicture && pageImgData) dropStampItems(textItems);
       if (pagePicture && pageImgData) markLeaderGaps(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
+      const leadObjs = (pagePicture && pageImgData) ? findLeadingObjects(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio) : [];
       // A small shape that sits inside one wide piece of text (a few letters' worth of a larger word, found in a picture) is not a frame around
       // text: it would cut the word's line apart.
       const rects = rectsPre.filter(function (r) {
@@ -5080,7 +5128,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
 
       let strokedRules = [];
       try { strokedRules = extractStrokedVerticalLines(ops, pageH / scale, scale); } catch (ruleErr) { strokedRules = []; }
-      pageData.set(pageNum, { targetPage, sx, sy, ph, rects, textItems, pageRegions, strokedRules, thinRules });
+      pageData.set(pageNum, { targetPage, sx, sy, ph, rects, textItems, pageRegions, strokedRules, thinRules, leadObjs });
       emitProgress('scan', pageNum, pdf.numPages);
     }
 
@@ -5203,7 +5251,14 @@ Return ONLY this JSON shape, nothing else, no commentary:
             return (bn >= 3 && best - rb.left > Math.max(6, 0.02 * rb.w)) ? best : null;   // only when the block really starts further left than its rows do
           })() : null;
           clusters.forEach(function (c, ci) {
-            const rbLeft = (sharedLeft != null && !c.boxes.some(function (b) { return b.direction === 'rtl'; })) ? Math.max(rb.left, Math.min(sharedLeft, clusterLeft(c))) : rb.left;
+            let rbLeft = (sharedLeft != null && !c.boxes.some(function (b) { return b.direction === 'rtl'; })) ? Math.max(rb.left, Math.min(sharedLeft, clusterLeft(c))) : rb.left;
+            // a drawn object (tick box) stands in front of the row's first line: the row's box starts after the object, not at it
+            // (the lines below it may start under the object: their original text is covered line by line, the translation is set in the box)
+            if (pd.leadObjs && pd.leadObjs.length && !c.boxes.some(function (b) { return b.direction === 'rtl'; })) {
+              pd.leadObjs.forEach(function (o) {
+                if (o.yTop >= c.top - 2 && o.yTop <= c.bottom && o.right > rbLeft && o.right < o.left) { rbLeft = Math.min(o.left, Math.max(rbLeft, o.right + 0.15 * o.fs)); c.boxes.forEach(function (b) { b._objTrim = true; }); }
+              });
+            }
             if (rbLeft > rb.left) c.boxes.forEach(function (b) { if (Math.abs(b.left - rb.left) < 0.01) b.left = rbLeft; });   // the row's boxes start at the row's own left edge
             // a little air above and below the row (at most half the gap to the next row), so the
             // blue boxes stay clear of the region border
@@ -5624,8 +5679,11 @@ Return ONLY this JSON shape, nothing else, no commentary:
         return [pl, pr];
       }
       function paraRects(bx, rbx) {
+        // a box that starts after a tick box: its lines below the first one may start further left (under the tick box) - each line keeps its own start
+        const topT = Math.min.apply(null, bx._lines.map(function (ln) { return ln.yTop; }));
         const lns = bx._lines.map(function (ln) {
-          return { t: ln.yTop, h: ln.height, l: Math.max(ln.left != null ? ln.left : bx.left, bx.left), r: Math.min(ln.right != null ? ln.right : bx.right, bx.right), _cl: !!ln._cl };
+          const ownL = (bx._objTrim && ln.yTop > topT + 0.5 && ln.naturalLeft != null) ? Math.min(ln.naturalLeft, bx.left) : Math.max(ln.left != null ? ln.left : bx.left, bx.left);
+          return { t: ln.yTop, h: ln.height, l: ownL, r: Math.min(ln.right != null ? ln.right : bx.right, bx.right), _cl: !!ln._cl || (bx._objTrim && ownL < bx.left - 1) };
         });
         const tol = 1.2 * (bx.fontSize || 10);
         const body = lns.slice().sort(function (p, q) { return p.t - q.t; }).slice(0, -1);
@@ -8490,22 +8548,49 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
   function drawPlacement(page, ph, p, fonts) {
     const fs = p.fontSize, lh = fs * 1.2;
     const isRtl = p.direction === 'rtl';
-    const rich = richCharsFromTranslatedParagraphs([p.spans]);
-    annotateShapedWidths(rich, function (rc) {
-      const f = fonts.fontFor(rc.ch, rc.bold, rc.italic);
-      return { shaped: fonts.isShaped(f), key: f,
-        wordWidth: function (t, size) { return f.widthOfTextAtSize(Array.from(t).map(function (c) { return fonts.drawable(f, c); }).join(''), size); },
-        widthOfTextAtSize: function (c, size) { return f.widthOfTextAtSize(fonts.drawable(f, c), size); } };
-    });
+    const prepRich = function (spans) {
+      const r = richCharsFromTranslatedParagraphs([spans]);
+      annotateShapedWidths(r, function (rc) {
+        const f = fonts.fontFor(rc.ch, rc.bold, rc.italic);
+        return { shaped: fonts.isShaped(f), key: f,
+          wordWidth: function (t, size) { return f.widthOfTextAtSize(Array.from(t).map(function (c) { return fonts.drawable(f, c); }).join(''), size); },
+          widthOfTextAtSize: function (c, size) { return f.widthOfTextAtSize(fonts.drawable(f, c), size); } };
+      });
+      return r;
+    };
+    let rich = prepRich(p.spans);
     function measureRc(rc) { if (rc.wu != null) return rc.wu * fs; const f = fonts.fontFor(rc.ch, rc.bold, rc.italic); return f.widthOfTextAtSize(fonts.drawable(f, rc.ch), fs); }
     const ind = isRtl ? 0 : (p.indentLeftPt || 0);
     const availW = Math.max(4, p.w - ind);
     // the first line starts further right by firstLineOffsetPt (a first line that begins in the middle of the line, e.g. the tail of a
     // sentence that started in the region above): its width is the rest of the box, so it never runs past the right margin
     const firstOffW = (!isRtl && !p.noWrap && p.firstLineOffsetPt > 0) ? Math.min(p.firstLineOffsetPt, availW * 0.9) : 0;
-    const lines = (firstOffW > 0)
-      ? wrapLogicalStringRichMultiWidth(rich, measureRc, function (lineIdx) { return lineIdx === 0 ? Math.max(4, availW - firstOffW) : availW; })
-      : wrapLogicalStringRich(rich, measureRc, p.noWrap ? 1e9 : availW);
+    const wrapAll = function (r) {
+      return (firstOffW > 0)
+        ? wrapLogicalStringRichMultiWidth(r, measureRc, function (lineIdx) { return lineIdx === 0 ? Math.max(4, availW - firstOffW) : availW; })
+        : wrapLogicalStringRich(r, measureRc, p.noWrap ? 1e9 : availW);
+    };
+    let lines = wrapAll(rich);
+    // The paragraph goes on on the next page: the words that open it there fill up this last line (as many as fit), so the line is not
+    // stretched over a gap. p._carryTaken tells the caller how many words were taken.
+    if (p._carry && p._carry.length && !isRtl && !p.noWrap && p.align === 'both' && lines.length >= 2 && !rich.some(function (rc) { return fonts.isShaped(fonts.fontFor(rc.ch, rc.bold, rc.italic)); })) {
+      const lastTxt = lines[lines.length - 1].map(function (rc) { return rc.ch; }).join('');
+      if (!/[.!?;:\u2026\u3002\u061F]["'\u201D\u2019)\]]*\s*$/.test(lastTxt) && !p._lastShort) {
+        const lastSp = p.spans[p.spans.length - 1] || {};
+        let k = 0;
+        while (k < p._carry.length) {
+          const trySpans = p.spans.concat([Object.assign({}, lastSp, { text: ' ' + p._carry.slice(0, k + 1).join(' ') })]);
+          const tr = prepRich(trySpans);
+          if (wrapAll(tr).length > lines.length) break;
+          k++;
+        }
+        if (k > 0) {
+          p.spans = p.spans.concat([Object.assign({}, lastSp, { text: ' ' + p._carry.slice(0, k).join(' ') })]);
+          rich = prepRich(p.spans); lines = wrapAll(rich);
+          p._carryTaken = k;
+        }
+      }
+    }
     function segWidth(s) {
       if (fonts.isShaped(s.font)) return s.font.widthOfTextAtSize(s.text, fs);
       let w0 = 0; Array.from(s.text).forEach(function (ch) { w0 += s.font.widthOfTextAtSize(ch, fs); });
@@ -8830,9 +8915,40 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
         });
         if (hit) page.drawRectangle({ x: qx, y: pd.ph - (qy + qh), width: qw, height: qh, color: hexRgb(q.color), borderWidth: 0 });
       });
+      // A paragraph that stops at the foot of this page in the middle of a sentence and goes on at the top of the next page: the words that
+      // open it there are offered to this paragraph's last line (drawPlacement takes as many as fit) and are taken out of the next page's text.
+      let carryGroup = null;
+      (function () {
+        const nextPd = pageData.get(pageNum + 1);
+        if (!nextPd) return;
+        let last = null;
+        placements.forEach(function (q) { if (!q._rot && q._para && q.align === 'both' && q.direction !== 'rtl' && (!last || q.yTop > last.yTop)) last = q; });
+        if (!last || last.yTop + last.h < 0.7 * pd.ph) return;
+        let first = null;
+        nextPd.pageRegions.forEach(function (rg) {
+          if (rg.region_type !== 'green' || !rg.blue_boxes) return;
+          const gs = responseByRegionId.get(rg.region_id) || [];
+          const byId2 = new Map(rg.blue_boxes.map(function (b) { return [b.id, b]; }));
+          gs.forEach(function (g) {
+            if (!g || g.status === 'skip' || !String(g.translated_text || '').trim()) return;
+            const bxs = (g.source_box_ids || []).map(function (id) { return byId2.get(id); }).filter(Boolean);
+            if (!bxs.length) return;
+            const top = Math.min.apply(null, bxs.map(function (b) { return b.yTop; }));
+            if (!first || top < first.top) first = { g: g, top: top, src: bxs.slice().sort(function (a1, b1) { return a1.yTop - b1.yTop; })[0].text };
+          });
+        });
+        // the next page opens with the tail of the sentence: its first word is lower case in the source and in the translation
+        if (!first || first.top > 0.25 * (nextPd.ph / nextPd.sy) || !/^\p{Ll}/u.test(String(first.src || '').trim())) return;
+        const toks = String(first.g.translated_text).trim().split(/\s+/);
+        const words = [];
+        for (let w = 0; w < toks.length - 1 && words.length < 12; w++) { if (/[<>]/.test(toks[w])) break; words.push(toks[w]); }
+        if (!words.length || !/^\p{Ll}/u.test(words[0])) return;
+        last._carry = words; carryGroup = { g: first.g, toks: toks };
+      })();
       placements.forEach(function (p) {
         if (p._rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, p._rot.matrix));
         drawPlacement(page, pd.ph, p, fonts);
+        if (carryGroup && p._carryTaken > 0) { carryGroup.g.translated_text = carryGroup.toks.slice(p._carryTaken).join(' '); carryGroup = null; }
         if (p._rot) page.pushOperators(P.popGraphicsState());
       });
       log('Page ' + pageNum + ': ' + coverBoxes.length + ' original line(s) covered, ' + placements.length + ' translated block(s) written.');
