@@ -941,6 +941,8 @@ For each entry, check specifically for:
 - Any meaning that was lost, changed, added, or that no longer matches what the original actually says or legally/professionally means.
 - Numbering, dates, amounts, and identifiers that do not exactly match the original, and names that do not refer to exactly the same person/entity/place as the original.
 - Phrasing that is technically correct but that no working professional in your field would actually write this way in a real ${(domainInfo && domainInfo.docType) || 'document'}.
+- Grammar and construction: missing articles, wrong prepositions or verb forms, inconsistent tense, unnatural word order, repeated words, and a sentence that is not complete.
+- A qualifier or condition (subject to, provided that, unless otherwise agreed, notwithstanding, except where) that was dropped, softened or moved; a mandatory duty written as a permission or the other way round; calendar days, business days and working days mixed up; a defined term spelled or capitalized in two ways.
 
 TRANSLATION RULES (Final_Working_v18.html) - the translator had to follow these, and every correction you make must follow them too. Each entry is one translation group the translator already formed from the source boxes; you may correct an entry's text only, never merge, split, drop or add entries, so the grouping rules (R1-R4, R15, R16) are already fixed for you:
 ${v18TranslationRuleLines(targetLanguageLabel).join('\n')}
@@ -957,6 +959,8 @@ ALSO SEPARATELY, watch for a THIRD kind of thing: any correction you made above 
 
 A SPECIFIC FAILURE PATTERN TO AVOID: if this document has many similarly-shaped fields/entries (e.g. a form with dozens of "This field indicates the amount of the X fee..." descriptions, one per named fee), do NOT produce one "rule" per field just because you noticed the same template repeated with a different field name each time - "ensure the full descriptive phrase for the brokerage fee field is maintained", "...for the waste removal fee field...", "...for the engineering supervision fee field..." are NOT ten different generalizable rules, they are the SAME one-off observation about THIS document's own field list, restated with different nouns - and it usually isn't even a real rule at all (a translator should preserve full meaning for EVERY field description as a matter of course, that's not a special instruction this document taught you, it's just... translating correctly). If you find yourself about to write several "learned_rules" entries that share the same sentence structure with only a name/noun swapped, that is the signal to write AT MOST ONE, phrased generally enough to cover all of them ("preserve full descriptive text in field-description entries, don't summarize them" - once, covering every fee/field this applies to), or more likely, none at all, because "translate completely and accurately" was never a document-specific discovery to begin with. A genuinely new rule is a surprising, specific correction to a term/phrase/convention - not a restatement of the general instruction to translate well.
 
+SOURCE PROBLEMS (never fix these in the translation - translate the source as written and only report them): an amount in figures that does not agree with the same amount in words, a figure with misplaced separators, a duration that does not fit the dates given, a reference to a clause or annex that cannot exist, or a legal term of the source that has no exact English equivalent. List each one in "source_issues" with the entry id and one plain sentence. Most documents have none - leave the list empty rather than guess.
+
 FINALLY, after reviewing every entry (and after accounting for the corrections you're making - i.e. score the translation as it will read AFTER your corrections are applied, not as it read before), give an overall semantic-faithfulness score: your honest professional judgment of what percentage of the source document's legal/practical meaning, obligations, and factual content is preserved EXACTLY and correctly in the (corrected) translation, as a single integer 0-100. This is not a grammar/style score - a translation that reads awkwardly but preserves every obligation, date, and amount correctly still scores high; one that reads beautifully but drops or changes a single obligation, date, or amount scores low. Be honest and calibrated, not automatically generous - most competent translations of a well-extracted source score in the 90s, but a genuine problem (a dropped clause, a changed number, a reversed obligation) should pull the score down accordingly, and you have already been looking for exactly these things above.
 
 Return ONLY this JSON shape, nothing else, no commentary:
@@ -969,6 +973,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
   ],
   "learned_rules": [
     {"rule_text": "A general, standalone instruction phrased for a future translator/reviewer, not referencing this specific document"}
+  ],
+  "source_issues": [
+    {"id": "pg1_b0", "description": "One plain sentence naming the problem of the SOURCE text"}
   ],
   "faithfulness_score": 0,
   "faithfulness_notes": "One sentence on what, if anything, kept this below 100"
@@ -1032,11 +1039,13 @@ Return ONLY this JSON shape, nothing else, no commentary:
     const corrections = parsed && Array.isArray(parsed.corrections) ? parsed.corrections : [];
     const codeIssues = parsed && Array.isArray(parsed.code_issues) ? parsed.code_issues : [];
     const learnedRules = parsed && Array.isArray(parsed.learned_rules) ? parsed.learned_rules : [];
+    const sourceIssues = parsed && Array.isArray(parsed.source_issues) ? parsed.source_issues.filter(function (x) { return x && typeof x.description === 'string' && x.description.trim(); }) : [];
     const score = parsed && typeof parsed.faithfulness_score === 'number' ? Math.max(0, Math.min(100, Math.round(parsed.faithfulness_score))) : null;
     if (collect) {
       if (score != null) (collect.scores = collect.scores || []).push(score);
       (collect.codeIssues = collect.codeIssues || []).push.apply(collect.codeIssues, codeIssues);
       (collect.learnedRules = collect.learnedRules || []).push.apply(collect.learnedRules, learnedRules);
+      (collect.sourceIssues = collect.sourceIssues || []).push.apply(collect.sourceIssues, sourceIssues);
     } else if (score != null) {
       log('Faithfulness score: ' + score + '/100' + (parsed.faithfulness_notes ? ' - ' + parsed.faithfulness_notes : ''), score >= 90 ? 'info' : 'warn');
     }
@@ -1045,6 +1054,9 @@ Return ONLY this JSON shape, nothing else, no commentary:
       v14SaveCodeIssues(codeIssues, domainInfo).catch(function (e) {
         log('Could not save flagged code issue(s): ' + e.message, 'warn');
       });
+    }
+    if (!collect && sourceIssues.length) {
+      sourceIssues.slice(0, 20).forEach(function (x) { log('Source check (translated as written, not changed): ' + x.description.trim(), 'warn'); });
     }
     if (!collect && learnedRules.length) {
       v14SaveLearnedRules(learnedRules, domainInfo).catch(function (e) {
@@ -6186,7 +6198,8 @@ The translated document must preserve the legal/practical meaning, effect, struc
     return [
       'R23. DATE FORMAT: write every calendar date as "dd mmm yyyy" - two-digit day, the month as its abbreviated name in ' + targetLanguage + ', four-digit year (e.g. 03 Apr 2026; in French "03 avr. 2026"). A numeric date (05/04/2026, 05-04-2026, 05.04.2026) is read as dd/mm/yyyy. A date that is ALREADY written "dd mmm yyyy" or "dd mmmm yyyy" (month name abbreviated or in full) must be returned exactly as it is, not changed. Apply this only to real calendar dates; leave times, times of day, ids, phone numbers, amounts and other numbers alone. A date whose day, month or year is missing or unclear stays as written.',
       'R24. SAME TEXT IN TWO LANGUAGES: if ONE entry contains the same word or sentence twice, once in one language and once in another (for example the English "Expiry Date" next to its Arabic equivalent, or the same sentence in Arabic and in English), then after translating into ' + targetLanguage + ' both copies would be identical - keep it ONCE in translated_text. This applies only inside one entry; two separate entries with identical text are both kept (R9). Text that merely has a similar meaning but adds or changes information is not a duplicate.',
-      'R30. NAMES, LAWS, ODD FIGURES AND IDIOMS: (a) A company\'s registered name is a proper name: write it exactly as the source writes it, letter for letter, with its legal form (Kft., Zrt., GmbH, S.A., Ltda., LLC, Ltd. and the like) kept as written - never translate the words of the name, never expand a legal-form abbreviation into words, and never add a second legal form ("Limited Liability Company" AND "Limited" for one company). Only names of authorities, courts and public bodies are translated. (b) A law, decree or code that the source cites by number and year keeps that citation exactly; translate its title only from the words the source gives, never replace it with another law whose name looks similar and never guess a title. When the source gives only an abbreviation or short form of a law, keep it as written. (c) A figure that is written oddly in the source (misplaced separators, or an amount in figures that does not agree with the same amount in words) is copied exactly as the source writes it: do not repair it, recalculate it or choose between the two, and translate the words as written. (d) A colloquial or figurative verb or phrase of the source is written as the standard contract wording for what it means, never word for word (a deposit that the tenant may not use up against the rent is "may not be set off against rent", not "lived off").'
+      'R30. NAMES, LAWS, ODD FIGURES AND IDIOMS: (a) A company\'s registered name is a proper name: write it exactly as the source writes it, letter for letter, with its legal form (Kft., Zrt., GmbH, S.A., Ltda., LLC, Ltd. and the like) kept as written - never translate the words of the name, never expand a legal-form abbreviation into words, and never add a second legal form ("Limited Liability Company" AND "Limited" for one company). Only names of authorities, courts and public bodies are translated. (b) A law, decree or code that the source cites by number and year keeps that citation exactly; translate its title only from the words the source gives, never replace it with another law whose name looks similar and never guess a title. When the source gives only an abbreviation or short form of a law, keep it as written. (c) A figure that is written oddly in the source (misplaced separators, or an amount in figures that does not agree with the same amount in words) is copied exactly as the source writes it: do not repair it, recalculate it or choose between the two, and translate the words as written. (d) A colloquial or figurative verb or phrase of the source is written as the standard contract wording for what it means, never word for word (a deposit that the tenant may not use up against the rent is "may not be set off against rent", not "lived off").',
+      'R31. QUALIFIERS, AMBIGUITY AND SOURCE ERRORS: (a) Keep every qualifier and condition word with its full force: "subject to", "provided that", "unless otherwise agreed", "notwithstanding", "without prejudice to", "except where" and their equivalents in the source language - never drop, soften or move them to another clause, and keep a negative, an exception and a conditional obligation exactly as strong as the source. (b) Where the source is ambiguous, keep it ambiguous; do not pick an interpretation. (c) Keep the kind of day and the length of every period as written (calendar days, business days, working days, months, years, notice periods); never convert one into another. (d) Keep the capitalization of a defined term (Landlord, Tenant, Premises, Lease) the same everywhere. (e) Never silently correct a mistake of the source (a wrong clause number, a date that does not fit its period, a figure that does not fit its words): translate it as written. (f) A legal concept of the source country is never replaced by the concept of another legal system; use the closest neutral English term, and keep the source term in brackets after it only when no English term carries the same meaning.'
     ];
   }
 
@@ -6435,6 +6448,50 @@ The translated document must preserve the legal/practical meaning, effect, struc
   // domain glossary, learned rules and reviewer agent. Returns
   // Map(region_id -> translation_groups) with the FINAL text (after
   // reviewer corrections and PII restore).
+  // ---- Source check: clause references (no API call) ----
+  // Collects the dotted clause numbers that start a line of the source (5.1, 5.3.6 ...) and reports a reference written inside the text
+  // ("clause 5.3.6", "Section 7.10") that matches none of them. It only reports: the translation is never changed.
+  function checkClauseReferences(units) {
+    const heads = new Set(); let maxTop = 0;
+    const texts = units.map(function (u) { return { page: u._pageNum, text: String((u.blue_boxes[0] && (u.blue_boxes[0].markupText || u.blue_boxes[0].text)) || '').replace(/<[^>]*>/g, '') }; });
+    texts.forEach(function (t) {
+      t.text.split(/\n/).forEach(function (ln) {
+        const m = /^\s*\(?(\d{1,3}(?:\.\d{1,3})+)\.?\)?(?=\s|$)/.exec(ln);
+        if (m) { heads.add(m[1]); maxTop = Math.max(maxTop, parseInt(m[1], 10)); }
+        const t1 = /^\s*(\d{1,3})[.)]\s/.exec(ln);
+        if (t1) maxTop = Math.max(maxTop, parseInt(t1[1], 10));
+      });
+    });
+    if (heads.size < 8) return [];
+    const known = function (ref) {
+      if (heads.has(ref)) return true;
+      const pre = ref + '.';
+      let ok = false; heads.forEach(function (h) { if (h.indexOf(pre) === 0) ok = true; });
+      return ok;
+    };
+    // The reference words are learned from the document itself: the words that stand before a number that IS a numbered clause
+    // ("clause", "Section", ...) - so a decimal such as "increase 1.5 percent" or a figure is never taken for a clause reference.
+    const re = /([A-Za-z\u00C0-\u024F]{3,})\s*\(?(\d{1,3}(?:\.\d{1,3}){1,4})(?![\d])(?!\.\d)/g;
+    const found = [], wordCount = {};
+    texts.forEach(function (t) {
+      let m; re.lastIndex = 0;
+      while ((m = re.exec(t.text))) {
+        const ref = m[2], parts = ref.split('.');
+        if (parts.length === 2 && parts[1].length === 3) continue;                       // 15.276 is a figure with a thousands separator
+        if (parts.length === 3 && parts[2].length === 4) continue;                       // 01.10.2026 is a date
+        const w = m[1].toLowerCase();
+        found.push({ page: t.page, ref: ref, word: w });
+        if (known(ref)) wordCount[w] = (wordCount[w] || 0) + 1;
+      }
+    });
+    const out = [], seen = new Set();
+    found.forEach(function (f) {
+      if ((wordCount[f.word] || 0) < 3 || parseInt(f.ref, 10) > maxTop || known(f.ref) || seen.has(f.ref)) return;
+      seen.add(f.ref); out.push({ page: f.page, ref: f.ref });
+    });
+    return out.slice(0, 10);
+  }
+
   // ---- Meaning check: legal force words (obligation / prohibition / exception / condition / reservation / written form) ----
   // A cheap local test on every group, no API call: when the Arabic source carries one of these markers and the English translation
   // has no word that carries the same force (or the English forbids something the source does not), the group is "at risk". Only the
@@ -6935,7 +6992,7 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
       const batches = [];
       for (let at = 0; at < cand.length; at += REVIEW_BATCH) batches.push(cand.slice(at, at + REVIEW_BATCH));
       let fixed = 0, refused = 0, filled = 0, applied = 0;
-      const allCodeIssues = [], allLearned = [], allScores = [];
+      const allCodeIssues = [], allLearned = [], allScores = [], allSourceIssues = [];
       await Promise.all(batches.map(async function (part, bi) {
         const notes = part.filter(function (u) { return pendingIds.has(u.region_id) || riskById.has(u.region_id); }).map(function (u) {
           return '- entry ' + u.region_id + ': ' + (pendingIds.has(u.region_id) ? 'no translation yet or still untranslated - translate it' : riskById.get(u.region_id).join('; '));
@@ -6970,6 +7027,7 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
           (collect.codeIssues || []).forEach(function (x) { allCodeIssues.push(x); });
           (collect.learnedRules || []).forEach(function (x) { allLearned.push(x); });
           (collect.scores || []).forEach(function (x) { allScores.push(x); });
+          (collect.sourceIssues || []).forEach(function (x) { allSourceIssues.push(x); });
         } catch (e) {
           if (_abort && _abort.signal && _abort.signal.aborted) throw e;
           onLog('Reviewer could not complete a batch (' + (e && e.message || e) + ') - those groups are kept as they are.', 'warn');
@@ -6978,8 +7036,21 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
       onLog('Reviewer: ' + fixed + ' group(s) corrected' + (filled ? ', ' + filled + ' missing translation(s) filled' : '') + (refused ? ', ' + refused + ' correction(s) not taken (numbers / tags / length changed)' : '') +
         (allCodeIssues.length ? ', ' + allCodeIssues.length + ' possible code-level issue(s) flagged for review' : '') + (allLearned.length ? ', ' + allLearned.length + ' possible new rule(s) suggested for review' : '') + '.');
       if (allScores.length) log('Faithfulness score: ' + allScores[0] + '/100', allScores[0] >= 90 ? 'info' : 'warn');
+      if (allSourceIssues.length) {
+        const pageOf = new Map(); units.forEach(function (u) { pageOf.set(u.region_id, u._pageNum); });
+        const seenSrc = new Set();
+        allSourceIssues.forEach(function (x) {
+          const pg = pageOf.get(x.id), line = (pg ? 'Page ' + pg + ': ' : '') + x.description.trim();
+          if (seenSrc.has(line) || seenSrc.size >= 30) return;
+          seenSrc.add(line);
+          onLog('Source check (translated as written, not changed): ' + line, 'warn');
+        });
+      }
       if (allCodeIssues.length) v14SaveCodeIssues(allCodeIssues, domainInfo).catch(function (e) { log('Could not save flagged code issue(s): ' + e.message, 'warn'); });
       if (allLearned.length) v14SaveLearnedRules(allLearned, domainInfo).catch(function (e) { log('Could not save learned rule(s): ' + e.message, 'warn'); });
+      try {
+        checkClauseReferences(units).forEach(function (r) { onLog('Source check (translated as written, not changed): ' + (r.page ? 'Page ' + r.page + ': ' : '') + 'clause reference ' + r.ref + ' does not match any numbered clause of the document.', 'warn'); });
+      } catch (e) { /* advisory check only */ }
       let regrouped = 0;
       units.forEach(function (u) {
         if (skipUnits.has(u.region_id) || !textByUnit.has(u.region_id)) return;
