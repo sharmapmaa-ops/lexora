@@ -1718,7 +1718,9 @@
                 const code = (file && file.errorCode) || (file && file.errorReason ? window.lxErrorCode(file.errorReason) : 'LX-UNKNOWN');
                 // a few errors are the user's own to fix: they get only the plain message (the code stays in the Activity Log)
                 const userMsg = { 'LX-PDF-PASSWORD': 'This PDF is password protected. Please remove the password and upload it again.', 'LX-PDF-INVALID': 'Invalid PDF structure' }[code];
-                showMessage('❌ Error', (userMsg ? userMsg : 'Error code: ' + code) + (file && file.supportTicketId ? '<br>Support ticket: ' + file.supportTicketId : ''), ['OK']);
+                let text = userMsg ? userMsg : 'Error code: ' + code;
+                if (file && file.supportTicketId) text += '. Your file and all its details were sent to our support team automatically (ticket ' + file.supportTicketId + '). We will find the reason for the error and get back to you.';
+                showMessage('❌ Error', text, ['OK']);
             };
 
             // ============================================================
@@ -6377,7 +6379,7 @@
                     addActivity('translation', (file.batchLabel || '') + 'System > Support ticket ' + ticketId + ' created automatically' + (ok ? ' - files sent to Support' : ' - files could not be e-mailed'), ok ? 'Info' : 'Failed');
                     refreshServicePage('translation');
                     persistServiceFiles('translation');
-                    if (ok) showMessage('\ud83c\udfab Sent to Support', 'We could not finish "' + escapeHtml(file.name) + '". Error code: <strong>' + code + '</strong>.<br><br>Your file and all its details were sent to our support team automatically (ticket <strong>' + ticketId + '</strong>). We will find the reason for the error and get back to you.', ['OK']);
+                    // no popup: the file shows 'Error' and the details are in the box that opens when the user clicks it
                 } catch (err) {
                     console.error('Automatic support ticket failed:', err);
                 }
