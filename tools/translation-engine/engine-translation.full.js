@@ -267,7 +267,7 @@
     try { data = await resp.json(); } catch (e) { /* non-json error body */ }
     if (!resp.ok) {
       const msg = (data && (data.error && data.error.message || data.error)) || ('HTTP ' + resp.status);
-      const msgText = typeof msg === 'string' ? msg.substring(0, 300) : JSON.stringify(msg).substring(0, 300);
+      const msgText = typeof msg === 'string' ? msg.substring(0, 1200) : JSON.stringify(msg).substring(0, 1200);
       log('API Call #' + seq + ' > Failed > ' + what + ': ' + msgText, 'warn');
       throw new Error('Vision proxy error: ' + msgText);
     }
@@ -4262,7 +4262,10 @@ Return ONLY this JSON shape, nothing else, no commentary:
         if (!hasVisibleText(sg.items, fixMode)) return;
         blueIdx++;
         const sgDir = rowIsMixed ? segDirOf(sg) : direction;
-        const lineTop = bl.yTop;
+        // the top of THIS box is the top of its own words: a line cut into boxes at a big gap can hold a much taller word on the other side of the
+        // gap (a big faint watermark word that shares the baseline), and that word's top is not where this box's text starts
+        const ownTop = (sg.items && sg.items.length) ? Math.min.apply(null, sg.items.map(function (it) { return it.yTop; })) : bl.yTop;
+        const lineTop = (ownTop - bl.yTop > 0.5 * sg.fs) ? ownTop : bl.yTop;
         const lineHeight = Math.max(4, sg.fs * 1.2);
         const lineFormat = dominantFormat(sg.items, function (it) { return it.str; });
         region.blue_boxes.push({
@@ -4880,6 +4883,13 @@ Return ONLY this JSON shape, nothing else, no commentary:
       // text: it would cut the word's line apart.
       const rects = rectsPre.filter(function (r) {
         if (r.w < 5 || r.h < 5) return true;
+        // a shape LOWER than the text line it lies in (and not much wider than a few letters) cannot be a frame around text: it is a blot of the
+        // picture between / under the words of the line, and it would cut that line into separate boxes
+        if (textItems.some(function (it) {
+          if (!(it.width > 0) || !(it.fontSize > 0)) return false;
+          return r.h < 0.8 * it.fontSize && r.w <= 3 * it.fontSize && r.yTop >= it.yTop - 0.3 * it.fontSize && r.yTop + r.h <= it.yTop + 1.3 * it.fontSize
+            && r.x < it.x + it.width + 1 && r.x + r.w > it.x - 1;
+        })) return false;
         return !textItems.some(function (it) {
           if (!(it.width > 0) || !(r.w < 0.35 * it.width)) return false;
           return r.x >= it.x - 1 && r.x + r.w <= it.x + it.width + 1 && r.yTop >= it.yTop - 0.3 * it.fontSize && r.yTop + r.h <= it.yTop + 1.6 * it.fontSize;
@@ -8378,6 +8388,15 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
             const v = rgb(b), sat = Math.max.apply(null, v) - Math.min.apply(null, v), lum = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
             if (sat > 60 && lum < 170 && b.fontSize > 0 && b.fontSize <= 0.8 * body && !drop.has(b)) { drop.add(b); stampCount++; }
           });
+        });
+      })();
+      // The lettering of a round or slanted stamp / seal runs along a circle, so the OCR reads it as ROTATED lines. On a picture page such a line
+      // whose ink is clearly coloured (blue, violet, red - the printed text of the page is grey-black) belongs to the stamp picture: left as it is.
+      (function () {
+        marks.forEach(function (m) {
+          if (!m.rot || drop.has(m.b)) return;
+          const c = String(m.b.color || '000000'), v = [0, 2, 4].map(function (i) { return parseInt(c.substr(i, 2), 16) || 0; });
+          if (Math.max.apply(null, v) - Math.min.apply(null, v) >= 24) { drop.add(m.b); stampCount++; }
         });
       })();
       // OCR noise from a big stamp / watermark / handwriting: the OCR reads its strokes as a few short "words" set much LARGER than the typed text
