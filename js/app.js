@@ -1686,13 +1686,36 @@
                 }
             };
 
+            // Error codes. The user only ever sees a code (LX-<AREA>-<CAUSE>, readable on its own); the full text of the
+            // error is written to the Activity Log next to the same code.
+            window.lxErrorCode = function(message) {
+                const m = String(message || '');
+                const rules = [
+                    [/password.protected|needs a password/i, 'LX-PDF-PASSWORD'],
+                    [/is encrypted|could not be unlocked/i, 'LX-PDF-ENCRYPTED'],
+                    [/in[-_ ]flight/i, 'LX-AI-BUDGET-INFLIGHT'],
+                    [/HTTP 402|insufficient|exceed your available credits|requires more credits/i, 'LX-AI-CREDITS'],
+                    [/HTTP 429|rate.?limit/i, 'LX-AI-RATE-LIMIT'],
+                    [/HTTP 40[13]|not logged in|session expired|unauthori[sz]ed|API key is empty/i, 'LX-AUTH-SESSION'],
+                    [/HTTP 5\d\d|bad gateway|service unavailable/i, 'LX-AI-SERVER-ERROR'],
+                    [/did not return a JSON|Unexpected token|JSON/i, 'LX-AI-BAD-REPLY'],
+                    [/timed out|timeout/i, 'LX-TIMEOUT'],
+                    [/Word.to.PDF|\.docx|Aspose/i, 'LX-WORD-CONVERT'],
+                    [/Azure|OCR/i, 'LX-OCR-FAILED'],
+                    [/pdf\.js|pdf-lib|failed to load/i, 'LX-ENGINE-LOAD'],
+                    [/larger than|too large|10 MB/i, 'LX-FILE-TOO-BIG'],
+                    [/Stopped/i, 'LX-STOPPED'],
+                    [/Failed to fetch|NetworkError|Load failed|network/i, 'LX-NETWORK']
+                ];
+                for (let i = 0; i < rules.length; i++) if (rules[i][0].test(m)) return rules[i][1];
+                return 'LX-UNKNOWN';
+            };
             window.retryFile = function(fileId) {
                 const serviceId = activeSubItemId === 'translation' ? 'translation' : 'lease-abstraction';
                 const files = serviceId === 'translation' ? getMyTranslationFiles() : getMyLeaseFiles();
                 const file = files.find(f => String(f.id) === String(fileId));
-                const reason = (file && file.errorReason) ? file.errorReason :
-                    'This file could not be processed. Click "Start" to try again.';
-                showMessage('❌ Error', reason, ['OK']);
+                const code = (file && file.errorCode) || (file && file.errorReason ? window.lxErrorCode(file.errorReason) : 'LX-UNKNOWN');
+                showMessage('❌ Error', 'Error code: ' + code, ['OK']);
             };
 
             // ============================================================
@@ -2160,6 +2183,7 @@
                     if (!blob) {
                         file.status = 'error';
                         file.errorLabel = 'Missing';
+                        file.errorCode = 'LX-FILE-MISSING';
                         file.scanResult = 'File Not Available';
                         file.errorReason = 'The original file is no longer available in this browser session (this can happen after a page reload). Please remove and re-upload this file, then click Start again.';
                         addActivity('lease-abstraction',
@@ -2373,14 +2397,17 @@
                             if (validateRes.reason === 'duplicate') {
                                 file.scanResult = 'Already Processed';
                                 file.errorLabel = 'Duplicate';
+                                file.errorCode = 'LX-LEASE-DUPLICATE-NAME';
                                 file.errorReason = `A lease named "${validateRes.leaseName}" has already been processed for your account.`;
                             } else if (validateRes.reason === 'duplicate-content') {
                                 file.scanResult = 'Duplicate Content';
                                 file.errorLabel = 'Duplicate';
+                                file.errorCode = 'LX-LEASE-DUPLICATE-CONTENT';
                                 file.errorReason = `This document's tenant, landlord, property, and lease dates match an already-processed lease ("${validateRes.matchedLeaseName}") - looks like a duplicate or a reference/exhibit for that same lease, not a new one.`;
                             } else {
                                 file.scanResult = 'Invalid Document';
                                 file.errorLabel = 'Invalid';
+                                file.errorCode = 'LX-LEASE-NOT-A-LEASE';
                                 file.errorReason = 'This document does not appear to be a Lease or Amendment.';
                             }
                             updateActivity('lease-abstraction', stepId, 'Failed', `${fl}System > Validation > Failed: ${file.errorReason}`);
@@ -2482,9 +2509,10 @@
                         file.errorLabel = 'Error';
                         file.errorReason = 'Processing failed: ' + (err && err.message ? err.message :
                             'Unknown error. Make sure py/server.py is running with its dependencies installed (pip install -r requirements.txt).');
+                        file.errorCode = window.lxErrorCode(file.errorReason);
                         activeAgentId = null;
                         addActivity('lease-abstraction',
-                            `${fl}File Processing > ${file.name} > Aborted: ${file.errorReason}`, 'Failed');
+                            `${fl}File Processing > ${file.name} > Aborted [${file.errorCode}]: ${file.errorReason}`, 'Failed');
                         refreshServicePage('lease-abstraction');
                         persistServiceFiles('lease-abstraction');
                     }
@@ -2759,6 +2787,7 @@
                     if (!blob) {
                         file.status = 'error';
                         file.errorLabel = 'Missing';
+                        file.errorCode = 'LX-FILE-MISSING';
                         file.scanResult = 'File Not Available';
                         file.errorReason = 'The original file is no longer available in this browser session (this can happen after a page reload). Please remove and re-upload this file, then click Start again.';
                         addActivity('translation',
@@ -2799,6 +2828,7 @@
                         file.progress = '0';
                         const stagingPath = uploadResult.stagingPath;
                         const originalFileName = uploadResult.originalFileName;
+                        file._stagingPath = stagingPath;   // removed from the server when this file is finished (see finally below)
 
                         await waitIfPausedAsync('translation');
                         if (processState.stopped) return;
@@ -3219,7 +3249,7 @@
                                 // ERROR LINE: rehti hai (hatti nahi), aur File Processing
                                 // ki alag failed line bhi.
                                 if (typeof window.__lexoraProcCloseAll === 'function') window.__lexoraProcCloseAll('Failed');
-                                addActivity('translation', `${fl}Error > ${offErr.message}`, 'Failed');
+                                addActivity('translation', `${fl}Error [${window.lxErrorCode(offErr.message)}] > ${offErr.message}`, 'Failed');
                                 // Full-file billing: the file didn't finish, so
                                 // nothing is charged at all - not even for the
                                 // pages that did complete before the failure.
@@ -3228,8 +3258,9 @@
                                 file.status = 'error';
                                 file.errorLabel = 'Error';
                                 file.errorReason = offErr.message || 'Processing failed';
+                                file.errorCode = window.lxErrorCode(file.errorReason);
                                 updateActivity('translation', fileProcId, 'Failed', `${fl}File Processing > ${file.name}`);
-                                addActivity('translation', `${fl}File Processing > ${file.name} > Aborted: ${file.errorReason}`, 'Failed');
+                                addActivity('translation', `${fl}File Processing > ${file.name} > Aborted [${file.errorCode}]: ${file.errorReason}`, 'Failed');
                                 refreshServicePage('translation');
                                 persistServiceFiles('translation');
                                 continue;
@@ -3334,13 +3365,19 @@
                         file.errorLabel = 'Error';
                         file.errorReason = 'Processing failed: ' + (err && err.message ? err.message :
                             'Unknown error. Make sure py/server.py is running with its dependencies installed (pip install -r requirements.txt).');
+                        file.errorCode = window.lxErrorCode(file.errorReason);
                         activeAgentId = null;
                         addActivity('translation',
-                            `${file.batchLabel || ''}File Processing > ${file.name} > Aborted: ${file.errorReason}`, 'Failed');
+                            `${file.batchLabel || ''}File Processing > ${file.name} > Aborted [${file.errorCode}]: ${file.errorReason}`, 'Failed');
                         refreshServicePage('translation');
                         persistServiceFiles('translation');
                     } finally {
                         if (_holdKey) { releaseCharge(_holdKey); _holdKey = null; }   // stopped or failed: the hold never stays
+                        // the uploaded copy on the server is not kept: finished, failed or stopped, it is removed now
+                        if (file._stagingPath) {
+                            const sp = file._stagingPath; file._stagingPath = null;
+                            try { authFetch('/api/translation/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: CURRENT_USER_ID, stagingPath: sp }) }).catch(function () {}); } catch (e) { /* the 24 h sweep removes it */ }
+                        }
                     }
 
                     await sleep(120);
@@ -3395,6 +3432,7 @@
                     if (f.status === 'processing') {
                         f.status = 'error';
                         f.errorLabel = 'Stopped';
+                        f.errorCode = 'LX-STOPPED-BY-USER';
                         f.errorReason = 'Processing was stopped by the user before this file finished. Click Start to retry.';
                         stoppedMidFile = f;
                     }

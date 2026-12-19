@@ -4258,6 +4258,7 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/rules/update-approved": self._handle_rules_update_approved,
             "/api/lease/generate-pdf": self._handle_lease_generate_pdf,
             "/api/translation/upload": self._handle_translation_upload,
+            "/api/translation/cleanup": self._handle_translation_cleanup,
             "/api/translation/vision-proxy": self._handle_translation_vision_proxy,
             "/api/translation/azure-start": self._handle_translation_azure_start,
             "/api/translation/azure-result": self._handle_translation_azure_result,
@@ -5144,14 +5145,38 @@ class Handler(SimpleHTTPRequestHandler):
         if len(data_b64) * 3 // 4 > TRANSLATION_MAX_BYTES:
             raise ValueError("The file is larger than 10 MB. Please upload a file of up to 10 MB.")
 
-        folder = _user_dir(user_id, "Translation", "_staging")
-        os.makedirs(folder, exist_ok=True)
-        staged_name = f"{uuid.uuid4().hex}_{original_name}"
-        out_path = os.path.join(folder, staged_name)
+        # Users/<user id>/Services/Translation/<date-time (UTC)>/<file name>/<file>
+        # every upload has its own folder, so two uploads (two tabs, two users) never meet; the whole folder is removed when the file is done
+        stamp = datetime.datetime.utcnow().strftime("%Y-%m-%d_%H-%M-%S") + "_" + uuid.uuid4().hex[:4]
+        folder_name = original_name[:80]
+        out_dir = _user_dir(user_id, "Services", "Translation", stamp, folder_name)
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, original_name[:120])
         with open(out_path, "wb") as f:
             f.write(base64.b64decode(data_b64))
 
         return 200, {"ok": True, "stagingPath": _rel_to_root(out_path), "originalFileName": display_name}
+
+    def _handle_translation_cleanup(self, body):
+        """The user's uploaded copy is removed from the server as soon as the file is finished (done, failed or stopped).
+        Only a file inside this user's own Translation/_staging folder can be removed."""
+        user_id = _safe_id(self._resolve_user_id(body))
+        staging_path = body.get("stagingPath")
+        if not staging_path or not isinstance(staging_path, str):
+            return 200, {"ok": True, "removed": False}
+        base = _user_dir(user_id, "Services", "Translation")
+        abs_path = os.path.join(ROOT_DIR, staging_path)
+        if not _within(base, abs_path) or not os.path.isfile(abs_path):
+            return 200, {"ok": True, "removed": False}
+        # the date-time folder of this upload is the first folder under the user's Services/Translation: it goes with everything in it
+        rel = os.path.relpath(abs_path, base).replace(os.sep, "/").split("/")
+        if len(rel) < 2:
+            return 200, {"ok": True, "removed": False}
+        try:
+            shutil.rmtree(os.path.join(base, rel[0]))
+        except OSError:
+            return 200, {"ok": True, "removed": False}
+        return 200, {"ok": True, "removed": True}
 
     def _handle_translation_vision_proxy(self, body):
         """OPTION A — browser-side Hybrid vision OCR ka secure proxy. Browser
@@ -7843,6 +7868,38 @@ def main():
     if not os.path.isfile(DEFAULT_TEMPLATE_PATH) and lease_engine.REPORTLAB_OK:
         lease_engine.build_default_template_pdf(DEFAULT_TEMPLATE_PATH)
     _load_sessions_at_startup()
+
+    # Safety net: an uploaded copy that was not removed (browser closed, crash) is deleted after 24 hours.
+    def _sweep_translation_staging():
+        max_age = 24 * 3600
+        while True:
+            try:
+                now = time.time()
+                if os.path.isdir(USERS_DIR):
+                    for uid in os.listdir(USERS_DIR):
+                        # new layout: one folder per upload; old layout: loose files in Translation/_staging
+                        base = os.path.join(USERS_DIR, uid, "Services", "Translation")
+                        if os.path.isdir(base):
+                            for name in os.listdir(base):
+                                dp = os.path.join(base, name)
+                                try:
+                                    if os.path.isdir(dp) and now - os.path.getmtime(dp) > max_age:
+                                        shutil.rmtree(dp, ignore_errors=True)
+                                except OSError:
+                                    pass
+                        stage = os.path.join(USERS_DIR, uid, "Translation", "_staging")
+                        if os.path.isdir(stage):
+                            for name in os.listdir(stage):
+                                fp = os.path.join(stage, name)
+                                try:
+                                    if os.path.isfile(fp) and now - os.path.getmtime(fp) > max_age:
+                                        os.remove(fp)
+                                except OSError:
+                                    pass
+            except Exception as sweep_err:
+                print("[translation] staging sweep failed:", sweep_err)
+            time.sleep(3600)
+    threading.Thread(target=_sweep_translation_staging, daemon=True).start()
 
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"✅ Server running — open http://localhost:{PORT}/  (serves index.html)")
