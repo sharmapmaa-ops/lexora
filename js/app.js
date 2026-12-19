@@ -1277,11 +1277,11 @@
                                             <path d="M60 68V52M52 58l8-8 8 8" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
                                         </svg>
                                         <div class="drop-text">Drag &amp; drop files here</div>
-                                        <div class="drop-sub">or click to browse (PDF only)</div>
+                                        <div class="drop-sub">or click to browse (${isTranslation ? 'PDF or Word' : 'PDF only'})</div>
 
                                     </div>
-                                    <div class="drop-meta">Maximum file size: <b>${isTranslation ? '10MB' : '50MB'}</b> &nbsp;\u2022&nbsp; Supported: <b>PDF</b></div>
-                                    <input type="file" id="fileInput" multiple style="display:none;" accept=".pdf" onchange="handleFileUpload(event, '${serviceId}')" />
+                                    <div class="drop-meta">Maximum file size: <b>${isTranslation ? '10MB' : '50MB'}</b> &nbsp;\u2022&nbsp; Supported: <b>${isTranslation ? 'PDF, Word (.docx)' : 'PDF'}</b></div>
+                                    <input type="file" id="fileInput" multiple style="display:none;" accept="${isTranslation ? '.pdf,.docx' : '.pdf'}" onchange="handleFileUpload(event, '${serviceId}')" />
                                 </div>
                             </div>
 
@@ -3114,13 +3114,13 @@
                                 // the page content is detected, translated through the
                                 // OpenRouter proxy and written into a new PDF with the
                                 // original layout. A Word (.docx) upload is converted to a
-                                // real PDF first (server-side, LibreOffice, via the
-                                // /api/translation/docx-to-pdf endpoint) and then fed
+                                // real PDF first (server-side, Aspose.Words Cloud, via the
+                                // /api/tools/word-to-pdf endpoint) and then fed
                                 // into the engine exactly like a native PDF upload.
                                 let pdfFileForPipeline = blob;
                                 if (file.isDocxUpload) {
                                     addActivity('translation', `${fl}System > Converting Word document to PDF`, 'Info');
-                                    const toPdfResp = await fetch('/api/translation/docx-to-pdf', {
+                                    const toPdfResp = await fetch('/api/tools/word-to-pdf', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (AUTH_TOKEN || '') },
                                         body: JSON.stringify({ fileName: file.name, docxBase64: dataBase64 })
@@ -3872,11 +3872,11 @@
                 // step). The accept="" on the <input> is just a browser
                 // hint (and is bypassed entirely by drag & drop), so this
                 // is the real enforcement point both paths funnel through.
-                const isAllowed = (f) => /\.pdf$/i.test(f.name);
+                const isAllowed = isTranslation ? ((f) => /\.(pdf|docx)$/i.test(f.name)) : ((f) => /\.pdf$/i.test(f.name));
                 const nonAllowed = Array.from(files).filter(f => !isAllowed(f));
                 if (nonAllowed.length > 0) {
-                    showWarning(`Only PDF files are supported. ` +
-                        (nonAllowed.length === files.length ? `Please select PDF file(s) only.` :
+                    showWarning((isTranslation ? `Only PDF and Word (.docx) files are supported. ` : `Only PDF files are supported. `) +
+                        (nonAllowed.length === files.length ? (isTranslation ? `Please select PDF or Word file(s) only.` : `Please select PDF file(s) only.`) :
                         `Skipped unsupported file(s): ${nonAllowed.map(f => f.name).join(', ')}`));
                 }
                 let pdfFiles = Array.from(files).filter(isAllowed);
