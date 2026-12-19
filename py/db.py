@@ -761,6 +761,62 @@ def replace_documents(resource, rows):
     return len(clean)
 
 
+# ------------------------------------------------------------
+# File-wise access to one user's rows of a document table (Translation files). A user's save touches ONLY that user's rows:
+# nothing here can add, change or delete another user's row, and one browser's old list can no longer wipe the table.
+# doc_id of a new row is "<user id>:<file id>" (file ids are only unique per user); a row from before this change keeps its
+# plain doc_id (the file id) and is found by it as long as it belongs to the same user.
+# ------------------------------------------------------------
+def list_user_documents(resource, user_id):
+    table = _doc_table(resource)
+    init_schema()
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT data FROM {table} WHERE user_id = %(u)s ORDER BY position, doc_id", {"u": str(user_id)})
+            rows = cur.fetchall()
+    return [r["data"] for r in rows]
+
+
+def upsert_user_document(resource, user_id, entry):
+    table = _doc_table(resource)
+    init_schema()
+    uid = str(user_id)
+    file_id = str(entry.get("id"))
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT user_id FROM {table} WHERE doc_id = %(d)s", {"d": file_id})
+            legacy = cur.fetchone()
+            doc_id = file_id if (legacy and legacy["user_id"] == uid) else uid + ":" + file_id
+            cur.execute(
+                f"INSERT INTO {table} (doc_id, position, user_id, data)"
+                f" VALUES (%(doc_id)s, (SELECT COALESCE(MAX(position), -1) + 1 FROM {table}), %(u)s, %(data)s::jsonb)"
+                f" ON CONFLICT (doc_id) DO UPDATE SET"
+                f"     data = EXCLUDED.data, updated_at = now()"
+                f" WHERE {table}.user_id = EXCLUDED.user_id",
+                {"doc_id": doc_id, "u": uid, "data": json.dumps(entry)},
+            )
+        conn.commit()
+
+
+def delete_user_documents(resource, user_id, file_ids=None):
+    """file_ids None = every row of this user."""
+    table = _doc_table(resource)
+    init_schema()
+    uid = str(user_id)
+    with connect() as conn:
+        with conn.cursor() as cur:
+            if file_ids is None:
+                cur.execute(f"DELETE FROM {table} WHERE user_id = %(u)s", {"u": uid})
+            else:
+                ids = [str(i) for i in file_ids]
+                if ids:
+                    cur.execute(
+                        f"DELETE FROM {table} WHERE user_id = %(u)s AND (doc_id = ANY(%(plain)s) OR doc_id = ANY(%(ns)s))",
+                        {"u": uid, "plain": ids, "ns": [uid + ":" + i for i in ids]},
+                    )
+        conn.commit()
+
+
 # ============================================================
 # Singleton/object JSON files (menu-config.json, company.json, waghera) -
 # har ek ki apni table, ek hi row (id=1), poora object JSONB me.

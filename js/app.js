@@ -1694,6 +1694,7 @@
                     [/password.protected|needs a password/i, 'LX-PDF-PASSWORD'],
                     [/is encrypted|could not be unlocked/i, 'LX-PDF-ENCRYPTED'],
                     [/invalid pdf structure|EOF marker not found|Stream has ended unexpectedly|Missing PDF header/i, 'LX-PDF-INVALID'],
+                    [/LX-AI-QUEUE-TIMEOUT/i, 'LX-AI-QUEUE-TIMEOUT'],
                     [/in[-_ ]flight/i, 'LX-AI-BUDGET-INFLIGHT'],
                     [/HTTP 402|insufficient|exceed your available credits|requires more credits/i, 'LX-AI-CREDITS'],
                     [/HTTP 429|rate.?limit/i, 'LX-AI-RATE-LIMIT'],
@@ -13040,13 +13041,55 @@
                 }
             }
 
+            // Translation files are saved ONE FILE AT A TIME: only the files of this user that changed since the last save are sent,
+            // and only the ones that are gone are removed. The whole list is never written, so another tab / browser / user can
+            // not be overwritten by an old copy of the list.
+            let _translationSaved = {};              // file id -> the JSON text that was last saved for it
+            let _translationSaveChain = Promise.resolve();
+            function _translationSnapshotFrom(list) {
+                _translationSaved = {};
+                (list || []).forEach(function (f) { if (f && f.userId === CURRENT_USER_ID) _translationSaved[String(f.id)] = JSON.stringify(f); });
+            }
+            function persistTranslationFilesFileWise() {
+                const job = _translationSaveChain.then(async function () {
+                    const mine = translationFiles.filter(function (f) { return f.userId === CURRENT_USER_ID; });
+                    const present = {};
+                    const changed = [];
+                    mine.forEach(function (f) {
+                        const key = String(f.id);
+                        present[key] = true;
+                        const json = JSON.stringify(f);
+                        if (_translationSaved[key] !== json) changed.push({ key: key, json: json, file: f });
+                    });
+                    const gone = Object.keys(_translationSaved).filter(function (k) { return !present[k]; });
+                    const post = async function (url, body) {
+                        const res = await authFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+                        if (res.status === 401) return false;   // authFetch already shows the session-expired message
+                        if (!res.ok) throw new Error('Save failed with status ' + res.status);
+                        return true;
+                    };
+                    try {
+                        for (const c of changed) {
+                            if (await post('/api/translation/files/save', { file: c.file })) _translationSaved[c.key] = c.json;
+                        }
+                        if (gone.length && await post('/api/translation/files/delete', { ids: gone })) gone.forEach(function (k) { delete _translationSaved[k]; });
+                    } catch (e) {
+                        console.warn('Could not save the translation files to the backend:', e);
+                        if (!backendSaveWarningShown && !_sessionExpiredHandled) {
+                            backendSaveWarningShown = true;
+                            showWarning('Changes are not being saved right now. Please check your connection and try again.');
+                        }
+                    }
+                });
+                _translationSaveChain = job.catch(function () { /* keep the chain alive */ });
+                return job;
+            }
+
             function persistServiceFiles(serviceId) {
                 if (serviceId === 'translation') {
                     // Translation Activity Log database me save nahi hota
                     // (sirf chal rahe run ka log browser me dikhta hai).
-                    return Promise.all([
-                        saveJSON('translation-files', translationFiles)
-                    ]);
+                    return persistTranslationFilesFileWise();
                 }
                 return Promise.all([
                     saveJSON('lease-files', leaseFiles),
@@ -13171,6 +13214,7 @@
                 window.COMPANY_INFO = COMPANY_INFO;
                 leaseFiles = leaseFilesData;
                 translationFiles = translationFilesData;
+                _translationSnapshotFrom(translationFiles);
                 leaseActivityLog = leaseActivityLogData;
                 // Translation log load nahi hota. Purani saved rows (agar
                 // abhi bhi hain) ek baar delete kar di jaati hain - uske baad

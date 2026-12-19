@@ -2959,6 +2959,78 @@ def _build_account_statement_pdf(company_name, logo_path, user, txns,
     doc.build(story, onFirstPage=draw_top, onLaterPages=draw_top, canvasmaker=canvas_cls)
     return buf.getvalue()
 
+# ---- Translation files, one user at a time (Postgres rows, or json/translation-files.json when there is no database) ----
+_TRANSLATION_FILES_LOCK = threading.Lock()
+
+
+def _translation_files_json_path():
+    return os.path.join(JSON_DIR, "translation-files.json")
+
+
+def _translation_files_json_read():
+    try:
+        with open(_translation_files_json_path(), "r", encoding="utf-8") as f:
+            rows = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def _translation_files_json_write(rows):
+    with open(_translation_files_json_path(), "w", encoding="utf-8") as f:
+        f.write(json.dumps(rows, indent=4, ensure_ascii=False) + "\n")
+
+
+def _translation_files_list(user_id):
+    if db is not None and db.is_enabled():
+        try:
+            return db.list_user_documents("translation-files", user_id)
+        except Exception as err:  # noqa: BLE001
+            print(f"[db] translation-files read failed, falling back to JSON: {err}")
+    return [r for r in _translation_files_json_read() if isinstance(r, dict) and str(r.get("userId")) == str(user_id)]
+
+
+def _translation_files_upsert(user_id, entry):
+    if db is not None and db.is_enabled():
+        try:
+            return db.upsert_user_document("translation-files", user_id, entry)
+        except Exception as err:  # noqa: BLE001
+            print(f"[db] translation-files save failed, falling back to JSON: {err}")
+    with _TRANSLATION_FILES_LOCK:
+        rows = _translation_files_json_read()
+        for i, r in enumerate(rows):
+            if isinstance(r, dict) and str(r.get("userId")) == str(user_id) and str(r.get("id")) == str(entry.get("id")):
+                rows[i] = entry
+                break
+        else:
+            rows.append(entry)
+        _translation_files_json_write(rows)
+
+
+def _translation_files_delete(user_id, ids):
+    if db is not None and db.is_enabled():
+        try:
+            return db.delete_user_documents("translation-files", user_id, ids)
+        except Exception as err:  # noqa: BLE001
+            print(f"[db] translation-files delete failed, falling back to JSON: {err}")
+    with _TRANSLATION_FILES_LOCK:
+        keep = set(str(i) for i in (ids or []))
+        rows = [r for r in _translation_files_json_read()
+                if not (isinstance(r, dict) and str(r.get("userId")) == str(user_id) and (ids is None or str(r.get("id")) in keep))]
+        _translation_files_json_write(rows)
+
+
+# One shared gate for ALL calls to OpenRouter, from every user and every tab: at most OPENROUTER_MAX_PARALLEL calls are on their way
+# at the same moment (default 8), the others wait in line here. OpenRouter reserves every call's max_tokens against the account's
+# in-flight budget, so many calls at once end in "402 in-flight budget" even with a full balance.
+try:
+    _OPENROUTER_MAX_PARALLEL = max(1, int(os.environ.get("OPENROUTER_MAX_PARALLEL") or 8))
+except ValueError:
+    _OPENROUTER_MAX_PARALLEL = 8
+_OPENROUTER_QUEUE_WAIT_SECONDS = 120
+_OPENROUTER_GATE = threading.BoundedSemaphore(_OPENROUTER_MAX_PARALLEL)
+
+
 def _build_receipt_pdf(company_name, logo_path, user, txn):
     """Payment History row > download icon (any row with a Credit
     amount) - single-transaction receipt, redesigned to match the
@@ -3869,6 +3941,11 @@ class Handler(SimpleHTTPRequestHandler):
         if length > MAX_BODY_BYTES:
             return self._send_json(413, {"error": "Body too large"})
 
+        if name == "translation-files":
+            # the whole list can no longer be written (an old page of one user would wipe the files of everybody):
+            # files are saved one by one through /api/translation/files/save and /delete
+            return self._send_json(409, {"error": "Translation files are saved file by file now. Please refresh the page."})
+
         raw_body = self.rfile.read(length)
         try:
             data = json.loads(raw_body.decode("utf-8"))
@@ -4084,7 +4161,12 @@ class Handler(SimpleHTTPRequestHandler):
         return self._serve_resource("lease-files")
 
     def _handle_translation_files_get(self, query):
-        return self._serve_resource("translation-files")
+        """The signed-in user's own translation files only (never the list of every user)."""
+        try:
+            user_id = self._authenticated_user_id()
+        except AuthError as err:
+            return self._send_json(401, {"error": str(err)})
+        return self._send_json(200, _translation_files_list(user_id))
 
     def _handle_lease_activity_get(self, query):
         return self._serve_resource("lease-activity-log")
@@ -4267,6 +4349,8 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/lease/generate-pdf": self._handle_lease_generate_pdf,
             "/api/translation/upload": self._handle_translation_upload,
             "/api/translation/cleanup": self._handle_translation_cleanup,
+            "/api/translation/files/save": self._handle_translation_files_save,
+            "/api/translation/files/delete": self._handle_translation_files_delete,
             "/api/translation/vision-proxy": self._handle_translation_vision_proxy,
             "/api/translation/azure-start": self._handle_translation_azure_start,
             "/api/translation/azure-result": self._handle_translation_azure_result,
@@ -5165,6 +5249,29 @@ class Handler(SimpleHTTPRequestHandler):
 
         return 200, {"ok": True, "stagingPath": _rel_to_root(out_path), "originalFileName": display_name}
 
+    def _handle_translation_files_save(self, body):
+        """Saves ONE translation file record of the signed-in user (insert or update)."""
+        user_id = self._authenticated_user_id()
+        entry = body.get("file")
+        if not isinstance(entry, dict) or entry.get("id") in (None, ""):
+            raise ValueError("file with an id is required")
+        entry = dict(entry)
+        entry["userId"] = user_id   # the owner is always the signed-in user, whatever the page sent
+        _translation_files_upsert(user_id, entry)
+        return 200, {"ok": True}
+
+    def _handle_translation_files_delete(self, body):
+        """Removes translation file records of the signed-in user: the listed ids, or all of them (all: true)."""
+        user_id = self._authenticated_user_id()
+        if body.get("all") is True:
+            _translation_files_delete(user_id, None)
+        else:
+            ids = body.get("ids")
+            if not isinstance(ids, list):
+                raise ValueError("ids[] or all:true is required")
+            _translation_files_delete(user_id, ids)
+        return 200, {"ok": True}
+
     def _handle_translation_cleanup(self, body):
         """The user's uploaded copy is removed from the server as soon as the file is finished (done, failed or stopped).
         Only a file inside this user's own Translation/_staging folder can be removed."""
@@ -5270,9 +5377,14 @@ class Handler(SimpleHTTPRequestHandler):
             headers={"Authorization": f"Bearer {api_key}",
                      "Content-Type": "application/json"},
             method="POST")
+        if not _OPENROUTER_GATE.acquire(timeout=_OPENROUTER_QUEUE_WAIT_SECONDS):
+            return 503, {"error": "LX-AI-QUEUE-TIMEOUT: waited more than %d s in the OpenRouter queue (all %d slots busy)" % (_OPENROUTER_QUEUE_WAIT_SECONDS, _OPENROUTER_MAX_PARALLEL)}
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            try:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            finally:
+                _OPENROUTER_GATE.release()   # the slot is free as soon as OpenRouter has answered
             try:
                 for _c in (data.get("choices") or []):
                     if _response_echoes_prompt(((_c or {}).get("message") or {}).get("content")):
