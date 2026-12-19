@@ -3619,6 +3619,52 @@ Return ONLY this JSON shape, nothing else, no commentary:
     return removed;
   }
 
+  // A sticky note (a bright, strongly coloured paper) stuck on a scanned page carries handwriting; the OCR reads numbers and fragments from it and they
+  // join the printed line next to it. A word that stands on such paper - bright and strongly coloured all around it, a band several lines high (a
+  // highlighter stripe is one line high) - is part of the note, not of the text: it is left as it is (no box).
+  const noteRectsByPage = new Map();
+  function dropNoteItems(items, img, w, h, ratio, pageNum) {
+    const px = function (x, y) { const o = (y * w + x) * 4; return [img[o], img[o + 1], img[o + 2]]; };
+    const onNote = function (x, y) { const c = px(x, y), mx = Math.max(c[0], c[1], c[2]), mn = Math.min(c[0], c[1], c[2]); return mx - mn >= 70 && (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) >= 150; };
+    const share = function (x0, x1, y0, y1) {
+      let hit = 0, tot = 0;
+      const sx = Math.max(1, Math.floor((x1 - x0) / 12)), sy = Math.max(1, Math.floor((y1 - y0) / 12));
+      for (let y = Math.max(0, y0); y <= Math.min(h - 1, y1); y += sy) for (let x = Math.max(0, x0); x <= Math.min(w - 1, x1); x += sx) { tot++; if (onNote(x, y)) hit++; }
+      return tot ? hit / tot : 0;
+    };
+    let removed = 0;
+    const marked = [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (!it.pic || !(it.fontSize > 0) || it.rotated) continue;
+      const x0 = Math.floor(it.x * ratio), x1 = Math.ceil((it.x + it.width) * ratio);
+      const y0 = Math.floor(it.yTop * ratio), y1 = Math.ceil((it.yTop + it.fontSize) * ratio);
+      if (x1 <= x0 || y1 <= y0 || share(x0, x1, y0, y1) < 0.5) continue;
+      const band = Math.ceil(Math.max(2 * it.fontSize, 30) * ratio);
+      if (share(x0, x1, y0 - band, y0 - 1) < 0.4 && share(x0, x1, y1 + 1, y1 + band) < 0.4) continue;   // one line high only: a highlighter stripe
+      it.note = true; removed++; marked.push([x0, y0, x1, y1]);
+    }
+    // the paper itself: the marked words' area grows outward as long as the strip next to it is still note paper
+    const rects = [];
+    marked.forEach(function (m) {
+      let r = m.slice();
+      for (let k = 0; k < rects.length; k++) { const q = rects[k]; if (r[0] < q[2] + 6 && r[2] > q[0] - 6 && r[1] < q[3] + 6 && r[3] > q[1] - 6) { r = [Math.min(r[0], q[0]), Math.min(r[1], q[1]), Math.max(r[2], q[2]), Math.max(r[3], q[3])]; rects.splice(k, 1); k = -1; } }
+      rects.push(r);
+    });
+    rects.forEach(function (r) {
+      for (let n = 0; n < 400; n++) {
+        let grew = false;
+        if (r[0] > 3 && share(r[0] - 3, r[0] - 1, r[1], r[3]) >= 0.6) { r[0] -= 3; grew = true; }
+        if (r[2] < w - 4 && share(r[2] + 1, r[2] + 3, r[1], r[3]) >= 0.6) { r[2] += 3; grew = true; }
+        if (r[1] > 3 && share(r[0], r[2], r[1] - 3, r[1] - 1) >= 0.6) { r[1] -= 3; grew = true; }
+        if (r[3] < h - 4 && share(r[0], r[2], r[3] + 1, r[3] + 3) >= 0.6) { r[3] += 3; grew = true; }
+        if (!grew) break;
+      }
+    });
+    if (rects.length) noteRectsByPage.set(pageNum, rects.map(function (r) { return { x: r[0] / ratio, yTop: r[1] / ratio, w: (r[2] - r[0]) / ratio, h: (r[3] - r[1]) / ratio }; }));
+    return removed;
+  }
+
   // On a scanned page a wide gap between two words of one line can be filled with a leader (a run of dashes, dots or an underline) that the OCR
   // does not read as text. Where the picture shows ink over most of that gap, in the band the text stands on, the two words are one line:
   // the left word is marked with the x of the word its leader runs to.
@@ -4259,6 +4305,19 @@ Return ONLY this JSON shape, nothing else, no commentary:
       const rowIsMixed = segs.length > 1 && segs.some(function (sg) { return segDirOf(sg) !== direction; });
       if (direction === 'rtl') segs = segs.slice().reverse();
       segs.forEach(function (sg) {
+        // words written on a sticky note stay out of the printed text's boxes (they took part in the layout of the line, not in its text)
+        if (sg.items.some(function (it) { return it.note; })) {
+          sg.items = sg.items.filter(function (it) { return !it.note; });
+          // the box covers only the printed words that are left: its edges are re-measured (the note's words must not be wiped by the box)
+          if (sg.items.length) {
+            const nl = Math.min.apply(null, sg.items.map(function (it) { return it.x; }));
+            const nr = Math.max.apply(null, sg.items.map(function (it) { return it.x + it.width; }));
+            const dl = nl - sg.left, dr = nr - sg.right;
+            sg.left = nl; sg.right = nr;
+            if (Number.isFinite(sg.bLeft)) sg.bLeft += dl;
+            if (Number.isFinite(sg.bRight)) sg.bRight += dr;
+          }
+        }
         if (!hasVisibleText(sg.items, fixMode)) return;
         blueIdx++;
         const sgDir = rowIsMixed ? segDirOf(sg) : direction;
@@ -4877,6 +4936,7 @@ Return ONLY this JSON shape, nothing else, no commentary:
       if (pagePicture) textItems.forEach(function (it) { it.pic = true; });
       if (pagePicture && pageImgData) markPictureStyles(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
       if (pagePicture && pageImgData) dropStampItems(textItems);
+      if (pagePicture && pageImgData) dropNoteItems(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio, pageNum);
       if (pagePicture && pageImgData) markLeaderGaps(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio);
       const leadObjs = (pagePicture && pageImgData) ? findLeadingObjects(textItems, pageImgData, pageImgWidth, pageImgHeight, colorSampleRatio) : [];
       // A small shape that sits inside one wide piece of text (a few letters' worth of a larger word, found in a picture) is not a frame around
@@ -6215,7 +6275,7 @@ The translated document must preserve the legal/practical meaning, effect, struc
       'R23. DATE FORMAT: write every calendar date as "dd mmm yyyy" - two-digit day, the month as its abbreviated name in ' + targetLanguage + ', four-digit year (e.g. 03 Apr 2026; in French "03 avr. 2026"). A numeric date (05/04/2026, 05-04-2026, 05.04.2026) is read as dd/mm/yyyy. A date that is ALREADY written "dd mmm yyyy" or "dd mmmm yyyy" (month name abbreviated or in full) must be returned exactly as it is, not changed. Apply this only to real calendar dates; leave times, times of day, ids, phone numbers, amounts and other numbers alone. A date whose day, month or year is missing or unclear stays as written.',
       'R24. SAME TEXT IN TWO LANGUAGES: if ONE entry contains the same word or sentence twice, once in one language and once in another (for example the English "Expiry Date" next to its Arabic equivalent, or the same sentence in Arabic and in English), then after translating into ' + targetLanguage + ' both copies would be identical - keep it ONCE in translated_text. This applies only inside one entry; two separate entries with identical text are both kept (R9). Text that merely has a similar meaning but adds or changes information is not a duplicate.',
       'R30. NAMES, LAWS, ODD FIGURES AND IDIOMS: (a) A company\'s registered name is a proper name: write it exactly as the source writes it, letter for letter, with its legal form (Kft., Zrt., GmbH, S.A., Ltda., LLC, Ltd. and the like) kept as written - never translate the words of the name, never expand a legal-form abbreviation into words, and never add a second legal form ("Limited Liability Company" AND "Limited" for one company). Only names of authorities, courts and public bodies are translated. (b) A law, decree or code that the source cites by number and year keeps that citation exactly; translate its title only from the words the source gives, never replace it with another law whose name looks similar and never guess a title. When the source gives only an abbreviation or short form of a law, keep it as written. (c) A figure that is written oddly in the source (misplaced separators, or an amount in figures that does not agree with the same amount in words) is copied exactly as the source writes it: do not repair it, recalculate it or choose between the two, and translate the words as written. (d) A colloquial or figurative verb or phrase of the source is written as the standard contract wording for what it means, never word for word (a deposit that the tenant may not use up against the rent is "may not be set off against rent", not "lived off").',
-      'R31. QUALIFIERS, AMBIGUITY AND SOURCE ERRORS: (a) Keep every qualifier and condition word with its full force: "subject to", "provided that", "unless otherwise agreed", "notwithstanding", "without prejudice to", "except where" and their equivalents in the source language - never drop, soften or move them to another clause, and keep a negative, an exception and a conditional obligation exactly as strong as the source. (b) Where the source is ambiguous, keep it ambiguous; do not pick an interpretation. (c) Keep the kind of day and the length of every period as written (calendar days, business days, working days, months, years, notice periods); never convert one into another. (d) Keep the capitalization of a defined term (Landlord, Tenant, Premises, Lease) the same everywhere. (e) Never silently correct a mistake of the source (a wrong clause number, a date that does not fit its period, a figure that does not fit its words): translate it as written. (f) A legal concept of the source country is never replaced by the concept of another legal system; use the closest neutral English term, and keep the source term in brackets after it only when no English term carries the same meaning.'
+      'R31. QUALIFIERS, AMBIGUITY AND SOURCE ERRORS: (a) Keep every qualifier and condition word with its full force: "subject to", "provided that", "unless otherwise agreed", "notwithstanding", "without prejudice to", "except where" and their equivalents in the source language - never drop, soften or move them to another clause, and keep a negative, an exception and a conditional obligation exactly as strong as the source. (b) Where the source is ambiguous, keep it ambiguous; do not pick an interpretation. (c) Keep the kind of day and the length of every period as written (calendar days, business days, working days, months, years, notice periods); never convert one into another. (d) Keep the capitalization of a defined term (Landlord, Tenant, Premises, Lease) the same everywhere. (e) Never silently correct a mistake of the source (a wrong clause number, a date that does not fit its period, a figure that does not fit its words): translate it as written. (f) A legal concept of the source country is never replaced by the concept of another legal system; use the closest neutral English term, and keep the source term in brackets after it only when no English term carries the same meaning. (g) DAMAGED SCAN TEXT: text read from a scan can contain letters that are not a real word of the source language (a word glued together from two words, letters lost under a stamp, a stray number or fragment from handwriting). Never copy such a fragment into the English as if it were a word. Where the surrounding sentence makes the meaning clear, translate the meaning; where it does not, write [illegible] in its place, and report it in source_issues.'
     ];
   }
 
@@ -9061,12 +9121,42 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
         if (!words.length || !/^\p{Ll}/u.test(words[0])) return;
         last._carry = words; carryGroup = { g: first.g, toks: toks };
       })();
+      // sticky notes: the page's own picture of the note is put back (the covers of the lines under it wiped it)
+      const noteList = noteRectsByPage.get(pageNum) || [];
+      const noteDraws = [];
+      for (let ni = 0; ni < noteList.length; ni++) {
+        const nr0 = noteList[ni];
+        const px0 = Math.max(0, Math.floor(nr0.x * pd.sx * SAMPLE_SCALE)), py0 = Math.max(0, Math.floor(nr0.yTop * pd.sy * SAMPLE_SCALE));
+        const pw0 = Math.min(canvas.width - px0, Math.ceil(nr0.w * pd.sx * SAMPLE_SCALE)), ph0 = Math.min(canvas.height - py0, Math.ceil(nr0.h * pd.sy * SAMPLE_SCALE));
+        if (pw0 < 4 || ph0 < 4) continue;
+        const cc = document.createElement('canvas'); cc.width = pw0; cc.height = ph0;
+        const cid = ctx.getImageData(px0, py0, pw0, ph0), cd = cid.data;
+        // only the paper (and the ink on it) is put back: what is reached from the crop's edge through pixels that are not note paper is page, and stays transparent
+        const isPaper = function (o) { const mx = Math.max(cd[o], cd[o + 1], cd[o + 2]), mn = Math.min(cd[o], cd[o + 1], cd[o + 2]); return mx - mn >= 70 && (0.299 * cd[o] + 0.587 * cd[o + 1] + 0.114 * cd[o + 2]) >= 150; };
+        const outside = new Uint8Array(pw0 * ph0), stack = [];
+        const seed = function (x, y) { const k = y * pw0 + x; if (!outside[k] && !isPaper(k * 4)) { outside[k] = 1; stack.push(k); } };
+        for (let x = 0; x < pw0; x++) { seed(x, 0); seed(x, ph0 - 1); }
+        for (let y = 0; y < ph0; y++) { seed(0, y); seed(pw0 - 1, y); }
+        while (stack.length) {
+          const k = stack.pop(), x = k % pw0, y = (k - x) / pw0;
+          if (x > 0) seed(x - 1, y); if (x < pw0 - 1) seed(x + 1, y); if (y > 0) seed(x, y - 1); if (y < ph0 - 1) seed(x, y + 1);
+        }
+        for (let k = 0; k < outside.length; k++) if (outside[k]) cd[k * 4 + 3] = 0;
+        cc.getContext('2d').putImageData(cid, 0, 0);
+        const b64 = cc.toDataURL('image/png').split(',')[1];
+        const bin0 = atob(b64), by0 = new Uint8Array(bin0.length);
+        for (let q = 0; q < bin0.length; q++) by0[q] = bin0.charCodeAt(q);
+        const emb0 = await doc.embedPng(by0);
+        noteDraws.push({ emb: emb0, x: px0 / SAMPLE_SCALE, y: pd.ph - (py0 + ph0) / SAMPLE_SCALE, w: pw0 / SAMPLE_SCALE, h: ph0 / SAMPLE_SCALE, });
+      }
+      const drawNotes = function () { noteDraws.forEach(function (n) { page.drawImage(n.emb, { x: n.x, y: n.y, width: n.w, height: n.h }); }); };
       placements.forEach(function (p) {
         if (p._rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, p._rot.matrix));
         drawPlacement(page, pd.ph, p, fonts);
         if (carryGroup && p._carryTaken > 0) { carryGroup.g.translated_text = carryGroup.toks.slice(p._carryTaken).join(' '); carryGroup = null; }
         if (p._rot) page.pushOperators(P.popGraphicsState());
       });
+      drawNotes();   // the note lies over the printed text on the page, so it is put back on top of the translation
       log('Page ' + pageNum + ': ' + coverBoxes.length + ' original line(s) covered, ' + placements.length + ' translated block(s) written.');
     }
     emitProgress('write', pageNumbers.length, pageNumbers.length);

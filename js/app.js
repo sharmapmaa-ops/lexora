@@ -1715,7 +1715,7 @@
                 const files = serviceId === 'translation' ? getMyTranslationFiles() : getMyLeaseFiles();
                 const file = files.find(f => String(f.id) === String(fileId));
                 const code = (file && file.errorCode) || (file && file.errorReason ? window.lxErrorCode(file.errorReason) : 'LX-UNKNOWN');
-                showMessage('❌ Error', 'Error code: ' + code, ['OK']);
+                showMessage('❌ Error', 'Error code: ' + code + (file && file.supportTicketId ? '<br>Support ticket: ' + file.supportTicketId : ''), ['OK']);
             };
 
             // ============================================================
@@ -2771,6 +2771,9 @@
                     }
 
                     file.status = 'processing';
+                    file._logStart = _nextActivityEntryId;   // the activity log of this run starts here (for the automatic support ticket)
+                    file.supportTicketId = null;
+                    _currentFileExtraIdx = [];
                     completedAgentIds.clear();
                     processState.runIndex = (processState.runIndex || 0) + 1;
                     file.batchLabel = `File(${processState.runIndex}/${processState.totalInBatch || processState.runIndex}): `;
@@ -3263,6 +3266,8 @@
                                 addActivity('translation', `${fl}File Processing > ${file.name} > Aborted [${file.errorCode}]: ${file.errorReason}`, 'Failed');
                                 refreshServicePage('translation');
                                 persistServiceFiles('translation');
+                                translationSupportFiles[file.id] = _currentFileExtraIdx.map(function (i) { return _translationExtraFiles[i]; }).filter(Boolean);
+                                if (window.lxAutoSupportTicket) window.lxAutoSupportTicket(file);
                                 continue;
                             }
                             file.progress = '85';   // extraction/translation done -> building output
@@ -3371,6 +3376,8 @@
                             `${file.batchLabel || ''}File Processing > ${file.name} > Aborted [${file.errorCode}]: ${file.errorReason}`, 'Failed');
                         refreshServicePage('translation');
                         persistServiceFiles('translation');
+                        translationSupportFiles[file.id] = _currentFileExtraIdx.map(function (i) { return _translationExtraFiles[i]; }).filter(Boolean);
+                        if (window.lxAutoSupportTicket) window.lxAutoSupportTicket(file);
                     } finally {
                         if (_holdKey) { releaseCharge(_holdKey); _holdKey = null; }   // stopped or failed: the hold never stays
                         // the uploaded copy on the server is not kept: finished, failed or stopped, it is removed now
@@ -6311,6 +6318,65 @@
                     return false;
                 }
             }
+
+            // A translation stopped by a problem on our side (anything except scanning, encryption / password, a stop by the user or the
+            // user's own connection/session): a support ticket is created by itself and everything the file produced so far goes to
+            // Support as ONE zip - source PDF, every file made so far (searchable PDF, response JSON, ...), the activity log of this run
+            // and the error. The user is told in plain words.
+            const LX_NO_AUTO_TICKET = ['LX-PDF-PASSWORD', 'LX-PDF-ENCRYPTED', 'LX-OCR-FAILED', 'LX-STOPPED', 'LX-STOPPED-BY-USER', 'LX-FILE-MISSING',
+                'LX-FILE-TOO-BIG', 'LX-NETWORK', 'LX-AUTH-SESSION', 'LX-LEASE-DUPLICATE-NAME', 'LX-LEASE-DUPLICATE-CONTENT', 'LX-LEASE-NOT-A-LEASE'];
+            window.lxAutoSupportTicket = async function (file) {
+                try {
+                    if (!file || file.supportTicketId || !window.JSZip) return;
+                    const code = file.errorCode || window.lxErrorCode(file.errorReason);
+                    if (LX_NO_AUTO_TICKET.indexOf(code) !== -1) return;
+                    const logLines = translationActivityLog.filter(function (e) { return e.userId === CURRENT_USER_ID && e.id >= (file._logStart || 0); }).reverse()
+                        .map(function (e) { return e.time + ' | ' + String(e.activity).replace(/<[^>]*>/g, '') + ' | ' + e.result; });
+                    const info = 'File: ' + file.name + '\r\nError code: ' + code + '\r\nReason: ' + (file.errorReason || '-') + '\r\nTime: ' + new Date().toISOString() + '\r\nUser id: ' + CURRENT_USER_ID + '\r\n';
+                    const build = async function (withExtras, withSource) {
+                        const zip = new JSZip();
+                        const used = {};
+                        const add = function (name, data) {
+                            if (!data) return;
+                            let n = name, i = 1;
+                            while (used[n.toLowerCase()]) { i++; n = name.replace(/(\.[^.]*)?$/, ' (' + i + ')$1'); }
+                            used[n.toLowerCase()] = true;
+                            zip.file(n, data);
+                        };
+                        add('Error.txt', info);
+                        add('Activity_Log.txt', logLines.join('\r\n'));
+                        if (withSource) add(file.name, translationFileBlobs[file.id]);
+                        if (withExtras) (translationSupportFiles[file.id] || []).forEach(function (f) { add(f.name, f.blob); });
+                        return { blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }), count: Object.keys(used).length };
+                    };
+                    let built = await build(true, true);
+                    if (built.blob.size > SUPPORT_FILES_MAX_BYTES) built = await build(false, true);
+                    if (built.blob.size > SUPPORT_FILES_MAX_BYTES) built = await build(false, false);
+                    const now = new Date();
+                    const ticketId = generateNextSupportId();
+                    file.supportTicketId = ticketId;
+                    const subject = 'Translation stopped [' + code + ']: ' + file.name;
+                    const message = 'The translation of this file stopped by itself (error code ' + code + '). This ticket was created automatically; the source file, the files made so far, the activity log and the error are in the attached zip.';
+                    contactSubmissions.push({
+                        id: ticketId, userId: CURRENT_USER_ID, date: localDateStr(now),
+                        time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+                        type: 'Query', subject: subject,
+                        message: message + '\n\n\ud83d\udcce Zip e-mailed to Support (' + built.count + ' files).',
+                        status: 'Pending', response: '-'
+                    });
+                    persistContactSubmissions();
+                    const base = String(file.name).replace(/\.[^.]+$/, '');
+                    const ok = await mailFilesToSupport(ticketId, 'Query', subject, message, [{ name: base + '_support_files.zip', blob: built.blob }]);
+                    sendContactAcknowledgementEmail(ticketId, 'Query', subject, message);
+                    addNotification('Support ticket ' + ticketId + ' ("' + subject + '") was created.');
+                    addActivity('translation', (file.batchLabel || '') + 'System > Support ticket ' + ticketId + ' created automatically' + (ok ? ' - files sent to Support' : ' - files could not be e-mailed'), ok ? 'Info' : 'Failed');
+                    refreshServicePage('translation');
+                    persistServiceFiles('translation');
+                    if (ok) showMessage('\ud83c\udfab Sent to Support', 'We could not finish "' + escapeHtml(file.name) + '". Error code: <strong>' + code + '</strong>.<br><br>Your file and all its details were sent to our support team automatically (ticket <strong>' + ticketId + '</strong>). We will find the reason for the error and get back to you.', ['OK']);
+                } catch (err) {
+                    console.error('Automatic support ticket failed:', err);
+                }
+            };
 
             // Translation > Action column: all files of one document (source PDF, final output and every supporting file)
             // go into ONE zip, a ticket is created and the zip is e-mailed to Support.

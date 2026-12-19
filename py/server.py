@@ -3169,6 +3169,14 @@ def _build_receipt_pdf(company_name, logo_path, user, txn):
     story.append(Paragraph("If you have any questions, feel free to contact us.",
                             ParagraphStyle("RcptFooterNote", parent=label_style, alignment=1, fontSize=9.5,
                                            textColor=colors.HexColor(_TEXT_MUTED))))
+    # Exemption note (same wording as the DeepL invoice) - printed at the bottom of every receipt.
+    story.append(Spacer(1, 14))
+    story.append(Paragraph("<b>EXEMPTION NOTE</b>",
+                            ParagraphStyle("RcptExemptHead", parent=label_style, fontSize=8.5, leading=11, leftIndent=0.17 * inch,
+                                           textColor=colors.HexColor(_TEXT_DARK))))
+    story.append(Paragraph("The buyer is responsible for taxation of the service provided (reverse charge).",
+                            ParagraphStyle("RcptExemptText", parent=label_style, fontSize=8.5, leading=11, leftIndent=0.17 * inch,
+                                           textColor=colors.HexColor(_TEXT_DARK))))
 
     def _draw_footer(canvas_obj, doc):
         width, _ = A4
