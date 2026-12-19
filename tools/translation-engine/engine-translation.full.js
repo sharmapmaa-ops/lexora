@@ -27,11 +27,17 @@
   // A temporary failure of a translation call (no connection, timeout, rate limit 429, server error 5xx) is retried with a growing
   // wait; when every try fails and a backup model (another provider) is set, the call is tried with that model.
   let _backupModel = '';
-  let _retryDelays = [1000, 3000, 8000];
+  let _retryDelays = [1000, 3000, 8000, 15000, 30000];
   function setBackupModel(m) { _backupModel = String(m || '').trim(); }
   function setRetryDelays(list) { _retryDelays = Array.isArray(list) ? list.slice() : _retryDelays; }
   const _sleep = function (ms) { return new Promise(function (res) { setTimeout(res, ms); }); };
   const _isTemporaryStatus = function (st) { return st === 408 || st === 425 || st === 429 || st >= 500; };
+  // OpenRouter answers 402 "in-flight budget exhausted" when many calls run at once and the credit is reserved by the calls still running:
+  // it clears by itself once they finish, so it is waited out like a 429. A 402 without that text (credit really used up) stays an error.
+  async function _isInFlightBudget(r) {
+    if (!r || r.status !== 402) return false;
+    try { return /in[-_ ]flight/i.test(await r.clone().text()); } catch (e) { return false; }
+  }
   let _abort = null;
   function _newAbort() { _abort = (typeof AbortController !== 'undefined') ? new AbortController() : null; return _abort; }
   function abortRun() { try { if (_abort) _abort.abort(); } catch (e) {} }
@@ -164,7 +170,7 @@
       for (let i = 0; i <= _retryDelays.length; i++) {
         try {
           const r = await _visionFetch(body);
-          if (r.ok || !_isTemporaryStatus(r.status)) return r;
+          if (r.ok || (!_isTemporaryStatus(r.status) && !(await _isInFlightBudget(r)))) return r;
           lastResp = r; lastErr = null;
           log('API Call #' + seq + ' > ' + what + ': HTTP ' + r.status + (i < _retryDelays.length ? ' - trying again in ' + (_retryDelays[i] / 1000) + ' s (' + (i + 1) + '/' + _retryDelays.length + ')' : ' - no tries left for model ' + body.model), 'warn');
         } catch (e) {
@@ -180,7 +186,7 @@
     }
     let resp = null, failure = null;
     try { resp = await tries(reqBody); } catch (e) { failure = e; }
-    const failed = failure || (resp && !resp.ok && _isTemporaryStatus(resp.status));
+    const failed = failure || (resp && !resp.ok && (_isTemporaryStatus(resp.status) || await _isInFlightBudget(resp)));
     if (failed && _backupModel && _backupModel !== reqBody.model && !aborted()) {
       log('API Call #' + seq + ' > ' + what + ': model ' + reqBody.model + ' did not answer - using the backup model ' + _backupModel + '.', 'warn');
       try { return await tries(Object.assign({}, reqBody, { model: _backupModel })); } catch (e2) { if (!failure) failure = e2; else failure = e2; }
@@ -7945,6 +7951,22 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
     return removed;
   }
 
+  // A PDF that is encrypted (owner password / permissions only) cannot be loaded by pdf-lib: the server saves it again without the encryption.
+  async function unlockPdfIfEncrypted(buf) {
+    try { await PDFLib.PDFDocument.load(buf.slice(0)); return buf; }
+    catch (e) { if (!/encrypted/i.test(String(e && e.message || e))) return buf; }
+    log('The PDF is encrypted - removing the protection first...');
+    const bytes = new Uint8Array(buf); let bin = '';
+    for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    const fetcher = window.authFetch || window.fetch;
+    const r = await fetcher('/api/translation/decrypt-pdf', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pdfBase64: btoa(bin) }) });
+    const d = await r.json();
+    if (!d || !d.ok) throw new Error((d && d.error) || 'The encrypted PDF could not be opened.');
+    const raw = atob(d.pdfBase64); const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out.buffer;
+  }
+
   async function normalizePageRotation(buf) {
     const doc = await PDFLib.PDFDocument.load(buf);
     const pages = doc.getPages();
@@ -9278,7 +9300,7 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
     const keepOriginal = !targetLang || String(targetLang).toLowerCase() === 'original';
     const model = opts.model || (window.COMPANY_INFO && window.COMPANY_INFO.textExtractionModel) || '';   // empty: server default
     setBackupModel('__server_backup__');   // the server swaps this for OPENROUTER_BACKUP_MODEL (if it is set)
-    let work = await file.arrayBuffer();
+    let work = await unlockPdfIfEncrypted(await file.arrayBuffer());
     try {
       const turned = await normalizePageRotation(work.slice(0));
       if (turned) { work = turned; log('Turned page(s) were set upright first (page rotation / sideways text baked into the page).'); }
@@ -9317,7 +9339,7 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
     resetApiCalls();
     setBackupModel('__server_backup__');
     const model = opts.model || (window.COMPANY_INFO && window.COMPANY_INFO.textExtractionModel) || '';
-    let work = await file.arrayBuffer();
+    let work = await unlockPdfIfEncrypted(await file.arrayBuffer());
     try {
       const turned = await normalizePageRotation(work.slice(0));
       if (turned) { work = turned; log('Turned page(s) were set upright first.'); }

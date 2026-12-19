@@ -4266,6 +4266,7 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/admin/solution-lab/apply": self._handle_admin_solution_lab_apply,
             "/api/translation/docx-to-pdf": self._handle_translation_docx_to_pdf,
             "/api/tools/word-to-pdf": self._handle_tools_word_to_pdf,
+            "/api/translation/decrypt-pdf": self._handle_translation_decrypt_pdf,
             "/api/test/aspose-translate": self._handle_aspose_test_translate,
             "/api/ocr/process-router": self._handle_ocr_process_router,
             "/api/ocr/analyze-strategy": self._handle_ocr_analyze_strategy,
@@ -7181,6 +7182,29 @@ class Handler(SimpleHTTPRequestHandler):
             }
         except Exception as err:
             return 200, {"ok": False, "error": "Word to PDF failed: " + str(err)[:300]}
+
+    def _handle_translation_decrypt_pdf(self, body):
+        """An encrypted PDF (owner password / permissions only, opens without a password) is saved again without the
+        encryption so the translation engine can read it. A PDF that needs a password to open is refused."""
+        pdf_b64 = body.get("pdfBase64")
+        if not pdf_b64 or not isinstance(pdf_b64, str):
+            return 200, {"ok": False, "error": "No PDF file was received."}
+        if len(pdf_b64) * 3 // 4 > TRANSLATION_MAX_BYTES * 2:
+            return 200, {"ok": False, "error": "The file is too large."}
+        try:
+            import io
+            pdf_bytes = base64.b64decode(pdf_b64)
+            from pypdf import PdfReader, PdfWriter
+            reader = PdfReader(io.BytesIO(pdf_bytes))
+            if reader.is_encrypted:
+                if not reader.decrypt(""):
+                    return 200, {"ok": False, "error": "This PDF is password protected. Please remove the password and upload it again."}
+            writer = PdfWriter(clone_from=reader)
+            out = io.BytesIO()
+            writer.write(out)
+            return 200, {"ok": True, "pdfBase64": base64.b64encode(out.getvalue()).decode()}
+        except Exception as err:
+            return 200, {"ok": False, "error": "The PDF could not be unlocked: " + str(err)[:200]}
 
     def _handle_aspose_test_translate(self, body):
         """ADMIN TEST ROUTE - see py/aspose_test_pipeline.py's module
