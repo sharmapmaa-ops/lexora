@@ -1693,6 +1693,7 @@
                 const rules = [
                     [/password.protected|needs a password/i, 'LX-PDF-PASSWORD'],
                     [/is encrypted|could not be unlocked/i, 'LX-PDF-ENCRYPTED'],
+                    [/invalid pdf structure|EOF marker not found|Stream has ended unexpectedly|Missing PDF header/i, 'LX-PDF-INVALID'],
                     [/in[-_ ]flight/i, 'LX-AI-BUDGET-INFLIGHT'],
                     [/HTTP 402|insufficient|exceed your available credits|requires more credits/i, 'LX-AI-CREDITS'],
                     [/HTTP 429|rate.?limit/i, 'LX-AI-RATE-LIMIT'],
@@ -1715,7 +1716,9 @@
                 const files = serviceId === 'translation' ? getMyTranslationFiles() : getMyLeaseFiles();
                 const file = files.find(f => String(f.id) === String(fileId));
                 const code = (file && file.errorCode) || (file && file.errorReason ? window.lxErrorCode(file.errorReason) : 'LX-UNKNOWN');
-                showMessage('❌ Error', 'Error code: ' + code + (file && file.supportTicketId ? '<br>Support ticket: ' + file.supportTicketId : ''), ['OK']);
+                // a few errors are the user's own to fix: they get only the plain message (the code stays in the Activity Log)
+                const userMsg = { 'LX-PDF-PASSWORD': 'This PDF is password protected. Please remove the password and upload it again.', 'LX-PDF-INVALID': 'Invalid PDF structure' }[code];
+                showMessage('❌ Error', (userMsg ? userMsg : 'Error code: ' + code) + (file && file.supportTicketId ? '<br>Support ticket: ' + file.supportTicketId : ''), ['OK']);
             };
 
             // ============================================================
@@ -3264,6 +3267,8 @@
                                 file.errorCode = window.lxErrorCode(file.errorReason);
                                 updateActivity('translation', fileProcId, 'Failed', `${fl}File Processing > ${file.name}`);
                                 addActivity('translation', `${fl}File Processing > ${file.name} > Aborted [${file.errorCode}]: ${file.errorReason}`, 'Failed');
+                                // the reserved charge goes back: this is the last line of the failed file's log
+                                if (_holdKey) { releaseCharge(_holdKey); _holdKey = null; addActivity('translation', `${fl}System > Charge Released > hold removed, nothing deducted`, 'Info'); }
                                 refreshServicePage('translation');
                                 persistServiceFiles('translation');
                                 translationSupportFiles[file.id] = _currentFileExtraIdx.map(function (i) { return _translationExtraFiles[i]; }).filter(Boolean);
@@ -6323,7 +6328,7 @@
             // user's own connection/session): a support ticket is created by itself and everything the file produced so far goes to
             // Support as ONE zip - source PDF, every file made so far (searchable PDF, response JSON, ...), the activity log of this run
             // and the error. The user is told in plain words.
-            const LX_NO_AUTO_TICKET = ['LX-PDF-PASSWORD', 'LX-PDF-ENCRYPTED', 'LX-OCR-FAILED', 'LX-STOPPED', 'LX-STOPPED-BY-USER', 'LX-FILE-MISSING',
+            const LX_NO_AUTO_TICKET = ['LX-PDF-PASSWORD', 'LX-PDF-ENCRYPTED', 'LX-PDF-INVALID', 'LX-OCR-FAILED', 'LX-STOPPED', 'LX-STOPPED-BY-USER', 'LX-FILE-MISSING',
                 'LX-FILE-TOO-BIG', 'LX-NETWORK', 'LX-AUTH-SESSION', 'LX-LEASE-DUPLICATE-NAME', 'LX-LEASE-DUPLICATE-CONTENT', 'LX-LEASE-NOT-A-LEASE'];
             window.lxAutoSupportTicket = async function (file) {
                 try {
