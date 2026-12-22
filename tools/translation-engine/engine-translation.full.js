@@ -8503,6 +8503,27 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
           });
         });
       })();
+      // Reviewer for marks that are not typed text, whatever their size: (a) a short piece (3 words at most) of CLEARLY COLOURED ink set 1.5 times larger than the typed text (a logo's lettering) on a page
+      // whose typed text is neutral grey-black, and (b) a short piece of very LIGHT ink set larger than the typed text (a watermark). Both are
+      // left as they are - not translated, and so nothing is written over them.
+      let markCount = 0;
+      (function () {
+        const rgb = function (b) { const c = String(b.color || '000000'); return [0, 2, 4].map(function (i) { return parseInt(c.substr(i, 2), 16) || 0; }); };
+        pageNumbers.forEach(function (pn) {
+          const all = [];
+          pageData.get(pn).pageRegions.forEach(function (r) { (r.blue_boxes || []).forEach(function (b) { if (b.pic && norm(b.text) && b.fontSize > 0) all.push(b); }); });
+          const neutral = all.filter(function (b) { const v = rgb(b); return Math.max.apply(null, v) - Math.min.apply(null, v) <= 30; });
+          if (neutral.length < 5) return;
+          const sz = neutral.map(function (b) { return b.fontSize; }).sort(function (a, b) { return a - b; });
+          const body = sz[Math.floor((sz.length - 1) / 2)];
+          all.forEach(function (b) {
+            if (drop.has(b) || words(b.text) > 3) return;
+            const v = rgb(b), sat = Math.max.apply(null, v) - Math.min.apply(null, v), lum = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
+            if ((sat >= 48 && lum < 200 && b.fontSize >= 1.5 * body) || (sat <= 30 && lum >= 185 && b.fontSize >= 1.5 * body)) { drop.add(b); markCount++; }
+          });
+        });
+      })();
+      if (markCount) log(markCount + ' logo / seal / watermark piece(s) (coloured or very light ink on a neutral text page) are left as they are - not translated.');
       // OCR garbage of the picture (a stroke, a stamp edge, handwriting read as letters), whatever its size: a SHORT piece that has a symbol
       // no ordinary text has in it ("S %swsaa", "~wwaw", "DE»84 O") or a few one/two-letter "words" without a digit ("ww w- a"), and no
       // real word (no run of 4 letters). It is not text to translate; it is left as it is.
@@ -8535,7 +8556,7 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
         pd.pageRegions = pd.pageRegions.filter(function (r) { return r.region_type === 'red' || (r.blue_boxes && r.blue_boxes.length > 0); });
       });
       if (noiseCount) log(noiseCount + ' oversized OCR fragment(s) lying on text (stamp / watermark / handwriting read as letters) are left as they are - not translated.');
-      if (drop.size - stampCount - noiseCount > 0) log((drop.size - stampCount - noiseCount) + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
+      if (drop.size - stampCount - noiseCount - markCount > 0) log((drop.size - stampCount - noiseCount - markCount) + ' text mark(s) repeated on several pages of a picture (logo / letterhead / stamp) are kept as they are.');
       if (stampCount) log(stampCount + ' stamp / seal text region(s) (coloured ink, smaller than the typed text) are left exactly as they are - not translated.');
     })();
     log('Layout detected: ' + pageNumbers.length + ' page(s), ' + pageNumbers.reduce(function (n, pn) { return n + pageData.get(pn).pageRegions.reduce(function (m, r) { return m + (r.blue_boxes || []).length; }, 0); }, 0) + ' text box(es).');
@@ -8793,8 +8814,16 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
       });
       return worst;
     };
+    // 0. a block whose text runs below the region it came from (more lines than the source had room for) is set smaller (down to 80 %) until it
+    //    fits that region; this is what keeps a long translation from running into the block below
+    list.forEach(function (p) {
+      const orig = p._origFs || (p._origFs = p.fontSize);
+      const lastBot = function () { const bx = boxesOf(p); return bx[bx.length - 1].yBot; };
+      let n = 0;
+      while (lastBot() > p.yTop + p.h * 1.05 + 1 && n < 8 && p.fontSize * 0.97 >= 0.8 * orig) { p.fontSize *= 0.97; boxes.delete(p); n++; }
+    });
     let found = 0, fixed = 0;
-    for (let pass = 0; pass < 4; pass++) {
+    for (let pass = 0; pass < 8; pass++) {
       let changed = false;
       list.sort(function (a, b) { return a.yTop - b.yTop; });
       for (let i = 0; i < list.length; i++) {
@@ -8824,7 +8853,16 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
       }
       if (!changed) break;
     }
-    return { found: found, fixed: fixed };
+    // final check after all changes: whatever still collides is counted (a moved or resized block can itself cause a new collision)
+    let left = 0;
+    list.sort(function (a, b) { return a.yTop - b.yTop; });
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if (list[j].yTop >= list[i].yTop + list[i].h + 3 * list[i].fontSize + 400) break;
+        if (clash(list[i], list[j]) > 0) left++;
+      }
+    }
+    return { found: found, fixed: fixed, left: left };
   }
 
   function drawPlacement(page, ph, p, fonts) {
@@ -9256,7 +9294,7 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
         noteDraws.push({ emb: emb0, x: px0 / SAMPLE_SCALE, y: pd.ph - (py0 + ph0) / SAMPLE_SCALE, w: pw0 / SAMPLE_SCALE, h: ph0 / SAMPLE_SCALE, });
       }
       const drawNotes = function () { noteDraws.forEach(function (n) { page.drawImage(n.emb, { x: n.x, y: n.y, width: n.w, height: n.h }); }); };
-      try { const rv = reviewPlacementOverlaps(placements, pd.ph, fonts); if (rv.found) log('Page ' + pageNum + ': review - ' + rv.found + ' overlapping text block(s) found, ' + rv.fixed + ' fixed by size / position.'); } catch (rvErr) { log('Page ' + pageNum + ': overlap review skipped (' + (rvErr && rvErr.message) + ')'); }
+      try { const rv = reviewPlacementOverlaps(placements, pd.ph, fonts); if (rv.found) log('Page ' + pageNum + ': review - ' + rv.found + ' overlapping text block(s) found, ' + rv.fixed + ' fixed by size / position' + (rv.left ? ', ' + rv.left + ' still touching after the final check.' : '; final check: none left.')); } catch (rvErr) { log('Page ' + pageNum + ': overlap review skipped (' + (rvErr && rvErr.message) + ')'); }
       placements.forEach(function (p) {
         if (p._rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, p._rot.matrix));
         drawPlacement(page, pd.ph, p, fonts);
