@@ -2680,7 +2680,8 @@ Return ONLY this JSON shape, nothing else, no commentary:
           const pageFloorPt = pd.ph > 0 ? pd.ph * 0.94 - yTopPt : Infinity;
           if (roomPt > hPt) hPt = Math.max(hPt, Math.min(roomPt, 1.6 * hPt + 4, pageFloorPt));
         }
-        const styledSpans = buildStyledSpansFromMarkup(text, fmt);
+        // a list bullet the OCR read as a tiny middle dot (or another dot-like mark) is written as a proper round bullet
+        const styledSpans = buildStyledSpansFromMarkup(String(text).replace(/^(\s*(?:<[^>]+>\s*)*)[\u00B7\u2219\u2027\u22C5\u2022]\s+/, '$1\u2022 '), fmt);
         // A single word / e-mail address / number (no whitespace) that is
         // wider than its box is never wrapped or shrunk: the box is widened
         // to fit it at its own font size, growing away from the side the
@@ -2809,7 +2810,10 @@ Return ONLY this JSON shape, nothing else, no commentary:
           // glyphs) must not set the size of the whole page. The page gets the median size, and no block is made larger than the size it fitted at.
           const sz = eligible.map(function (q) { return q.fontSize; }).sort(function (x, y) { return x - y; });
           const med = sz[Math.floor((sz.length - 1) / 2)];
-          eligible.forEach(function (q) { q.fontSize = Math.min(q.fontSize, med); });
+          // paragraphs of one source size that all fitted within about 15 % of each other get exactly one size (the smallest), so the page does not
+          // mix bigger and smaller body text; when the spread is wider, the smallest stays out of it and the median is used
+          const target = sz[0] >= 0.85 * mx ? sz[0] : med;
+          eligible.forEach(function (q) { q.fontSize = Math.min(q.fontSize, target); });
           return;
         }
         const m = Math.min.apply(null, eligible.map(function (q) { return q.fontSize; }));
@@ -8383,11 +8387,17 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
       const close = function (a, b, tol) { return Math.abs(a - b) <= tol; };
       const marks = [];   // { page, box, region }
       pageNumbers.forEach(function (pn) {
+        // the typical text size of the page: a short text set at 1.6 times that size or more (a logo's lettering) that repeats at the same place on other pages is a logo
+        const sizes0 = [];
+        pageData.get(pn).pageRegions.forEach(function (r) { (r.blue_boxes || []).forEach(function (b) { if (b.pic && b.fontSize > 0) sizes0.push(b.fontSize); }); });
+        sizes0.sort(function (a, b) { return a - b; });
+        const pageMed = sizes0.length >= 5 ? sizes0[Math.floor((sizes0.length - 1) / 2)] : 0;
         pageData.get(pn).pageRegions.forEach(function (r) {
           (r.blue_boxes || []).forEach(function (b) {
             if (!(b.pic || (r.region_type === 'rotated' && pageData.get(pn).textItems.some(function (it) { return it.pic; })))) return;
             if (r.region_type === 'rotated') marks.push({ page: pn, b: b, r: r, rot: true });
             else if (r.region_type === 'green' && words(b.text) <= 4 && !(/\p{L}{4,}/u.test(String(b.text || '').replace(/<[^>]*>/g, '')))) marks.push({ page: pn, b: b, r: r, rot: false });
+            else if (r.region_type === 'green' && pageMed > 0 && words(b.text) <= 3 && b.fontSize >= 1.6 * pageMed) marks.push({ page: pn, b: b, r: r, rot: false, logo: true });
           });
         });
       });
@@ -8447,6 +8457,15 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
           boxes.forEach(function (b) {
             const v = rgb(b), sat = Math.max.apply(null, v) - Math.min.apply(null, v), lum = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
             if (sat > 60 && lum < 170 && b.fontSize > 0 && b.fontSize <= 0.8 * body && !drop.has(b)) { drop.add(b); stampCount++; }
+          });
+          // Handwriting (a pen note beside a signature): read by the OCR as a few words set much LARGER than the typed text of the page, in an ink that
+          // is not the neutral grey-black of print. It is a picture of a person's hand, not text to translate: left as it is.
+          const allSizes = boxes.filter(function (b) { return b.fontSize > 0; }).map(function (b) { return b.fontSize; }).sort(function (a, b) { return a - b; });
+          if (allSizes.length < 3) return;
+          const med = allSizes[Math.floor((allSizes.length - 1) / 2)];
+          boxes.forEach(function (b) {
+            const v = rgb(b), sat = Math.max.apply(null, v) - Math.min.apply(null, v);
+            if (sat >= 12 && b.fontSize >= 1.6 * med && words(b.text) <= 8 && !drop.has(b)) { drop.add(b); stampCount++; }
           });
         });
       })();

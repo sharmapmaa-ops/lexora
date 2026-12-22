@@ -450,7 +450,9 @@
                 // plan, which blocks service use exactly like an expired
                 // one does - this used to silently return "not expired"
                 // (i.e. allowed) in that case, which was backwards.
-                if (!profileData || !profileData.plan || !profileData.planEndDate) return true;
+                // The Free plan has no validity: it never expires. A user on it uses services at the Free plan's rates from the wallet balance.
+                if (profileData && (!profileData.plan || profileData.plan === 'Free')) return false;
+                if (!profileData || !profileData.planEndDate) return true;
                 if (profileData.planStatus === 'Expired') return true;
                 const today = localDateStr();
                 return profileData.planEndDate < today;
@@ -6410,10 +6412,19 @@
                         if (out) add(out.name || 'Output.pdf', out.blob);
                         (translationSupportFiles[file.id] || []).forEach(function (f) { add(f.name, f.blob); });
                         if (!Object.keys(used).length) { showWarning('The files of this document are no longer available in this session.'); return; }
-                        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+                        let zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
                         if (zipBlob.size > SUPPORT_FILES_MAX_BYTES) {
-                            showWarning('The zip is ' + (zipBlob.size / 1048576).toFixed(1) + ' MB - too large to e-mail (limit 15 MB).');
-                            return;
+                            // Too big: leave out the supporting files first, then the final output; the source file stays.
+                            const small = new JSZip();
+                            const smallUsed = {};
+                            const addSmall = function (name, blob) { if (blob && !smallUsed[name.toLowerCase()]) { smallUsed[name.toLowerCase()] = true; small.file(name, blob); } };
+                            addSmall(file.name, translationFileBlobs[file.id]);
+                            zipBlob = await small.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+                            if (zipBlob.size > SUPPORT_FILES_MAX_BYTES) {
+                                showWarning('The zip is ' + (zipBlob.size / 1048576).toFixed(1) + ' MB - too large to e-mail (limit 15 MB).');
+                                return;
+                            }
+                            Object.keys(used).forEach(function (k) { if (!smallUsed[k]) delete used[k]; });
                         }
                         const now = new Date();
                         const ticketId = generateNextSupportId();
