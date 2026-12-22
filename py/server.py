@@ -711,7 +711,7 @@ def _find_or_create_oauth_user(email, first_name, last_name):
         "twoFactorAuth": "Yes", "emailVerified": "Yes", "mobileVerified": "No",
         "verificationMethod": "email", "sysConfig": "Desktop",
         "plan": "Free", "planStartDate": today.isoformat(),
-        "planEndDate": (today + datetime.timedelta(days=7)).isoformat(), "planStatus": "Active",
+        "planEndDate": "", "planStatus": "Active",
         "createdAt": datetime.datetime.utcnow().isoformat() + "Z",
         "accountType": "Personal",
     }
@@ -7519,7 +7519,7 @@ class Handler(SimpleHTTPRequestHandler):
             "twoFactorAuth": "Yes", "emailVerified": "No", "mobileVerified": "No",
             "verificationMethod": "email", "sysConfig": "Desktop",
             "plan": "Free", "planStartDate": today.isoformat(),
-            "planEndDate": (today + datetime.timedelta(days=7)).isoformat(), "planStatus": "Active",
+            "planEndDate": "", "planStatus": "Active",
             "createdAt": datetime.datetime.utcnow().isoformat() + "Z",
             "accountType": account_type,
         }

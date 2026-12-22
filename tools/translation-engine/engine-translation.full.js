@@ -8740,6 +8740,93 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
     page.drawText(text, { x: x, y: y, size: size, font: font, color: color });
   }
 
+  // The line boxes a placement really takes up on the page (the same wrapping drawPlacement uses): one { x0, x1, yTop, yBot } per line.
+  function placementLineBoxes(p, fonts) {
+    const fs = p.fontSize, lh = fs * 1.2;
+    const isRtl = p.direction === 'rtl';
+    const r0 = richCharsFromTranslatedParagraphs([p.spans]);
+    annotateShapedWidths(r0, function (rc) {
+      const f = fonts.fontFor(rc.ch, rc.bold, rc.italic);
+      return { shaped: fonts.isShaped(f), key: f,
+        wordWidth: function (t, size) { return f.widthOfTextAtSize(Array.from(t).map(function (c) { return fonts.drawable(f, c); }).join(''), size); },
+        widthOfTextAtSize: function (c, size) { return f.widthOfTextAtSize(fonts.drawable(f, c), size); } };
+    });
+    const measure = function (rc) { if (rc.wu != null) return rc.wu * fs; const f = fonts.fontFor(rc.ch, rc.bold, rc.italic); return f.widthOfTextAtSize(fonts.drawable(f, rc.ch), fs); };
+    const ind = isRtl ? 0 : (p.indentLeftPt || 0);
+    const availW = Math.max(4, p.w - ind);
+    const firstOffW = (!isRtl && !p.noWrap && p.firstLineOffsetPt > 0) ? Math.min(p.firstLineOffsetPt, availW * 0.9) : 0;
+    const lines = (firstOffW > 0)
+      ? wrapLogicalStringRichMultiWidth(r0, measure, function (i) { return i === 0 ? Math.max(4, availW - firstOffW) : availW; })
+      : wrapLogicalStringRich(r0, measure, p.noWrap ? 1e9 : availW);
+    return lines.map(function (lineChars, li) {
+      let width = 0;
+      lineChars.forEach(function (rc) { width += measure(rc); });
+      const firstOff = (!isRtl && li === 0) ? (p.firstLineOffsetPt || 0) : 0;
+      let x0;
+      if (p.align === 'right') x0 = p.x + p.w - width;
+      else if (p.align === 'center') x0 = p.x + (p.w - width) / 2;
+      else x0 = p.x + ind + firstOff;
+      let x1 = x0 + width;
+      if (p.align === 'both' && li < lines.length - 1) x1 = Math.max(x1, p.x + p.w);   // a justified line runs to the right margin
+      return { x0: x0, x1: x1, yTop: p.yTop + li * lh, yBot: p.yTop + (li + 1) * lh };
+    });
+  }
+
+  // Reviewer: before a page is written, the real line boxes of every translated block are compared with each other. Where two blocks lie on
+  // top of one another, the upper one is first set a little smaller (down to 80 % of its size) so it ends above the lower one; when that is
+  // not enough the lower block is moved down by what is left, as long as it stays on the page. Returns how many overlaps were found / fixed.
+  function reviewPlacementOverlaps(placements, ph, fonts) {
+    const list = placements.filter(function (p) { return !p._rot && p.spans && p.spans.length && p.fontSize > 0; });
+    const boxes = new Map();
+    const boxesOf = function (p) { if (!boxes.has(p)) boxes.set(p, placementLineBoxes(p, fonts)); return boxes.get(p); };
+    // the worst vertical overlap between a line of a and a line of b that also share horizontal ground (0 = no collision)
+    const clash = function (a, b) {
+      const la = Math.min(a.fontSize, b.fontSize) * 1.2;
+      let worst = 0;
+      boxesOf(a).forEach(function (x) {
+        boxesOf(b).forEach(function (y) {
+          const hx = Math.min(x.x1, y.x1) - Math.max(x.x0, y.x0);
+          if (hx <= 2) return;
+          const vy = Math.min(x.yBot, y.yBot) - Math.max(x.yTop, y.yTop);
+          if (vy > 0.3 * la && vy > worst) worst = vy;
+        });
+      });
+      return worst;
+    };
+    let found = 0, fixed = 0;
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      list.sort(function (a, b) { return a.yTop - b.yTop; });
+      for (let i = 0; i < list.length; i++) {
+        for (let j = i + 1; j < list.length; j++) {
+          const a = list[i], b = list[j];
+          if (b.yTop >= a.yTop + a.h + 3 * a.fontSize + 400) break;
+          let ov = clash(a, b);
+          if (!(ov > 0)) continue;
+          if (pass === 0) found++;
+          // 1. the lower block moves down (a few lines at most, and only while it stays on the page)
+          const origFs = a._origFs || (a._origFs = a.fontSize);
+          let tries = 0;
+          const lastBotOf = function (q) { const bx = boxesOf(q); return bx[bx.length - 1].yBot; };
+          if (lastBotOf(b) + ov + 1 <= ph * 0.98 && (b._shifted || 0) + ov + 1 <= 6 * b.fontSize) {
+            b.yTop += ov + 1; b._shifted = (b._shifted || 0) + ov + 1; boxes.delete(b); ov = clash(a, b);
+          }
+          // 2. otherwise the upper block is set a little smaller (down to 80 % of its size)
+          while (ov > 0 && tries < 6 && a.fontSize * 0.96 >= 0.8 * origFs) {
+            a.fontSize *= 0.96; boxes.delete(a); tries++;
+            ov = clash(a, b);
+          }
+          // 3. what is left: the lower block still moves down while it stays on the page
+          if (ov > 0 && lastBotOf(b) + ov + 1 <= ph * 0.98) { b.yTop += ov + 1; boxes.delete(b); ov = clash(a, b); }
+          if (tries > 0 || ov === 0) changed = true;
+          if (ov === 0) fixed++;
+        }
+      }
+      if (!changed) break;
+    }
+    return { found: found, fixed: fixed };
+  }
+
   function drawPlacement(page, ph, p, fonts) {
     const fs = p.fontSize, lh = fs * 1.2;
     const isRtl = p.direction === 'rtl';
@@ -9169,6 +9256,7 @@ function tagSignature(t) { return ((String(t || '').match(/<\/?[biu]>/g)) || [])
         noteDraws.push({ emb: emb0, x: px0 / SAMPLE_SCALE, y: pd.ph - (py0 + ph0) / SAMPLE_SCALE, w: pw0 / SAMPLE_SCALE, h: ph0 / SAMPLE_SCALE, });
       }
       const drawNotes = function () { noteDraws.forEach(function (n) { page.drawImage(n.emb, { x: n.x, y: n.y, width: n.w, height: n.h }); }); };
+      try { const rv = reviewPlacementOverlaps(placements, pd.ph, fonts); if (rv.found) log('Page ' + pageNum + ': review - ' + rv.found + ' overlapping text block(s) found, ' + rv.fixed + ' fixed by size / position.'); } catch (rvErr) { log('Page ' + pageNum + ': overlap review skipped (' + (rvErr && rvErr.message) + ')'); }
       placements.forEach(function (p) {
         if (p._rot) page.pushOperators(P.pushGraphicsState(), P.concatTransformationMatrix.apply(null, p._rot.matrix));
         drawPlacement(page, pd.ph, p, fonts);

@@ -1287,6 +1287,7 @@ VIRTUAL_TABLE_LABELS = {
 # ya screen-share me leak hona asaan hai, isliye server hi mask karta
 # hai - browser tak asli value jati hi nahi.
 MASKED_COLUMNS = {"password", "verification_code", "api_key", "apiKey"}
+YES_NO_COLUMNS = {"users": ("is_locked", "email_verified", "mobile_verified", "two_factor_auth")}
 
 # Har table ka primary key - update/delete WHERE clause banane ke liye.
 # Row identify karne ka yahi ekmatra tareeka hai. doc_* tables ka PK
@@ -1335,6 +1336,7 @@ def table_columns(name):
             )
             cols = cur.fetchall()
     pk = set(PRIMARY_KEYS.get(name, ()))
+    yes_no = YES_NO_COLUMNS.get(name, ())
     return [
         {
             "name": c["column_name"],
@@ -1342,6 +1344,8 @@ def table_columns(name):
             "nullable": c["is_nullable"] == "YES",
             "primaryKey": c["column_name"] in pk,
             "editable": c["column_name"] not in MASKED_COLUMNS,
+            # Yes/No columns are a drop-down (Yes / No), never free text such as true/false
+            "options": ["Yes", "No"] if c["column_name"] in yes_no else None,
         }
         for c in cols
     ]

@@ -4820,12 +4820,12 @@
                 const finalizeSwitch = () => {
                     const now = new Date();
                     const endDate = new Date(now);
-                    // Item 3 - Free is a 7-day trial-style period; every
-                    // paid plan renews monthly (30 days).
-                    const periodDays = plan.frequency === 'Daily' ? 1 : (plan.frequency === 'Yearly' ? 365 : (plan.name === 'Free' ? 7 : 30));
+                    // The Free plan has no validity (no end date); every paid plan renews monthly (30 days).
+                    const isFreePlan = plan.name === 'Free';
+                    const periodDays = plan.frequency === 'Daily' ? 1 : (plan.frequency === 'Yearly' ? 365 : 30);
                     endDate.setDate(endDate.getDate() + periodDays);
                     const startDateStr = localDateStr(now);
-                    const endDateStr = localDateStr(endDate);
+                    const endDateStr = isFreePlan ? '' : localDateStr(endDate);
                     profileData.plan = plan.name;
                     profileData.planStartDate = startDateStr;
                     profileData.planEndDate = endDateStr;
@@ -4846,12 +4846,12 @@
                     persistPlanHistory();
 
                     if (activeSubItemId === null && activeItemId === 'plans-offers') loadContent('plans-offers');
-                    addNotification(`Your plan was switched to ${plan.name} (valid through ${profileData.planEndDate}).`);
+                    addNotification(isFreePlan ? `Your plan was switched to ${plan.name}.` : `Your plan was switched to ${plan.name} (valid through ${profileData.planEndDate}).`);
                     if (profileData.email) {
                         sendGenericNotificationEmail(
                             profileData.email, `${profileData.firstName} ${profileData.lastName}`,
                             `You're now on the ${plan.name} plan`,
-                            `Your plan is now ${plan.name}. It's valid from ${profileData.planStartDate} to ${profileData.planEndDate}. ` +
+                            `Your plan is now ${plan.name}. ` + (isFreePlan ? '' : `It's valid from ${profileData.planStartDate} to ${profileData.planEndDate}. `) +
                             `Paid services are billed from your wallet balance at the ${plan.name} plan amounts.`,
                             null, null, CURRENT_USER_ID
                         );
@@ -6395,46 +6395,58 @@
                 if (!file) return;
                 if (!window.JSZip) { showWarning('The zip tool is not loaded. Please refresh the page and try again.'); return; }
                 showConfirm('\ud83c\udfab Send files to Support',
-                    'A support ticket will be created and the source file, the final output and all supporting files of "' + escapeHtml(file.name) + '" will be e-mailed to our team as one zip. Continue?',
+                    'A support ticket will be created for "' + escapeHtml(file.name) + '" and its files will be sent to our team. Continue?',
                     async function (confirmed) {
                         if (!confirmed) return;
-                        const zip = new JSZip();
-                        const used = {};
-                        const add = function (name, blob) {
-                            if (!blob) return;
-                            let n = name, i = 1;
-                            while (used[n.toLowerCase()]) { i++; n = name.replace(/(\.[^.]*)?$/, ' (' + i + ')$1'); }
-                            used[n.toLowerCase()] = true;
-                            zip.file(n, blob);
-                        };
-                        add(file.name, translationFileBlobs[file.id]);
+                        // The zip is made FIRST. What goes into it:
+                        //   normal: the searchable PDF (or the source PDF when there is none) + both JSON files (response + detection report)
+                        //           + the final output PDF + the With Box PDF + the activity log;
+                        //   when that is over the e-mail limit: only the searchable/source PDF + both JSON files + the activity log.
+                        const extras = translationSupportFiles[file.id] || [];
+                        const byKind = function (k) { return extras.filter(function (f) { return f.kind === k; }); };
+                        const searchable = byKind('Searchable PDF')[0];
+                        const sourceBlob = translationFileBlobs[file.id];
                         const out = translationBlobStore[file.id];
-                        if (out) add(out.name || 'Output.pdf', out.blob);
-                        (translationSupportFiles[file.id] || []).forEach(function (f) { add(f.name, f.blob); });
-                        if (!Object.keys(used).length) { showWarning('The files of this document are no longer available in this session.'); return; }
-                        let zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
-                        if (zipBlob.size > SUPPORT_FILES_MAX_BYTES) {
-                            // Too big: leave out the supporting files first, then the final output; the source file stays.
-                            const small = new JSZip();
-                            const smallUsed = {};
-                            const addSmall = function (name, blob) { if (blob && !smallUsed[name.toLowerCase()]) { smallUsed[name.toLowerCase()] = true; small.file(name, blob); } };
-                            addSmall(file.name, translationFileBlobs[file.id]);
-                            zipBlob = await small.generateAsync({ type: 'blob', compression: 'DEFLATE' });
-                            if (zipBlob.size > SUPPORT_FILES_MAX_BYTES) {
-                                showWarning('The zip is ' + (zipBlob.size / 1048576).toFixed(1) + ' MB - too large to e-mail (limit 15 MB).');
-                                return;
+                        const logLines = translationActivityLog.filter(function (e) { return e.userId === CURRENT_USER_ID && e.id >= (file._logStart || 0); }).reverse()
+                            .map(function (e) { return e.time + ' | ' + String(e.activity).replace(/<[^>]*>/g, '') + ' | ' + e.result; });
+                        if (!sourceBlob && !searchable) { showWarning('The files of this document are no longer available in this session.'); return; }
+                        const buildZip = async function (full, useSearchable) {
+                            const zip = new JSZip();
+                            const used = {};
+                            const add = function (name, data) {
+                                if (!data) return;
+                                let n = name, i = 1;
+                                while (used[n.toLowerCase()]) { i++; n = name.replace(/(\.[^.]*)?$/, ' (' + i + ')$1'); }
+                                used[n.toLowerCase()] = true;
+                                zip.file(n, data);
+                            };
+                            if (useSearchable && searchable) add(searchable.name, searchable.blob); else add(file.name, sourceBlob);
+                            byKind('Response JSON').concat(byKind('Detection Report')).forEach(function (f) { add(f.name, f.blob); });
+                            if (full) {
+                                if (out) add(out.name || 'Output.pdf', out.blob);
+                                byKind('With Box PDF').forEach(function (f) { add(f.name, f.blob); });
                             }
-                            Object.keys(used).forEach(function (k) { if (!smallUsed[k]) delete used[k]; });
+                            add('Activity_Log.txt', logLines.join('\r\n'));
+                            return { blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }), count: Object.keys(used).length };
+                        };
+                        let built = await buildZip(true, !!searchable);
+                        if (built.blob.size > SUPPORT_FILES_MAX_BYTES) built = await buildZip(false, !!searchable);
+                        if (built.blob.size > SUPPORT_FILES_MAX_BYTES && searchable && sourceBlob) built = await buildZip(false, false);
+                        if (built.blob.size > SUPPORT_FILES_MAX_BYTES) {
+                            showWarning('The zip is ' + (built.blob.size / 1048576).toFixed(1) + ' MB - too large to e-mail (limit 15 MB).');
+                            return;
                         }
+                        const zipBlob = built.blob;
                         const now = new Date();
                         const ticketId = generateNextSupportId();
                         const subject = 'Translation files: ' + file.name;
-                        const message = 'Files of this translation were sent from the Translation page (source, final output and supporting files in one zip).';
+                        // what the user sees (ticket, e-mail, notification) names only the source file
+                        const message = 'Source file: ' + file.name;
                         contactSubmissions.push({
                             id: ticketId, userId: CURRENT_USER_ID, date: localDateStr(now),
                             time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
                             type: 'Query', subject: subject,
-                            message: message + '\n\n\ud83d\udcce Zip e-mailed to Support (' + Object.keys(used).length + ' files).',
+                            message: message,
                             status: 'Pending', response: '-'
                         });
                         persistContactSubmissions();
@@ -6442,7 +6454,7 @@
                         const ok = await mailFilesToSupport(ticketId, 'Query', subject, message, [{ name: base + '_support_files.zip', blob: zipBlob }]);
                         sendContactAcknowledgementEmail(ticketId, 'Query', subject, message);
                         addNotification('Support ticket ' + ticketId + ' ("' + subject + '") was created.');
-                        if (ok) showMessage('\u2705 Sent to Support', 'Ticket <strong>' + ticketId + '</strong> was created and the zip was e-mailed to our team.', ['OK']);
+                        if (ok) showMessage('\u2705 Sent to Support', 'Ticket ' + ticketId + ' was created and the files were sent to our team.', ['OK']);
                     });
             };
 
@@ -8482,7 +8494,16 @@
             // tabbing away) commits whatever was typed back into plain
             // text first, then opens the newly-clicked cell - only ever
             // one cell open at a time.
+            // A Yes/No column shows Yes or No - values stored as true/false (or 1/0) are shown as Yes/No too
+            function _dbYesNoValue(col, value) {
+                if (!(col && Array.isArray(col.options) && col.options.length === 2 && col.options[0] === 'Yes' && col.options[1] === 'No')) return value;
+                const t = String(value == null ? '' : value).trim().toLowerCase();
+                if (t === 'true' || t === 'yes' || t === '1') return 'Yes';
+                if (t === 'false' || t === 'no' || t === '0') return 'No';
+                return value;
+            }
             function _dbCellDisplayHtml(col, value) {
+                value = _dbYesNoValue(col, value);
                 const raw = value == null ? '' : (typeof value === 'object' ? JSON.stringify(value) : String(value));
                 const safe = escapeHtml(raw);
                 if (!col.editable) {
@@ -12523,14 +12544,10 @@
                             const month = d.toLocaleString('en-US', { month: 'long' });
                             return `${day}${suffix} ${month} ${d.getFullYear()}`;
                         };
-                        // No auto-renew: a paid plan shows its start and end date, and moves to Free when it ends (or the balance runs out).
-                        let autoRenewFooterHtml = '';
-                        if (myPlan.monthlyPrice > 0) {
-                            autoRenewFooterHtml = `
-                                <div class="auto-renew-footer-block">
-                                    <span style="white-space:nowrap;">Your ${escapeHtml(myPlanName)} plan: <strong>Start date</strong> ${formatOrdinalDate(profileData.planStartDate)} &nbsp;|&nbsp; <strong>End date</strong> ${formatOrdinalDate(profileData.planEndDate)}</span>
-                                </div>`;
-                        }
+                        // A paid plan shows its start and end date in the right corner of the page title (the Free plan shows nothing).
+                        window.__pendingChargeEstimateHtml = (myPlan.monthlyPrice > 0 && profileData && profileData.planEndDate)
+                            ? `<span style="white-space:nowrap;">Your ${escapeHtml(myPlanName)} plan: <strong>Start date</strong> ${formatOrdinalDate(profileData.planStartDate)} &nbsp;|&nbsp; <strong>End date</strong> ${formatOrdinalDate(profileData.planEndDate)}</span>`
+                            : '';
                         return `
                         <div class="plans-grid">
                             ${PLANS_DATA.map(plan => {
@@ -12568,8 +12585,6 @@
                                 </div>`;
                             }).join('')}
                         </div>
-                        ${autoRenewFooterHtml}
-
                     `;
                     }
                 },
@@ -14937,10 +14952,8 @@
                 if (!profileData || profileData.plan === 'Free') return;
                 const freePlan = PLANS_DATA.find(p => p.name === 'Free') || { name: 'Free', monthlyPrice: 0 };
                 const now = new Date();
-                const newEnd = new Date(now);
-                newEnd.setDate(newEnd.getDate() + 7);
                 const startDateStr = localDateStr(now);
-                const endDateStr = localDateStr(newEnd);
+                const endDateStr = '';   // the Free plan has no end date
                 profileData.plan = freePlan.name;
                 profileData.planStartDate = startDateStr;
                 profileData.planEndDate = endDateStr;
